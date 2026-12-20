@@ -13,6 +13,7 @@ use swarm_core::spec::SpecState;
 use swarm_core::types::RoleId;
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
+use crate::actions::evict_member_session;
 use crate::context::{RunCtx, lock};
 use crate::council::{active_round, describe};
 use crate::error::EngineError;
@@ -20,6 +21,8 @@ use crate::merge::{Landing, land, locked_spec_paths};
 use crate::prompts::{BuildReply, SUBMIT_BUILD, parse_reply, reply_contract};
 use crate::supervisor::TurnSpec;
 use crate::time::scoped_name;
+
+const MAX_FIX_GOAL_CHARS: usize = 800;
 
 /// `StartCouncilFixRound`: one builder fixes the confirmed findings in a fresh worktree off
 /// the round's head; the fix must pass the path fence (no locked spec file touched, no swarm
@@ -37,11 +40,13 @@ pub(crate) async fn fix(
         return Ok(());
     };
     let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
+    let member = MemberName::parse(fix_id.as_str())?;
     let mut fix_head = head.cloned();
     let landed = if let Some(head) = head {
         land_fix(ctx, head).await.map(Some)
     } else {
         if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
+            evict_member_session(ctx, &member).await;
             ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
         }
         fix_round(
@@ -49,6 +54,7 @@ pub(crate) async fn fix(
             &round,
             confirmed,
             &fix_id,
+            &member,
             bounce_feedback,
             &mut fix_head,
         )
@@ -83,10 +89,11 @@ pub(crate) async fn fix(
     // Remove the fix worktree before emitting the landing event so `git worktree prune` does
     // not overlap the `RunFinalChecks` worktree creation and `fix:<round>` leaves `inflight`
     // right behind the event.
-    if head.is_none()
-        && let Err(cleanup_err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
-    {
-        tracing::debug!(err = %cleanup_err, "fix worktree cleanup failed");
+    if head.is_none() {
+        evict_member_session(ctx, &member).await;
+        if let Err(cleanup_err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await {
+            tracing::debug!(err = %cleanup_err, "fix worktree cleanup failed");
+        }
     }
     if let Some(event) = event {
         ctx.send(event);
@@ -107,6 +114,7 @@ async fn fix_round(
     round: &CouncilRound,
     confirmed: &[u64],
     fix_id: &TicketId,
+    member: &MemberName,
     bounce_feedback: Option<&str>,
     fix_head: &mut Option<CommitSha>,
 ) -> Result<Option<Landing>, EngineError> {
@@ -116,15 +124,20 @@ async fn fix_round(
         .filter(|f| confirmed.contains(&f.id))
         .collect();
     let worktree = ctx.ticket_worktree(fix_id, Some(&round.head_sha)).await?;
-    let member = MemberName::parse(fix_id.as_str())?;
     let step = SchedulerAction::StartCouncilFixRound {
         round_id: round.id.clone(),
         confirmed_finding_ids: confirmed.to_vec(),
         head: None,
         bounce_feedback: bounce_feedback.map(ToOwned::to_owned),
     };
+    let non_goals = ctx
+        .snap()
+        .spec_brief
+        .as_ref()
+        .map(|b| b.non_goals.clone())
+        .unwrap_or_default();
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
-    turn.brief = format_fix_brief(&findings, bounce_feedback);
+    turn.brief = format_fix_brief(&ctx.goal, &non_goals, &findings, bounce_feedback);
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
     let Some(reply) = ctx.run_turn(&turn).await? else {
         return Ok(None);
@@ -137,7 +150,7 @@ async fn fix_round(
         round.id,
         summary.lines().next().unwrap_or("")
     );
-    let head = ctx.commit_or_head(&worktree, &member, &message).await?;
+    let head = ctx.commit_or_head(&worktree, member, &message).await?;
     if head == round.head_sha {
         let detail = "the fix changed nothing".to_owned();
         return Ok(Some(Landing::Bounced(detail, None)));
@@ -151,7 +164,20 @@ async fn fix_round(
     land_fix(ctx, &head).await.map(Some)
 }
 
-fn format_fix_brief(findings: &[&CouncilFinding], bounce_feedback: Option<&str>) -> String {
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", trimmed[..idx].trim_end()),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn format_fix_brief(
+    goal: &str,
+    non_goals: &[String],
+    findings: &[&CouncilFinding],
+    bounce_feedback: Option<&str>,
+) -> String {
     let mut brief = format!(
         "Fix each confirmed defect below with the smallest correct change, and sweep sibling \
          modules/screens for other instances of the same bug class so the next blind council \
@@ -160,6 +186,22 @@ fn format_fix_brief(findings: &[&CouncilFinding], bounce_feedback: Option<&str>)
          limits:\n{}",
         describe(findings)
     );
+    let clipped_goal = clip_chars(goal, MAX_FIX_GOAL_CHARS);
+    if !clipped_goal.is_empty() {
+        let _ = write!(brief, "\n\n## Run goal\n{clipped_goal}");
+    }
+    let scoped_non_goals: Vec<&str> = non_goals
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !scoped_non_goals.is_empty() {
+        brief.push_str("\n\n## Non-goals (do not implement)\n");
+        for item in scoped_non_goals {
+            let _ = writeln!(brief, "- {}", clip_chars(item, 240));
+        }
+    }
     if let Some(feedback) = bounce_feedback {
         let _ = write!(
             brief,
@@ -224,17 +266,26 @@ mod tests {
             audit_verdict: Some(AuditVerdict::Confirmed),
             audit_note: Some("panics on empty slice".to_owned()),
         };
-        let brief = format_fix_brief(&[&f], None);
+        let brief = format_fix_brief(
+            "Ship empty-state safety",
+            &["Do not touch metrics endpoint".to_owned()],
+            &[&f],
+            None,
+        );
         assert!(brief.contains("sibling modules/screens"));
         assert!(brief.contains("same bug class"));
         assert!(brief.contains("path fence"));
         assert!(brief.contains("locked spec test files"));
         assert!(brief.contains("line limits"));
         assert!(brief.contains("panics on empty slice"));
+        assert!(brief.contains("## Run goal\nShip empty-state safety"));
+        assert!(brief.contains("## Non-goals (do not implement)\n- Do not touch metrics endpoint"));
         assert!(!brief.contains("previous fix attempt"));
 
-        let bounced = format_fix_brief(&[&f], Some("clippy failed"));
+        let bounced = format_fix_brief("", &[], &[&f], Some("clippy failed"));
         assert!(bounced.contains("previous fix attempt did not land: clippy failed"));
+        assert!(!bounced.contains("## Run goal"));
+        assert!(!bounced.contains("## Non-goals"));
         Ok(())
     }
 }

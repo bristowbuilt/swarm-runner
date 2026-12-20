@@ -14,6 +14,10 @@ use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
 use tokio::task::JoinSet;
 
 use crate::context::RunCtx;
+use crate::council_audit_brief::{
+    blocking_confirmed_ids, format_trace_audit_brief, pending_audit_findings,
+    trace_audit_avoid_families,
+};
 use crate::council_brief::compose_blind_judge_brief;
 pub(crate) use crate::council_fix::fix;
 use crate::error::EngineError;
@@ -267,9 +271,11 @@ fn resolve_audit_verdicts(
             let item = verdicts.get(&id);
             let verdict = item.map_or(AuditVerdict::Confirmed, |v| v.verdict);
             let note = item.and_then(|v| v.note.as_deref());
-            if verdict == AuditVerdict::Confirmed
-                && let Some(orig_id) =
-                    canonical_duplicate_target(id, finding_ids, already_confirmed, verdicts)
+            if matches!(
+                verdict,
+                AuditVerdict::Confirmed | AuditVerdict::FalsePositive
+            ) && let Some(orig_id) =
+                canonical_duplicate_target(id, finding_ids, already_confirmed, verdicts)
             {
                 return (
                     id,
@@ -307,9 +313,11 @@ fn canonical_duplicate_target(
 }
 
 fn duplicate_note(orig_id: u64, original: Option<&str>) -> String {
+    let prefix = format!("duplicate of finding #{orig_id}");
     match original.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(existing) => format!("duplicate of finding #{orig_id}; {existing}"),
-        None => format!("duplicate of finding #{orig_id}"),
+        Some(existing) if existing.to_ascii_lowercase().starts_with(&prefix) => existing.to_owned(),
+        Some(existing) => format!("{prefix}; {existing}"),
+        None => prefix,
     }
 }
 
@@ -323,6 +331,7 @@ pub(crate) async fn audit(
     let Some(round) = active_round(ctx, round_id) else {
         return Ok(());
     };
+    let snap = ctx.snap();
     let findings: Vec<&CouncilFinding> = round
         .findings
         .iter()
@@ -348,49 +357,46 @@ pub(crate) async fn audit(
     };
     let mut turn = TurnSpec::new(auditor.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::TraceAudit);
+    turn.extra_avoid_families = trace_audit_avoid_families(&snap, &round, finding_ids);
     turn.contract = reply_contract(
         SUBMIT_AUDIT_VERDICTS,
         r#"{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "...", "duplicate_of": null}]}"#,
     );
     let mut verdicts: BTreeMap<u64, AuditItem> = BTreeMap::new();
     for (idx, batch) in batches.iter().enumerate() {
+        let seen: BTreeSet<u64> = verdicts.keys().copied().collect();
+        let pending = pending_audit_findings(&findings, &seen);
+        if pending.is_empty() {
+            break;
+        }
         let batch_note = if batches.len() > 1 {
             format!(" (batch {} of {})", idx + 1, batches.len())
         } else {
             String::new()
         };
-        turn.brief = format!(
-            "Run goal:\n{}\n\nBase..HEAD range: {}..{}\n\n{}\nUnified diff ({}..{}){}:\n\
-             ```diff\n{}```\n\nBlind council findings to trace on the run-root head {}:\n{}\n\
-             If multiple findings describe the same root defect, confirm the canonical finding \
-             and set `duplicate_of` to its `finding_id` on the duplicates.",
-            ctx.goal.trim(),
-            ctx.base_sha,
-            round.head_sha,
-            manifest,
-            ctx.base_sha,
-            round.head_sha,
-            batch_note,
-            batch.render_diff(),
-            round.head_sha,
-            describe(&findings)
+        turn.brief = format_trace_audit_brief(
+            &ctx.goal,
+            &snap,
+            ctx.base_sha.as_str(),
+            round.head_sha.as_str(),
+            &manifest,
+            &batch_note,
+            &batch.render_diff(),
+            &describe(&pending),
         );
         let Some(parsed) = ctx.run_turn_parsed::<AuditReply>(&turn).await? else {
             return Ok(());
         };
         for item in parsed.verdicts {
-            verdicts.insert(item.finding_id, item);
+            if finding_ids.contains(&item.finding_id) {
+                verdicts.entry(item.finding_id).or_insert(item);
+            }
         }
         if finding_ids.iter().all(|id| verdicts.contains_key(id)) {
             break;
         }
     }
-    let already_confirmed: BTreeSet<u64> = round
-        .findings
-        .iter()
-        .filter(|f| f.audit_verdict == Some(AuditVerdict::Confirmed))
-        .map(|f| f.id)
-        .collect();
+    let already_confirmed = blocking_confirmed_ids(&round);
     for (finding_id, verdict, note) in
         resolve_audit_verdicts(finding_ids, &already_confirmed, &verdicts)
     {

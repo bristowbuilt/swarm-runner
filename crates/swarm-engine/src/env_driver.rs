@@ -74,6 +74,14 @@ impl DriverExecutor for EnvInjectingDriver {
         self.inner.touch_activity(run_id, member);
     }
 
+    fn release_member<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        member: &'a MemberName,
+    ) -> BoxFuture<'a, ()> {
+        self.inner.release_member(run_id, member)
+    }
+
     fn release_run<'a>(&'a self, run_id: &'a RunId) -> BoxFuture<'a, ()> {
         self.run_envs
             .lock()
@@ -88,5 +96,62 @@ impl DriverExecutor for EnvInjectingDriver {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.inner.shutdown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use swarm_core::ids::{MemberName, RunId};
+    use swarm_core::ports::{TurnOutcome, TurnRequest};
+    use swarm_drivers::{BoxFuture, DriverError, DriverExecutor};
+    use tokio::sync::watch;
+
+    use super::EnvInjectingDriver;
+
+    #[derive(Default)]
+    struct RecordingDriver(Mutex<Vec<(String, String)>>);
+
+    impl DriverExecutor for RecordingDriver {
+        fn execute_turn<'a>(
+            &'a self,
+            _request: &'a TurnRequest,
+            _timeout: Duration,
+            _cancel: watch::Receiver<bool>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>> {
+            Box::pin(async { Err(DriverError::Protocol("unused".to_owned())) })
+        }
+
+        fn release_member<'a>(
+            &'a self,
+            run_id: &'a RunId,
+            member: &'a MemberName,
+        ) -> BoxFuture<'a, ()> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((run_id.as_str().to_owned(), member.as_str().to_owned()));
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn release_member_forwards_to_inner_driver() -> Result<(), Box<dyn std::error::Error>> {
+        let inner = Arc::new(RecordingDriver::default());
+        let wrapped = EnvInjectingDriver::new(
+            Arc::clone(&inner) as Arc<dyn DriverExecutor>,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let run = RunId::parse("run-1")?;
+        let member = MemberName::parse("fix-council-1")?;
+        wrapped.release_member(&run, &member).await;
+        assert_eq!(
+            *inner.0.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![("run-1".to_owned(), "fix-council-1".to_owned())]
+        );
+        Ok(())
     }
 }
