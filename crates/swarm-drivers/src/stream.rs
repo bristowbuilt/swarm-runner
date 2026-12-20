@@ -52,23 +52,48 @@ pub(crate) struct Spawned {
     pub(crate) activity: Activity,
 }
 
-/// Every agent's transcript store under the home dir; a blind turn may read none of them.
-const TRANSCRIPT_STORES: [&str; 15] = [
+/// Every agent's transcript, history, log, and user-state stores under the home dir; a blind
+/// turn may read none of them (while keeping auth/binary paths such as
+/// `.gemini/antigravity-cli/cache` and `cache/acp-auth-state.json` readable).
+const TRANSCRIPT_STORES: &[&str] = &[
+    // Claude Code
     ".claude/projects",
+    ".claude/debug",
+    ".claude/todos",
+    ".claude/history.jsonl",
+    ".claude/file-history",
+    ".claude/plans",
+    ".claude/shell-snapshots",
+    ".claude/session-env",
+    ".claude/tasks",
+    ".claude/paste-cache",
+    ".claude/memory",
+    // Codex CLI
     ".codex/sessions",
+    ".codex/archived_sessions",
+    ".codex/log",
+    ".codex/history.jsonl",
+    ".codex/shell_snapshots",
+    // Pi RPC
     ".pi/agent/sessions",
+    // Antigravity ACP
     ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity-cli/annotations",
     ".gemini/antigravity-cli/implicit",
     ".gemini/antigravity-cli/log",
     ".gemini/antigravity-cli/cli.log",
+    ".gemini/antigravity-cli/crashes",
     ".gemini/antigravity-cli/conversation_summaries.db",
     ".gemini/antigravity-cli/conversation_summaries.db-wal",
     ".gemini/antigravity-cli/conversation_summaries.db-shm",
     ".gemini/antigravity-cli/jetbox_summaries_proto.pb",
     ".gemini/antigravity-cli/cache/conversation_metadata.json",
     ".gemini/antigravity-cli/cache/last_conversations.json",
+    ".gemini/antigravity-cli/mcp",
+    ".gemini/antigravity-cli/settings.json",
+    ".gemini/antigravity-cli/daemon",
+    ".gemini/antigravity-cli/presence",
 ];
 
 /// The session and log dirs (under the home dir) each driver's agent must be able to write.

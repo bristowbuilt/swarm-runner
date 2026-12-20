@@ -281,3 +281,96 @@ done
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_blind_turns_never_park_workers_on_completion_or_cancel() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+
+    let mut req = scene.request(DriverKind::Acp, &fake, "blind-1")?;
+    req.blinded = true;
+    let first = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(first.status, TurnStatus::Completed, "{first:?}");
+    assert_eq!(
+        exec.acp_pool().warm_count().await,
+        0,
+        "blind worker must not park after completion"
+    );
+    let pid1 = field(&first.final_text, "pid").ok_or("no pid")?.to_owned();
+
+    let second = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(second.status, TurnStatus::Completed, "{second:?}");
+    assert_ne!(
+        field(&second.final_text, "pid"),
+        Some(pid1.as_str()),
+        "second blind turn must spawn a fresh worker"
+    );
+    assert_eq!(exec.acp_pool().warm_count().await, 0);
+
+    // A cancelled-settled blind turn must also close immediately instead of parking.
+    let mut slow = scene.request(DriverKind::Acp, &fake, "slow blind")?;
+    slow.blinded = true;
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = tx.send(true);
+    });
+    let cancelled = exec.execute_turn(&slow, TURN, rx).await?;
+    assert_eq!(cancelled.status, TurnStatus::Cancelled, "{cancelled:?}");
+    assert_eq!(
+        exec.acp_pool().warm_count().await,
+        0,
+        "blind worker must not park after settled cancel"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn acp_release_member_evicts_only_the_target_member() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+
+    let alpha_req = scene.request(DriverKind::Acp, &fake, "a1")?;
+    let mut beta_req = scene.request(DriverKind::Acp, &fake, "b1")?;
+    beta_req.member = swarm_core::ids::MemberName::parse("builder-2")?;
+
+    let alpha_first = exec.execute_turn(&alpha_req, TURN, idle()).await?;
+    let beta_first = exec.execute_turn(&beta_req, TURN, idle()).await?;
+    let alpha_pid = field(&alpha_first.final_text, "pid")
+        .ok_or("no pid")?
+        .to_owned();
+    let beta_pid = field(&beta_first.final_text, "pid")
+        .ok_or("no pid")?
+        .to_owned();
+    assert_eq!(exec.acp_pool().warm_count().await, 2);
+
+    // Evicting a different run_id leaves both workers warm.
+    let other_run = swarm_core::ids::RunId::parse("run-other")?;
+    exec.release_member(&other_run, &alpha_req.member).await;
+    assert_eq!(exec.acp_pool().warm_count().await, 2);
+
+    // Evicting builder-1 closes only builder-1; builder-2 stays warm.
+    exec.release_member(&alpha_req.run_id, &alpha_req.member)
+        .await;
+    assert_eq!(exec.acp_pool().warm_count().await, 1);
+
+    let mut beta_next = beta_req.clone();
+    beta_next.session_id.clone_from(&beta_first.session_id);
+    let beta_second = exec.execute_turn(&beta_next, TURN, idle()).await?;
+    assert_eq!(
+        field(&beta_second.final_text, "pid"),
+        Some(beta_pid.as_str()),
+        "builder-2 kept its warm worker"
+    );
+
+    let alpha_second = exec.execute_turn(&alpha_req, TURN, idle()).await?;
+    assert_ne!(
+        field(&alpha_second.final_text, "pid"),
+        Some(alpha_pid.as_str()),
+        "builder-1 respawned after release_member"
+    );
+    exec.shutdown().await;
+    Ok(())
+}
