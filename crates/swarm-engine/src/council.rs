@@ -24,6 +24,7 @@ use crate::review_batches::{ReviewLoopConfig, run_review_batches};
 use crate::review_input::{MAX_REVIEW_BATCH_BYTES, ReviewPacket};
 use crate::supervisor::TurnSpec;
 use crate::time::{scoped_name, short_uuid};
+use crate::wiring_check::{format_wiring_audit, scan_unwired_public_symbols};
 
 /// Maximum bounded follow-up turns sent to a judge whose submission left hand-written files
 /// unreviewed (still bounded by the judge's configured time limit).
@@ -56,11 +57,20 @@ pub(crate) async fn start(
         )
         .await?,
     );
+    let wiring_findings = scan_unwired_public_symbols(
+        ctx.repo_path(),
+        ctx.base_sha.as_str(),
+        head.as_str(),
+        &ctx.config.review.generated_patterns,
+    )
+    .await;
+    let wiring_audit = Arc::new(format_wiring_audit(&wiring_findings, 30));
     let mut set = JoinSet::new();
     for (judge, family) in judges {
-        let (ctx, packet, path) = (
+        let (ctx, packet, wiring_audit, path) = (
             Arc::clone(ctx),
             Arc::clone(&packet),
+            Arc::clone(&wiring_audit),
             export.path().to_path_buf(),
         );
         let step = SchedulerAction::StartBlindCouncil {
@@ -80,6 +90,7 @@ pub(crate) async fn start(
                 (judge, family),
                 path,
                 &packet,
+                wiring_audit.as_deref(),
                 step,
                 followup,
             )
@@ -114,12 +125,17 @@ pub(crate) async fn start(
     first_error.map_or(Ok(()), Err)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-judge blind council turn driver"
+)]
 async fn judge_turn(
     ctx: &RunCtx,
     round_id: &str,
     (judge, family): (MemberName, ModelFamily),
     export: PathBuf,
     packet: &ReviewPacket,
+    wiring_audit: Option<&str>,
     step: SchedulerAction,
     followup: Option<JudgeFollowup>,
 ) -> Result<Option<SchedulerEvent>, EngineError> {
@@ -161,7 +177,7 @@ async fn judge_turn(
         cfg,
         &mut findings,
         |batch, idx, total, missing| {
-            compose_blind_judge_brief(ctx, packet, batch, idx, total, missing)
+            compose_blind_judge_brief(ctx, packet, batch, idx, total, missing, wiring_audit)
         },
         |step, st, cur_findings, round| {
             if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {

@@ -50,6 +50,7 @@ mod supervisor;
 mod sync;
 mod time;
 mod turn_attempt;
+mod wiring_check;
 
 pub use controls::ReassignModelSpec;
 pub use error::EngineError;
