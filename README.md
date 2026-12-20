@@ -17,11 +17,39 @@ verification. It is alpha: the command line and Hub API may still change.
   (baseline, red-test, fast check, final checks) runs in a throwaway detached check worktree
   under `<run_dir>/checks` with its own per-worktree target directory so checks never dirty `run-root`
   or a builder tree. Your working copy is read only at launch, to fix the base commit.
-- **Cross-family plan gate.** At `standard` and `formal`, a read-only `plan_review` verifier
-  from a distinct model family performs a fast, single-turn structural audit of `@coordinator`'s
-  proposed Diamond DAG — checking goal coverage, disjoint parallel slices, no overloaded
-  monolith, a final integration seam for `[planning].integration_paths` and project/codegen
-  manifests, and concrete `acceptance_scenarios` — with at most one bounded revision pass.
+- **2-stage grounded kickoff (`plan_gate` + `plan_review`).** At `standard` and `formal`,
+  `@coordinator` first submits a `<= 16 KB` (`16,384` bytes compact JSON) base-verified
+  `RunSpecBrief` via `submit_spec_brief` capturing `requirements`, `invariants`,
+  `existing_patterns` (repo-relative paths verified on `base_sha`), and `non_goals`. Stage 2
+  then proposes an enriched Diamond DAG where each ticket declares `covers_requirements`, 3–6
+  `acceptance_scenarios`, `>= 2` `must_haves`, and optional `reference_files`, `wiring`, and
+  `handoff_summary`. Before any verifier turn runs, mechanical `plan_gate` checks enforce full
+  requirement coverage (no dropped or unknown IDs), `>= 3` `acceptance_scenarios` and `>= 2`
+  `must_haves` per active ticket, `[planning].integration_paths` kept on a leaf ticket rather
+  than split across parallel slices, zero overlap with `[planning].frozen_paths` or protected
+  `[checks]` paths, and base-commit existence of `reference_files` (excluding paths owned by
+  an upstream dependency). A read-only cross-family `plan_review` verifier then performs a
+  6-point audit against the brief with at most one bounded revision pass and one bounded
+  follow-up review pass; a 2nd blocking `revise` escalates to an owner-only `plan_review`
+  decision card (`Approve & Proceed`, `Revise Plan` with optional `--note` forwarded to
+  `@coordinator`, or reject / `Cancel Run`). `tweak` and `fast` skip Stage 1, brief validation,
+  and `plan_review`.
+- **Bounded handoffs and consumer-aware `diff_review`.** When a builder finishes
+  (`submit_build`), its `summary` is persisted as `handoff_summary` (truncated to `<= 500`
+  chars) and rendered alongside `wiring` (also `<= 500` chars) in direct downstream
+  dependents' prompts. On per-ticket `diff_review`, the prompt includes run-level invariants,
+  `non_goals`, and — for non-leaf tickets — direct downstream consumers' `owned_paths`,
+  `must_haves`, and `wiring` contracts (or run-level wiring contracts for leaf tickets), so
+  public producer APIs whose callers live in downstream tickets are not rejected as dead code.
+- **Zero-token `scenario_tests` and `wiring_check` gates.** Both checks spawn zero LLM turns.
+  `scenario_tests` checks `submit_build` (and `submit_spec`) replies on disk, confirming every
+  ticket `acceptance_scenario` maps to a real, non-hollow test symbol at word boundaries in a
+  candidate file (including inline `#[cfg(test)]` modules). `wiring_check` scans `base..head`
+  via read-only `git` across `.rs`, `.swift`, and `.ts`/`.tsx` for newly declared public
+  symbols with zero external non-test references on `head`, attaching a `## Mechanical Wiring
+  Audit` table for `diff_review` and `blind_judge` (excluding items in
+  `RunSpecBrief.non_goals` and, on non-leaf tickets, symbols consumed by downstream dependent
+  `owned_paths`).
 - **Sequential speculative merge train.** A finished ticket is first merged into a detached
   `merge-tmp` worktree while the run's merge lock is held. The fast check (language jigs plus
   repo `[checks].fast`) runs on that candidate. Only a candidate that passes advances
@@ -63,15 +91,21 @@ verification. It is alpha: the command line and Hub API may still change.
   files from delivered batches (unshown claims are recorded in `ignored_unshown_claims` and
   do not count), missing files receive bounded follow-up turns, and an incomplete review never
   passes (`trace_audit` checks only the cited blocking findings and fails safe to `confirmed`
-  if any finding is omitted).
+  if any finding is omitted). `blind_judge` also checks **state-trap / reversibility** (no
+  non-terminal open, pending, or requested state lacking a reachable UI action to cancel,
+  withdraw, or replace it) and audits the `wiring_check` table against `RunSpecBrief.non_goals`.
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
   verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
-  baseline). Confirmed findings trigger up to 3 bounded council fix rounds
+  baseline). Confirmed findings pointing to the same root cause can link via optional
+  `duplicate_of` (`finding_id`) to one canonical confirmed finding; duplicates collapse to
+  `false_positive` with a `"duplicate of finding #<id>"` note (self-cycles, mutual cycles,
+  missing targets, and non-`confirmed` targets are ignored safely so findings are never
+  dropped). Confirmed findings trigger up to 3 bounded council fix rounds
   (`max_council_fix_rounds = 3` by default, configurable by the owner in
   `~/.swarm-runner/config.toml`). Findings that survive go to you as a decision card.
-- **Decision cards.** When a run needs you (a spec dispute, a budget cap, a gate override, or
-  findings that survived the council), it pauses with a decision card. Approve or reject it in
-  the Hub or with `swarm-runner decisions`.
+- **Decision cards.** When a run needs you (a `plan_review` escalation, spec dispute, budget
+  cap, gate override, or findings that survived the council), it pauses with a decision card.
+  Approve or reject it in the Hub or with `swarm-runner decisions`.
 
 ## Rigour dial
 
@@ -82,7 +116,7 @@ Batch Council and formal verification:
 | --- | --- | --- |
 | `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
 | `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
-| `standard` (default) | production work (**Batch Council**) | Diamond DAG + fast, single-turn cross-family Plan Gate (`plan_review`) -> Parallel Builders -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council + Stage-2 `trace_audit` with up to 3 fix rounds. |
+| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 3 fix rounds. |
 | `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review`, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
 ## Roles
@@ -91,10 +125,10 @@ There are four roles. Their prompts live in [`packs/roles/`](packs/roles).
 
 | Role | Job |
 | --- | --- |
-| `coordinator` | Splits the goal into 1–16 tickets with `owned_paths`, `depends_on` and `acceptance_scenarios`. Wakes again only for a bounded plan revision or an exception. The Rust `WorkflowScheduler`, not the coordinator, drives every routine step. |
+| `coordinator` | Runs 2-stage grounded kickoff at `standard`/`formal`: submits a base-verified `<= 16 KB` `RunSpecBrief` (`submit_spec_brief`), then splits the goal into 1–16 tickets with `owned_paths`, `depends_on`, `covers_requirements`, `acceptance_scenarios`, `must_haves`, and optional `reference_files`, `wiring`, and `handoff_summary`. Wakes again only for a bounded plan revision or an exception. The Rust `WorkflowScheduler`, not the coordinator, drives every routine step. |
 | `spec_author` | Writes one ticket's failing red tests (`formal` only). |
 | `builder` | Implements one ticket (or council fix round) in its own worktree, inside its `owned_paths`, without editing locked tests. |
-| `verifier` | Read-only reviewer with one lens: `plan_review` (audits the proposed Diamond DAG), `spec_review` (are the red tests right?), `diff_review` (is the ticket's diff right?), `blind_judge` (council judge on the exported tree) or `trace_audit` (Stage-2 check of judge findings). |
+| `verifier` | Read-only reviewer with one lens: `plan_review` (6-point audit of the proposed Diamond DAG against `RunSpecBrief`), `spec_review` (are the red tests right?), `diff_review` (consumer-aware review of one ticket's diff and `wiring_check` table), `blind_judge` (council judge on the exported tree, including state-trap/reversibility and wiring checks) or `trace_audit` (Stage-2 check of judge findings with `duplicate_of` deduplication). |
 
 Agents run through the Claude Code CLI, the Codex CLI, Pi (RPC mode) or any ACP agent.
 `swarm-runner doctor` shows which ones are installed and healthy.
@@ -157,16 +191,16 @@ The UI also asks for the token if the cookie is missing.
 
 | Command | What it does |
 | --- | --- |
-| `run --repo <path\|id> --goal <text>` | Launches a run. Options: `--title`, `--rigour tweak\|fast\|standard\|formal`, `--max-cost-usd`, `--benchmark`, `--visual`, `--verify-sandbox enforced\|off`, `--allow-override-reason <reason>`, `--wait`. A new repo path is registered on first use. |
+| `run --repo <path\|id> --goal <text>` | Launches a run. Options: `--title`, `--rigour tweak\|fast\|standard\|formal`, `--max-cost-usd`, `--models-json <JSON>` (`default`, `roles`, `lenses`), `--benchmark`, `--visual`, `--verify-sandbox enforced\|off`, `--allow-override-reason <reason>`, `--wait`. A new repo path is registered on first use. |
 | `status [--run <id>] [--repo <id>]` | Lists runs, or shows one run's snapshot. |
 | `pause <run>` / `resume <run>` / `cancel <run>` | Controls a run. |
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
-| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round` (up to the owner cap of 10), `Re-run Judges`, or `Waive Blind Council`. Baseline cards (`baseline_red` / `baseline_fault`) accept re-running or cancel, and `baseline_red` also accepts `Proceed with Known Failures` (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
+| `decisions list\|approve\|reject` | Resolves decision cards. `plan_review` cards offer `Approve & Proceed`, `Revise Plan` (forwarding `--note` to `@coordinator`), or `Cancel Run` (via `reject`). Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--driver <d>] [--target-role R\|--target-lens L\|--target-member M] [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round` (up to the owner cap of 10), `Re-run Judges`, or `Waive Blind Council`. Baseline cards (`baseline_red` / `baseline_fault`) accept re-running or cancel, and `baseline_red` also accepts `Proceed with Known Failures` (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
 | `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage` with `ignored_unshown_claims`). A decision card names the step it is about. |
 | `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and per-kind final checks) using the same scheduler gate as environment-fault cards. Refused while any decision card is open, when conflicting work is in flight, or when state has moved on. |
-| `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
+| `reassign <run> (--role <role>\|--lens <lens>\|--member <name>) --provider <p> --model <m>` | Reassigns a role, verifier lens (`plan_review\|spec_review\|diff_review\|blind_judge\|trace_audit`), or named member's model for the rest of the run (`--role`, `--lens`, and `--member` are mutually exclusive; survives Hub restart). Options: `--driver <claude_cli\|codex_cli\|pi_rpc\|acp>`, `--override-family-rule` (owner-only override of cross-family rules), `--reason <text>`. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
 | `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |
@@ -191,6 +225,7 @@ rigour = "standard"
 
 [planning]
 integration_paths = ["ios/App/**", "ios/*.xcodeproj/**"]
+frozen_paths = ["docs/adr/**"]
 notes = "Split Rust and Swift feature slices across parallel builders; reserve ios/App/** and Xcode project regeneration for the final integration seam ticket."
 
 [checks]
@@ -220,14 +255,34 @@ model = "claude-sonnet-4-5"
 | Section | Keys & behavior |
 | --- | --- |
 | `[project]` | `name`, `rigour` (`tweak` \| `fast` \| `standard` \| `formal`), `jigs` (overrides marker auto-detection). |
-| `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review` as guidance for reserving paths to the final integration seam ticket, not a hard path fence) and `notes` (injected alongside it into `@coordinator` kickoff and `plan_review`). |
+| `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review`, enforced by `plan_gate` so entries stay on a leaf ticket rather than split across parallel slices), `frozen_paths` (non-blank repo-relative paths enforced by `plan_gate` — no ticket's `owned_paths` may overlap them; also injected into `@coordinator` kickoff and `plan_review`), and `notes` (injected alongside them into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
 | `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
 | `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
-| `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
+| `[models]` | `default`, `roles.<coordinator\|spec_author\|builder\|verifier>`, and `lenses.<plan_review\|spec_review\|diff_review\|blind_judge\|trace_audit>` (`driver`, `provider`, `model`; custom `command` argv, including `models.lenses.*.command`, is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
+
+#### Recommended multi-family standard routing profile
+
+See [`models.example.toml`](models.example.toml) for a ready-to-copy `~/.swarm-runner/config.toml`
+profile that keeps reviewing lenses independent of authoring:
+
+- `claude_cli` / `anthropic`: `opus` for `coordinator` and `trace_audit`; `sonnet` for `default` and `builder`.
+- `codex_cli` / `openai`: `gpt-5.4` for `plan_review` and `diff_review`.
+- `acp` / `antigravity`: `gemini-4-neon-medium` for `verifier` and `blind_judge`.
+
+`codex_cli` has no shell-free tool mode, so it cannot run `blind_judge` turns and does not count
+toward blind-council healthy families; use `claude_cli`, `acp`, or `pi_rpc` for blind judges
+(three healthy blind-capable families unlock all three judge slots).
+
+Equivalent per-run `--models-json` override (matches `RunModelsConfig`: `default`, `roles`, `lenses`):
+
+```sh
+swarm-runner run --repo . --goal "..." --rigour standard \
+  --models-json '{"default":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"},"roles":{"coordinator":{"driver":"claude_cli","provider":"anthropic","model":"opus"},"builder":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"},"verifier":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"}},"lenses":{"plan_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"diff_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
+```
 
 Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
 [`packs/jigs/`](packs/jigs) and are compiled into the binary. A repo can add or override jigs
@@ -243,7 +298,7 @@ executed in the worktree are audited by the Blind Council.
   `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set `[env]`
   (`env.path` or `env.passthrough`), set `review.generated_patterns`, set
   `budget.max_council_fix_rounds` or a turn time limit,
-  set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
+  set `models.*.command` argv (including `models.lenses.*.command`) or `models.auto_failover`, lower `project.rigour`, or
   raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
   fields are rejected (`deny_unknown_fields`).
 - **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine
@@ -261,7 +316,7 @@ executed in the worktree are audited by the Blind Council.
   mutating control event carries its actor and is authorised atomically inside the scheduler, and
   every operation outside a live run is guarded by one app-layer rule (`AppService`). An open
   decision card is the owner's to answer: an agent can **never reject any card** (cancelling the
-  run), can never approve a `gate_override`, `council_escalation`, `environment_fault` (including
+  run), can never approve a `gate_override`, `plan_review`, `council_escalation`, `environment_fault` (including
   `run_halted`, `baseline_fault`, and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
   untagged), or a turn-cap card that has reached the agent turn ceiling or has no recorded
   initial turn cap, and can never raise `max_cost_usd`, launch a run with a `max_cost_usd` above
