@@ -76,11 +76,9 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
     let j2_entered = Arc::new(AtomicBool::new(false));
     let j2_release = Arc::new(AtomicBool::new(false));
     let _rel = ReleaseOnDrop::set_true(Arc::clone(&j2_release));
-    let (j1_c, j2_ent_c, j2_rel_c) = (
-        Arc::clone(&j1_calls),
-        Arc::clone(&j2_entered),
-        Arc::clone(&j2_release),
-    );
+    let j1_c = Arc::clone(&j1_calls);
+    let j2_ent_c = Arc::clone(&j2_entered);
+    let j2_rel_c = Arc::clone(&j2_release);
     let script = Script::default();
     let handler = move |req: &TurnRequest| {
         if req.member.as_str() == "judge-1-1" {
@@ -142,8 +140,13 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
             Owner,
         )
         .await?;
-    h.wait_until(&run, |_| j2_entered.load(Ordering::SeqCst))
-        .await?;
+    h.wait_until(&run, |s| {
+        j2_entered.load(Ordering::SeqCst)
+            && s.council
+                .as_ref()
+                .is_some_and(|c| c.submitted_judges.iter().any(|j| j.as_str() == "judge-1-1"))
+    })
+    .await?;
     h.engine.pause_run(&run, Owner).await?;
     j2_release.store(true, Ordering::SeqCst);
     h.wait_until(&run, |s| {

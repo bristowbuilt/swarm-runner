@@ -55,8 +55,8 @@ parsed = urllib.parse.urlsplit(url)
 if "# Kickoff" in prompt:
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    for _ in range(10):
-        time.sleep(0.16)
+    for _ in range(7):
+        time.sleep(0.5)
         conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
         conn.request("POST", parsed.path or "/", body=body, headers=headers)
         resp = conn.getresponse()
@@ -90,7 +90,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
     )?;
 
     let mut opts = engine_options(&home, &cfg_path);
-    opts.turn_inactivity_timeout = Duration::from_millis(800);
+    opts.turn_inactivity_timeout = Duration::from_millis(2500);
     let live: Arc<dyn DriverExecutor> = Arc::new(LiveDriverExecutor::default());
     let engine = EngineManager::open(opts, live, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
@@ -124,8 +124,8 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         .ok_or("no coordinator turn")?;
     assert_eq!(coord.outcome, TurnStatus::Completed);
     assert!(
-        coord.usage.duration_ms >= 1300,
-        "coordinator should have stayed alive past 800ms inactivity via MCP pings: {}ms",
+        coord.usage.duration_ms >= 2800,
+        "coordinator should have stayed alive past 2500ms inactivity via MCP pings: {}ms",
         coord.usage.duration_ms
     );
     engine.shutdown().await;
@@ -215,7 +215,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         ),
     )?;
     let mut opts = engine_options(&home, &cfg_path);
-    opts.turn_inactivity_timeout = Duration::from_millis(800);
+    opts.turn_inactivity_timeout = Duration::from_millis(2500);
     let live: Arc<dyn DriverExecutor> = Arc::new(LiveDriverExecutor::default());
     let engine = EngineManager::open(opts, live, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;

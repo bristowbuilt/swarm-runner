@@ -18,12 +18,14 @@ use swarm_core::gates::{DecisionCard, DecisionKind};
 use swarm_core::ids::RunId;
 use swarm_core::ports::{CheckStatus, DriverKind, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
-use swarm_core::types::Rigour;
+use swarm_core::types::{MemberState, Rigour};
 use swarm_drivers::LiveDriverExecutor;
 use swarm_github::MockGithubClient;
 use swarm_store::TurnUsageRow;
 
-use crate::common::{Res, base_engine_opts, executable, git, init_git_repo, wait_snapshot, write};
+use crate::common::{
+    Res, WAIT, base_engine_opts, executable, git, init_git_repo, wait_snapshot, write,
+};
 
 const QUOTA: &str = "\u{26a0} Individual quota reached. Please upgrade your subscription to \
                      increase your limits. Resets in 6h18m17s.";
@@ -205,6 +207,25 @@ impl Drill {
             .ok_or_else(|| format!("no step for {}", card.title).into())
     }
 
+    /// Wait until no concurrent sibling `judge-*` member is still `Working`.
+    async fn wait_judges_idle(&self, run: &RunId) -> Res<()> {
+        let start = std::time::Instant::now();
+        loop {
+            let resp = self.service.run_snapshot(run).await?;
+            let working = resp
+                .members
+                .iter()
+                .any(|m| m.name.as_str().starts_with("judge-") && m.state == MemberState::Working);
+            if !working {
+                return Ok(());
+            }
+            if start.elapsed() > WAIT {
+                return Err("timed out waiting for sibling judges to stop working".into());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
     /// The owner fixes the cause (the stand-in behaves again) and approves: the step re-runs
     /// and the run completes.
     async fn recover(&self, run: &RunId, card: &DecisionCard) -> Res<()> {
@@ -295,6 +316,7 @@ async fn a_quota_reply_from_a_judge_pauses_without_trying_another_model() -> Res
         council.submitted_judges.is_empty(),
         "no judge verdict recorded"
     );
+    drill.wait_judges_idle(&run).await?;
     drill.recover(&run, &card).await?;
 
     // The owner's opt-in restores the automatic move to the same-family spare. A judge with
@@ -312,6 +334,7 @@ async fn a_quota_reply_from_a_judge_pauses_without_trying_another_model() -> Res
     opted.settle(&run, RunState::Paused).await?;
     let card = opted.environment_card(&run).await?;
     assert!(card.title.contains("quota"), "{}", card.title);
+    opted.wait_judges_idle(&run).await?;
     opted.recover(&run, &card).await?;
     let judges = opted.log("judge");
     assert!(
