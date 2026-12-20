@@ -244,6 +244,11 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         "\nIn your reply, include `reviewed_files` listing the exact repo-relative paths of every \
          hand-written file you actually reviewed.\n",
     );
+    out.push_str(&crate::review_batches::multi_batch_reply_reminder(
+        batch,
+        batch_index,
+        batch_total,
+    ));
     out
 }
 

@@ -5,8 +5,13 @@
 //! reviewer coverage.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use swarm_core::paths::{matches_owned_path, normalize_repo_path};
+
+/// Diff byte threshold above which a `.json` data/OpenAPI blob is summarized in the manifest
+/// instead of being split across multiple diff batches.
+pub(crate) const OVERSIZED_JSON_BLOB_BYTES: usize = 256 * 1024;
 
 /// Lockfiles excluded from line-by-line diff pasting (named in the manifest instead).
 const LOCKFILE_BASENAMES: &[&str] = &[
@@ -110,6 +115,29 @@ fn is_always_hand_written(norm: &str) -> bool {
         || basename.eq_ignore_ascii_case(".swarm.toml")
         || norm == ".swarm"
         || norm.starts_with(".swarm/")
+}
+
+fn has_json_extension(norm: &str) -> bool {
+    let basename = norm.rsplit('/').next().unwrap_or(norm);
+    Path::new(basename)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Classifies an oversized `.json` data/OpenAPI blob (`diff_bytes > OVERSIZED_JSON_BLOB_BYTES`)
+/// so it is summarized in the manifest instead of exploding into multi-batch diffs.
+/// Never collapses `.swarm/**` or any non-`.json` source file regardless of size.
+pub(crate) fn classify_oversized_json_blob(path: &str, diff_bytes: usize) -> Option<String> {
+    if diff_bytes <= OVERSIZED_JSON_BLOB_BYTES {
+        return None;
+    }
+    let norm = normalize_repo_path(path).unwrap_or_else(|| path.to_owned());
+    if is_always_hand_written(&norm) || !has_json_extension(&norm) {
+        return None;
+    }
+    Some(format!(
+        "oversized JSON data blob ({diff_bytes} B > {OVERSIZED_JSON_BLOB_BYTES} B)"
+    ))
 }
 
 #[cfg(test)]

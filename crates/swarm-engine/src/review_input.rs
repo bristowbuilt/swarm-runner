@@ -14,7 +14,7 @@ use swarm_git::tree::{changed_file_stats, linguist_generated_paths, unified_diff
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::review_generated::classify_generated;
+use crate::review_generated::{classify_generated, classify_oversized_json_blob};
 
 /// Target byte budget of hand-written diff per reviewer turn before splitting into batches.
 /// No byte of any hand-written file is ever dropped; excess is delivered in subsequent batches.
@@ -143,19 +143,27 @@ impl ReviewPacket {
                 per_file.insert(path.clone(), diff);
             }
         }
-        let hand_written = hw_stats
-            .into_iter()
-            .map(|stat| {
-                let diff = per_file.remove(&stat.path).unwrap_or_default();
-                ReviewFile {
+        let mut hand_written = Vec::with_capacity(hw_stats.len());
+        for stat in hw_stats {
+            let diff = per_file.remove(&stat.path).unwrap_or_default();
+            if let Some(reason) = classify_oversized_json_blob(&stat.path, diff.len()) {
+                generated.push(GeneratedFile {
+                    path: stat.path,
+                    added_lines: stat.added_lines,
+                    deleted_lines: stat.deleted_lines,
+                    is_binary: stat.is_binary,
+                    reason,
+                });
+            } else {
+                hand_written.push(ReviewFile {
                     path: stat.path,
                     added_lines: stat.added_lines,
                     deleted_lines: stat.deleted_lines,
                     is_binary: stat.is_binary,
                     diff,
-                }
-            })
-            .collect();
+                });
+            }
+        }
         Ok(Self {
             hand_written,
             generated,
