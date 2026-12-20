@@ -426,3 +426,64 @@ async fn every_hub_mcp_tool_schema_matches_handler_and_excludes_owner_fields() -
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
+    let h = Hub::new().await?;
+    let t = HubMcpTarget::Local(Arc::clone(&h.service));
+    let repo = h.register().await?;
+    let goal = format!("Compact test: {}", "x".repeat(55_000));
+    let launch = json!({ "repo_id": repo, "goal": goal, "rigour": "tweak" });
+    let run = call(&t, "launch_run", launch).await?["run_id"]
+        .as_str()
+        .ok_or("no run_id")?
+        .to_owned();
+    h.wait_state(&run, RunState::is_terminal).await?;
+
+    let full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
+    let r_false = json!({ "repo_id": repo, "compact": false });
+    assert_eq!(full_runs, call(&t, "list_runs", r_false).await?);
+    let full_goal = full_runs["runs"][0]["goal"].as_str().unwrap_or_default();
+    assert!(full_goal.len() > 50_000);
+
+    let r_true = json!({ "repo_id": repo, "compact": true });
+    let compact_runs = call(&t, "list_runs", r_true).await?;
+    let cr = &compact_runs["runs"][0];
+    assert!(cr.get("goal").is_none());
+    assert!(
+        cr["goal_preview"]
+            .as_str()
+            .is_some_and(|p| p.chars().count() <= 240)
+    );
+    let keys = "id repo_id title state rigour unreported_cost_turns created_at_utc updated_at_utc run_branch";
+    for key in keys.split_whitespace() {
+        assert!(cr.get(key).is_some(), "missing {key}");
+    }
+    assert!(compact_runs.to_string().len() * 20 < full_runs.to_string().len());
+
+    let full_snap = call(&t, "run_snapshot", json!({ "run_id": run })).await?;
+    let s_false = json!({ "run_id": run, "compact": false });
+    assert_eq!(full_snap, call(&t, "run_snapshot", s_false).await?);
+    let s_true = json!({ "run_id": run, "compact": true });
+    let cs = call(&t, "run_snapshot", s_true).await?;
+    assert!(
+        cs["run"].get("goal").is_none()
+            && cs.get("messages").is_none()
+            && cs.get("turn_usage").is_none()
+    );
+    assert_eq!(cs["state"], "completed");
+    assert!(
+        cs.get("usage").is_some()
+            && cs.get("unreported_cost_turns").is_some()
+            && cs["proofs"].is_array()
+    );
+    assert!(cs.to_string().len() * 10 < full_snap.to_string().len());
+
+    let bad = call(&t, "list_runs", json!({ "compact": "yes" })).await;
+    assert!(
+        bad.err()
+            .is_some_and(|e| e.to_string().contains("must be a boolean"))
+    );
+    h.shutdown().await;
+    Ok(())
+}

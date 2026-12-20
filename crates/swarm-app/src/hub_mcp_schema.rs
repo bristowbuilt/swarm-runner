@@ -9,6 +9,12 @@ pub(crate) type Param = (&'static str, &'static str, bool, &'static str);
 const RUN: Param = ("run_id", "string", true, "Run id");
 const REPO_OPT: Param = ("repo_id", "string", false, "Only this repo");
 const BASE: Param = ("baseline", "boolean", false, "Run baseline check");
+const COMPACT: Param = (
+    "compact",
+    "boolean",
+    false,
+    "Return a concise status summary omitting bulky prose, board history, and per-turn bodies",
+);
 const SITTER: Param = ("id", "string", true, "Babysitter id (<repo-id>-pr-<n>)");
 
 /// `(name, description, arguments)` of every tool.
@@ -22,7 +28,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
             ("name", "string", false, "Display name"),
         ],
     ),
-    ("list_runs", "List runs, newest last.", &[REPO_OPT]),
+    ("list_runs", "List runs, newest last.", &[REPO_OPT, COMPACT]),
     (
         "launch_run",
         "Launch a run on a registered repo.",
@@ -59,7 +65,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     (
         "run_snapshot",
         "A run's full state, members, board, models and usage.",
-        &[RUN],
+        &[RUN, COMPACT],
     ),
     (
         "inspect_steps",
