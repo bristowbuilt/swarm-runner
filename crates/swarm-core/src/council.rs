@@ -7,7 +7,10 @@ use crate::error::CoreError;
 use crate::ids::{CommitSha, MemberName, TreeOid};
 use crate::types::ModelFamily;
 
-pub use crate::council_coverage::ReviewCoverage;
+pub use crate::council_coverage::{
+    MAX_PRIOR_COUNCIL_FINDINGS, PriorCouncilFinding, ReviewCoverage,
+    confirmed_blocking_blind_summary,
+};
 
 /// Severity of a finding raised by a blind council judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -162,6 +165,10 @@ pub struct CouncilRound {
     /// Per-judge file review coverage for this round.
     #[serde(default)]
     pub judge_coverage: BTreeMap<MemberName, ReviewCoverage>,
+    /// Previous council head commit when this round (`fix_round >= 1`) is a scoped
+    /// re-verification after a council fix (`None` on `council-1` or full-diff rounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_base_sha: Option<CommitSha>,
 }
 
 impl CouncilRound {
@@ -216,6 +223,7 @@ impl CouncilRound {
             findings: Vec::new(),
             dropped_judges: Vec::new(),
             judge_coverage: BTreeMap::new(),
+            scope_base_sha: None,
         })
     }
 
@@ -416,63 +424,7 @@ impl CouncilRound {
 
     /// Plain-words per-judge coverage summary for cards and reports.
     pub fn coverage_summary(&self) -> String {
-        if self.judge_coverage.is_empty()
-            && self.dropped_judges.is_empty()
-            && self.submitted_judges.is_empty()
-        {
-            return String::new();
-        }
-        let mut lines = Vec::with_capacity(self.expected_judges.len() + 1);
-        if !self.dropped_judges.is_empty() {
-            let dropped: Vec<&str> = self
-                .dropped_judges
-                .iter()
-                .map(|d| d.member.as_str())
-                .collect();
-            lines.push(format!(
-                "- Reduced council: proceeded without {} ({} of {} configured judge(s) active)",
-                dropped.join(", "),
-                self.expected_judges.len(),
-                self.configured_judge_count()
-            ));
-        }
-        for (judge, _) in &self.expected_judges {
-            let Some(cov) = self.judge_coverage.get(judge) else {
-                if self.submitted_judges.contains(judge) {
-                    lines.push(format!("- @{judge}: no review coverage recorded"));
-                }
-                continue;
-            };
-            let gen_note = if cov.generated_files.is_empty() {
-                String::new()
-            } else {
-                format!("; {} generated excluded", cov.generated_files.len())
-            };
-            let ignored_note = if cov.ignored_unshown_claims.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; ignored unshown claim(s): {}",
-                    cov.ignored_unshown_claims.join(", ")
-                )
-            };
-            let missing = cov.unreviewed_files();
-            if missing.is_empty() {
-                lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete{gen_note}{ignored_note})",
-                    cov.reviewed_files.len(),
-                    cov.files_to_review.len()
-                ));
-            } else {
-                lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s){gen_note}{ignored_note}; unreviewed: {}",
-                    cov.reviewed_files.len(),
-                    cov.files_to_review.len(),
-                    missing.join(", ")
-                ));
-            }
-        }
-        lines.join("\n")
+        crate::council_coverage::format_coverage_summary(self)
     }
 
     pub(crate) fn sync_status(&mut self, outcome: &CouncilOutcome) {

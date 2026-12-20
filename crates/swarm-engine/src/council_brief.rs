@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use swarm_core::council::CouncilRound;
+use swarm_core::council::{CouncilRound, PriorCouncilFinding};
 use swarm_core::gates::{DecisionKind, ProofKind, gate_for, has_approved_gate_override};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::ticket::TicketState;
@@ -24,6 +24,8 @@ pub(crate) struct JudgeBriefFacts {
     pub family_rule_overrides: usize,
     pub reduced_council: Option<(usize, usize)>,
     pub wiring_audit: Option<String>,
+    pub scoped_reverification: bool,
+    pub prior_confirmed_findings: Vec<PriorCouncilFinding>,
 }
 
 /// Extracts strictly blind run facts from `snap` / `round`: pre-existing baseline failures,
@@ -52,6 +54,8 @@ pub(crate) fn extract_run_facts(
         family_rule_overrides,
         reduced_council,
         wiring_audit: None,
+        scoped_reverification: false,
+        prior_confirmed_findings: Vec::new(),
     }
 }
 
@@ -86,6 +90,10 @@ pub(crate) fn run_fact_lines(facts: &JudgeBriefFacts) -> Vec<String> {
 /// Builds one blind judge brief for `batch` (`batch_index` 1-based out of `batch_total`).
 /// When `missing_followup` is `Some`, formats a targeted follow-up turn asking the judge to
 /// cover the listed unreviewed files. Never exposes member names, model names, or peer comments.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-batch blind judge brief builder"
+)]
 pub(crate) fn compose_blind_judge_brief(
     ctx: &RunCtx,
     packet: &ReviewPacket,
@@ -94,10 +102,17 @@ pub(crate) fn compose_blind_judge_brief(
     batch_total: usize,
     missing_followup: Option<&[String]>,
     wiring_audit: Option<&str>,
+    scoped_reverification: bool,
 ) -> String {
     let snap = ctx.snap();
     let mut facts = extract_run_facts(&snap, snap.council.as_ref());
     facts.wiring_audit = wiring_audit.map(ToOwned::to_owned);
+    if scoped_reverification {
+        facts.scoped_reverification = true;
+        facts
+            .prior_confirmed_findings
+            .clone_from(&snap.prev_council_findings);
+    }
     compose_blind_judge_brief_with_facts(
         &ctx.goal,
         &snap,
@@ -130,6 +145,40 @@ pub(crate) fn render_anonymized_acceptance_scenarios(snap: &RunSnapshot) -> Opti
         let _ = writeln!(out, "- {scenario}");
     }
     Some(out)
+}
+
+fn render_reverification_scope(out: &mut String, facts: &JudgeBriefFacts) {
+    if !facts.scoped_reverification {
+        return;
+    }
+    out.push_str("\n## Re-verification scope (post-fix diff only)\n");
+    out.push_str(
+        "This is a targeted re-verification pass after a follow-up fix. The diff below covers \
+         ONLY the changes introduced since the previous review snapshot (the complete \
+         `.git`-free codebase export is still readable on disk for checking surrounding code \
+         and cross-file callers).\n\
+         Verify each listed defect is genuinely fixed and inspect the fix diff for any newly \
+         introduced regressions.\n",
+    );
+    if !facts.prior_confirmed_findings.is_empty() {
+        out.push_str("\n### Confirmed blocking defects being verified\n");
+        for item in &facts.prior_confirmed_findings {
+            let _ = write!(
+                out,
+                "- [{:?}] `{}`: {}",
+                item.severity, item.file_path, item.summary
+            );
+            if let Some(note) = item
+                .audit_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = write!(out, " (audit note: {note})");
+            }
+            out.push('\n');
+        }
+    }
 }
 
 #[expect(
@@ -176,6 +225,8 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
     {
         let _ = write!(out, "\n{a}\n");
     }
+
+    render_reverification_scope(&mut out, facts);
 
     out.push('\n');
     out.push_str(&packet.format_manifest());

@@ -84,6 +84,29 @@ pub(crate) async fn merge_base(
     Ok(out.and_then(|sha| CommitSha::parse(&sha).ok()))
 }
 
+/// Returns `true` iff `ancestor` is an ancestor commit of `descendant` in `repo`.
+/// Returns `false` if either commit is missing or unrelated (fail-safe for diff fallback).
+pub(crate) async fn is_ancestor(
+    repo: &Path,
+    ancestor: &CommitSha,
+    descendant: &CommitSha,
+) -> Result<bool, EngineError> {
+    let mut cmd = swarm_sandbox::platform::command_with_path("git");
+    cmd.args([
+        "merge-base",
+        "--is-ancestor",
+        ancestor.as_str(),
+        descendant.as_str(),
+    ])
+    .current_dir(repo)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .env("GIT_TERMINAL_PROMPT", "0");
+    let status = cmd.status().await?;
+    Ok(status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_git_version;

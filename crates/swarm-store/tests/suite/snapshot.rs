@@ -79,12 +79,14 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     assert_eq!(ids, ["council-1", "council-2"]);
     assert_eq!(rounds[0], council("council-1", 1)?);
 
-    // Clearing the active council, verify_sandbox_override, models_override, and spec_brief keeps
-    // history and loads `None`.
+    // Clearing the active council, verify_sandbox_override, models_override, spec_brief, and
+    // prior council scope keeps history and loads `None` / empty.
     snap.council = None;
     snap.verify_sandbox_override = None;
     snap.models_override = None;
     snap.spec_brief = None;
+    snap.prev_council_head = None;
+    snap.prev_council_findings.clear();
     store.save_snapshot(&snap).await?;
     assert_eq!(store.load_snapshot().await?, Some(snap));
     assert_eq!(store.list_council_rounds().await?.len(), 2);
@@ -92,12 +94,21 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
 }
 
 #[tokio::test]
-async fn schema_v14_persists_spec_brief_models_override_and_ticket_fields() -> TestResult {
-    assert_eq!(RUN_SCHEMA_VERSION, 14);
+async fn schema_v15_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
+-> TestResult {
+    assert_eq!(RUN_SCHEMA_VERSION, 15);
     let (_dir, path, store) = run_store().await?;
     let snap = populated_snapshot()?;
     assert!(snap.models_override.is_some());
     assert!(snap.spec_brief.is_some());
+    assert!(snap.prev_council_head.is_some());
+    assert_eq!(snap.prev_council_findings.len(), 1);
+    assert!(
+        snap.council
+            .as_ref()
+            .and_then(|c| c.scope_base_sha.as_ref())
+            .is_some()
+    );
     store.save_snapshot(&snap).await?;
 
     let conn = crate::common::raw(&path)?;
@@ -107,6 +118,14 @@ async fn schema_v14_persists_spec_brief_models_override_and_ticket_fields() -> T
         .collect::<Result<_, _>>()?;
     assert!(meta_cols.iter().any(|c| c == "models_override_json"));
     assert!(meta_cols.iter().any(|c| c == "spec_brief_json"));
+    assert!(meta_cols.iter().any(|c| c == "prev_council_head"));
+    assert!(meta_cols.iter().any(|c| c == "prev_council_findings_json"));
+
+    let round_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(council_rounds)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    assert!(round_cols.iter().any(|c| c == "scope_base_sha"));
 
     let ticket_cols: Vec<String> = conn
         .prepare("PRAGMA table_info(tickets)")?
@@ -126,6 +145,17 @@ async fn schema_v14_persists_spec_brief_models_override_and_ticket_fields() -> T
     assert_eq!(loaded.models_override, snap.models_override);
     assert_eq!(loaded.spec_brief, snap.spec_brief);
     assert_eq!(loaded.tickets, snap.tickets);
+    assert_eq!(loaded.prev_council_head, snap.prev_council_head);
+    assert_eq!(loaded.prev_council_findings, snap.prev_council_findings);
+    assert_eq!(
+        loaded
+            .council
+            .as_ref()
+            .and_then(|c| c.scope_base_sha.as_ref()),
+        snap.council
+            .as_ref()
+            .and_then(|c| c.scope_base_sha.as_ref())
+    );
     Ok(())
 }
 

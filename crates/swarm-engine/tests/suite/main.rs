@@ -22,6 +22,7 @@ mod respec;
 mod restart_gc;
 mod review_coverage;
 mod review_resume;
+mod scoped_council;
 mod seam_checks_drills;
 mod seam_council_drills;
 mod spec_grounding;

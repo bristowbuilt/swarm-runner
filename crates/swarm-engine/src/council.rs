@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use swarm_core::council::{
@@ -34,6 +34,54 @@ use crate::wiring_check::{format_wiring_audit, scan_unwired_public_symbols};
 /// unreviewed (still bounded by the judge's configured time limit).
 const MAX_COVERAGE_FOLLOWUPS: usize = 2;
 
+/// Resolves `(diff_from, scoped_reverification)` for `round` at `head`:
+/// - `fix_round == 0` -> `(base_sha, false)` (full PR diff).
+/// - `fix_round >= 1` -> uses `round.scope_base_sha` (or `prev_council_head`) when
+///   it differs from `head` and is a valid git ancestor of `head`, returning `(prev, true)`;
+///   otherwise logs a warning and falls back cleanly to `(base_sha, false)`.
+pub(crate) async fn resolve_council_diff_base(
+    repo: &Path,
+    base_sha: &CommitSha,
+    round: Option<&CouncilRound>,
+    prev_council_head: Option<&CommitSha>,
+    head: &CommitSha,
+) -> (CommitSha, bool) {
+    if round.is_none_or(|r| r.fix_round == 0) {
+        return (base_sha.clone(), false);
+    }
+    let round_id = round.map(|r| r.id.as_str());
+    let Some(prev) = round
+        .and_then(|r| r.scope_base_sha.as_ref())
+        .or(prev_council_head)
+    else {
+        tracing::warn!(
+            round = round_id,
+            %head,
+            "missing prior council head; falling back to full base_sha..head diff"
+        );
+        return (base_sha.clone(), false);
+    };
+    let valid = prev != head
+        && match crate::gitx::is_ancestor(repo, prev, head).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                tracing::warn!(round = round_id, %prev, %head, %err, "ancestry check failed");
+                false
+            }
+        };
+    if valid {
+        (prev.clone(), true)
+    } else {
+        tracing::warn!(
+            round = round_id,
+            %prev,
+            %head,
+            "prior council head unusable for scoped diff; falling back to full base_sha..head diff"
+        );
+        (base_sha.clone(), false)
+    }
+}
+
 /// `StartBlindCouncil`: every judge reviews the same export of `head` concurrently. Each
 /// judge's turn re-runs as `StartBlindCouncil` for that judge alone, so a judge that faults
 /// is re-run without touching its siblings.
@@ -46,6 +94,16 @@ pub(crate) async fn start(
     tree: &TreeOid,
     followup: Option<JudgeFollowup>,
 ) -> Result<(), EngineError> {
+    let snap = ctx.snap();
+    let round = active_round(ctx, round_id);
+    let (diff_from, scoped) = resolve_council_diff_base(
+        ctx.repo_path(),
+        &ctx.base_sha,
+        round.as_ref(),
+        snap.prev_council_head.as_ref(),
+        head,
+    )
+    .await;
     let export_id = format!("{round_id}-{}", short_uuid(8));
     let export = ctx
         .workspaces
@@ -55,7 +113,7 @@ pub(crate) async fn start(
         ReviewPacket::build(
             ctx.repo_path(),
             ctx.base_sha.as_str(),
-            ctx.base_sha.as_str(),
+            diff_from.as_str(),
             head.as_str(),
             &ctx.config.review.generated_patterns,
         )
@@ -63,7 +121,7 @@ pub(crate) async fn start(
     );
     let wiring_findings = scan_unwired_public_symbols(
         ctx.repo_path(),
-        ctx.base_sha.as_str(),
+        diff_from.as_str(),
         head.as_str(),
         &ctx.config.review.generated_patterns,
     )
@@ -95,6 +153,7 @@ pub(crate) async fn start(
                 path,
                 &packet,
                 wiring_audit.as_deref(),
+                scoped,
                 step,
                 followup,
             )
@@ -140,6 +199,7 @@ async fn judge_turn(
     export: PathBuf,
     packet: &ReviewPacket,
     wiring_audit: Option<&str>,
+    scoped: bool,
     step: SchedulerAction,
     followup: Option<JudgeFollowup>,
 ) -> Result<Option<SchedulerEvent>, EngineError> {
@@ -181,7 +241,16 @@ async fn judge_turn(
         cfg,
         &mut findings,
         |batch, idx, total, missing| {
-            compose_blind_judge_brief(ctx, packet, batch, idx, total, missing, wiring_audit)
+            compose_blind_judge_brief(
+                ctx,
+                packet,
+                batch,
+                idx,
+                total,
+                missing,
+                wiring_audit,
+                scoped,
+            )
         },
         |step, st, cur_findings, round| {
             if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {
@@ -337,10 +406,18 @@ pub(crate) async fn audit(
         .iter()
         .filter(|f| finding_ids.contains(&f.id))
         .collect();
+    let (diff_from, _scoped) = resolve_council_diff_base(
+        ctx.repo_path(),
+        &ctx.base_sha,
+        Some(&round),
+        snap.prev_council_head.as_ref(),
+        &round.head_sha,
+    )
+    .await;
     let mut packet = ReviewPacket::build(
         ctx.repo_path(),
         ctx.base_sha.as_str(),
-        ctx.base_sha.as_str(),
+        diff_from.as_str(),
         round.head_sha.as_str(),
         &ctx.config.review.generated_patterns,
     )
@@ -373,7 +450,7 @@ pub(crate) async fn audit(
         turn.brief = format_trace_audit_brief(
             &ctx.goal,
             &snap,
-            ctx.base_sha.as_str(),
+            diff_from.as_str(),
             round.head_sha.as_str(),
             &manifest,
             &batch_note,

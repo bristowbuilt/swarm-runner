@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::baseline::{BaselineFailure, BaselineState};
 use crate::config::ResolvedRunModels;
 use crate::controls::{ModelReassignment, ReducedCouncilRecord};
-use crate::council::CouncilRound;
+use crate::council::{CouncilRound, PriorCouncilFinding};
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, GateInput, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
@@ -174,6 +174,14 @@ pub struct RunSnapshot {
     /// Structured planning brief submitted by `@coordinator` prior to ticket decomposition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_brief: Option<RunSpecBrief>,
+    /// Run-root head reviewed by the immediately preceding blind council round before a
+    /// council fix landed (`None` on `council-1` or after `TicketsAppended`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_council_head: Option<CommitSha>,
+    /// Strictly blind summary of confirmed blocking findings from the immediately preceding
+    /// council round (cleared on `TicketsAppended`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prev_council_findings: Vec<PriorCouncilFinding>,
 }
 
 impl RunSnapshot {
@@ -236,6 +244,8 @@ impl RunSnapshot {
             peak_member_turns: 0,
             unreported_cost_turns: 0,
             spec_brief: None,
+            prev_council_head: None,
+            prev_council_findings: Vec::new(),
         })
     }
 
