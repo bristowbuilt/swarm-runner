@@ -41,6 +41,9 @@ pub struct HubRunEntry {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cost_usd: Option<f64>,
+    /// Turns counted so far that reported no dollar cost (`total_cost_usd` is a floor).
+    #[serde(default)]
+    pub unreported_cost_turns: u32,
     pub created_at_utc: String,
     pub updated_at_utc: String,
     pub finished_at_utc: Option<String>,

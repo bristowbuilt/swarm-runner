@@ -27,7 +27,7 @@ const MAX_DERIVED_TITLE: usize = 72;
 
 impl AppService {
     pub async fn health(&self) -> Result<HealthResponse, AppError> {
-        let runs = self.engine.list_runs(None).await?;
+        let active_runs = self.engine.active_run_count().await?;
         Ok(HealthResponse {
             ok: true,
             service: HUB_SERVICE.to_owned(),
@@ -38,7 +38,7 @@ impl AppService {
                 .hub_home
                 .to_string_lossy()
                 .into_owned(),
-            active_runs: runs.iter().filter(|r| !r.state.is_terminal()).count(),
+            active_runs,
         })
     }
 
@@ -176,8 +176,10 @@ impl AppService {
         // Internal scheduler rerun map stays in `run.db` for `RerunStep`, never on read responses.
         snapshot.step_reruns.clear();
         let budget_notice = Some(budget_status_note(&snapshot));
+        let mut run = engine.get_run(run_id).await?;
+        run.unreported_cost_turns = snapshot.unreported_cost_turns;
         Ok(RunSnapshotResponse {
-            run: engine.get_run(run_id).await?,
+            run,
             snapshot,
             members: engine.list_members(run_id).await?,
             messages: engine.list_messages(run_id, None, None).await?,
@@ -196,6 +198,7 @@ impl AppService {
         step_id: Option<&str>,
     ) -> Result<StepsResponse, AppError> {
         let engine = &self.engine;
+        let run_state = Some(engine.snapshot(run_id).await?.state);
         let controls = engine.controls_view(run_id).await?;
         let Some(want) = step_id else {
             let proofs = engine.list_proofs(run_id, false).await?;
@@ -210,7 +213,11 @@ impl AppService {
             });
             let mut steps: Vec<StepRecord> = proofs.chain(turns).map(StepRecord::brief).collect();
             steps.sort_by(|a, b| a.created_at_utc().cmp(b.created_at_utc()));
-            return Ok(StepsResponse { steps, controls });
+            return Ok(StepsResponse {
+                steps,
+                controls,
+                run_state,
+            });
         };
         let id = |prefix: &str| {
             want.strip_prefix(prefix)
@@ -240,6 +247,7 @@ impl AppService {
         Ok(StepsResponse {
             steps: vec![step],
             controls,
+            run_state,
         })
     }
 

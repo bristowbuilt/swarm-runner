@@ -80,6 +80,7 @@ async fn seed_run(
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cost_usd: None,
+        unreported_cost_turns: 0,
         created_at_utc: at.clone(),
         updated_at_utc: at,
         finished_at_utc: None,

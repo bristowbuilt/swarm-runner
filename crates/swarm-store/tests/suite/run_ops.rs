@@ -23,6 +23,8 @@ fn builder(name: &str, token: &str) -> crate::common::Res<MemberSessionRow> {
             state: MemberState::Waiting,
             session_id: None,
             turns_used: 0,
+            current_turn_started_at: None,
+            last_activity_at: None,
         },
         auth_token: token.to_owned(),
         session_cost_usd: 0.0,

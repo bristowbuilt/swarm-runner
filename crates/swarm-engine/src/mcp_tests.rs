@@ -30,6 +30,8 @@ fn record(
         state: MemberState::Waiting,
         session_id: None,
         turns_used: 0,
+        current_turn_started_at: None,
+        last_activity_at: None,
     })
 }
 

@@ -133,6 +133,13 @@ pub trait WireProtocol: Send + Sync + 'static {
     /// The agent session id the worker currently holds.
     fn session_id(session: &Self::Session) -> Option<String>;
 
+    /// Whether the worker's stdio stream is clean and safe to park after `run_turn` returned `Ok`.
+    /// Protocols that finish a turn early (e.g. post-reply grace timeout without `agent_end`)
+    /// return `false` so the pool closes and evicts the worker instead of reusing it.
+    fn reusable(&self, _session: &Self::Session) -> bool {
+        true
+    }
+
     /// Asks the agent to stop an interrupted turn. `true` means the worker settled and can be
     /// reused; the default (`false`) has the pool kill it.
     fn cancel<'a>(
@@ -267,7 +274,7 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         };
         match result {
             Ok(Ok(outcome)) => {
-                if req.blinded {
+                if req.blinded || !self.protocol.reusable(&worker.session) {
                     worker.close().await;
                 } else {
                     self.park_or_close(key, worker).await;

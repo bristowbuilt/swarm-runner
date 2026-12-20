@@ -10,7 +10,8 @@ use crate::ids::{CommitSha, MemberName};
 use crate::ports::{Fault, RunRootState};
 use crate::scheduler_controls::prepare_many_reruns;
 use crate::scheduler_council_cards::{
-    bounce_without_environment_fault, open_single_family_card, open_surviving_findings_card,
+    bounce_without_environment_fault, incomplete_judge_drop_warning, open_single_family_card,
+    open_surviving_findings_card,
 };
 use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
@@ -323,6 +324,7 @@ fn open_incomplete_coverage_card(
     }
     options.push("Waive Blind Council".to_owned());
     options.push(DecisionChoice::OPTION_CANCEL.to_owned());
+    let drop_warning = incomplete_judge_drop_warning(can_drop);
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::CouncilEscalation,
@@ -331,7 +333,7 @@ fn open_incomplete_coverage_card(
         "Blind council incomplete: unreviewed hand-written files remain",
         format!(
             "The blind council did not cover every non-generated changed file; it cannot pass \
-             without full coverage.\n\n{summary}\n\n\
+             without full coverage.\n\n{summary}{drop_warning}\n\n\
              Choose `Re-run Judge` or `Reassign & Re-run` to re-run the incomplete judge(s) fresh \
              without waiving the council, `Waive Blind Council` to waive the `blind_council_passed` \
              gate on this tree, or reject (`Cancel Run`) to cancel the run."

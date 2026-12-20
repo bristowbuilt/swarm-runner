@@ -33,6 +33,7 @@ mod scheduler_final_override;
 mod scheduler_merge;
 mod scheduler_messages;
 mod scheduler_pause;
+mod scheduler_pause_classify;
 mod scheduler_plan_review;
 mod scheduler_rerun;
 mod scheduler_rerun_guard;

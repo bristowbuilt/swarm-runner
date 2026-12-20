@@ -158,6 +158,10 @@ pub struct MemberRecord {
     pub state: MemberState,
     pub session_id: Option<String>,
     pub turns_used: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_turn_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
 }
 
 /// Coarse model family used to enforce cross-family review independence.

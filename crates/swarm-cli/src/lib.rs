@@ -14,6 +14,7 @@
 mod args;
 mod local;
 mod ops;
+mod ops_run;
 
 use std::ffi::OsString;
 use std::sync::Arc;

@@ -108,6 +108,12 @@ impl EngineManager {
         self.run_entry(run_id).await
     }
 
+    /// Number of non-terminal runs registered in `hub.db` (without opening per-run DBs).
+    pub async fn active_run_count(&self) -> Result<usize, EngineError> {
+        self.reap().await;
+        Ok(self.shared.hub.count_active_runs().await?)
+    }
+
     pub async fn list_decisions(
         &self,
         run_id: Option<&RunId>,
@@ -117,8 +123,18 @@ impl EngineManager {
 
     /// The run's members (never their MCP tokens).
     pub async fn list_members(&self, run_id: &RunId) -> Result<Vec<MemberRecord>, EngineError> {
-        let rows = self.run_store(run_id).await?.list_members().await?;
-        Ok(rows.into_iter().map(|row| row.record).collect())
+        let store = self.run_store(run_id).await?;
+        let rows = store.list_members().await?;
+        let mut members: Vec<MemberRecord> = rows.into_iter().map(|row| row.record).collect();
+        if let Ok(ctx) = self.live(run_id).await {
+            ctx.member_activity.overlay(&mut members);
+        }
+        if members.iter().any(|m| m.last_activity_at.is_none())
+            && let Ok(turns) = store.list_turn_usage(false).await
+        {
+            crate::member_activity::overlay_turn_usage(&mut members, &turns);
+        }
+        Ok(members)
     }
 
     run_store_read! {
@@ -228,5 +244,100 @@ impl EngineManager {
                 .collect()
         };
         Ok((config, available))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use swarm_checks::ProjectCheckRegistry;
+    use swarm_core::ids::{CommitSha, RepoId, RunId};
+    use swarm_core::scheduler::RunState;
+    use swarm_core::types::Rigour;
+    use swarm_drivers::MockDriverExecutor;
+    use swarm_store::{HubRepoEntry, HubRunEntry};
+
+    use crate::{EngineManager, EngineOptions};
+
+    #[tokio::test]
+    async fn list_runs_and_active_count_read_hub_db_without_opening_run_dbs()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let hub_home = dir.path().join("hub");
+        let mut opts = EngineOptions::new(hub_home.clone());
+        opts.resume_runs = false;
+        let engine = EngineManager::open(
+            opts,
+            Arc::new(MockDriverExecutor::default()),
+            ProjectCheckRegistry::new(),
+        )
+        .await?;
+        let repo_id = RepoId::parse("repo-fast")?;
+        engine
+            .hub()
+            .register_repo(&HubRepoEntry {
+                id: repo_id.clone(),
+                name: "fast".to_owned(),
+                path: dir.path().to_string_lossy().into_owned(),
+                default_base_branch: "main".to_owned(),
+                github_enabled: false,
+                auto_land_pr: false,
+                auto_babysit_pr: false,
+                created_at_utc: "2026-12-01T00:00:00Z".to_owned(),
+            })
+            .await?;
+
+        let done_id = RunId::parse("run-done")?;
+        let live_id = RunId::parse("run-live")?;
+        let base_sha = CommitSha::parse(&"a".repeat(40))?;
+        for (id, state, unrep) in [
+            (&done_id, RunState::Completed, 4),
+            (&live_id, RunState::Running, 1),
+        ] {
+            engine
+                .hub()
+                .create_run(&HubRunEntry {
+                    id: id.clone(),
+                    repo_id: repo_id.clone(),
+                    title: id.as_str().to_owned(),
+                    goal: "test".to_owned(),
+                    rigour: Rigour::Standard,
+                    state,
+                    base_branch: "main".to_owned(),
+                    base_sha: base_sha.clone(),
+                    run_branch: format!("swarm/{id}"),
+                    run_root_path: dir.path().to_string_lossy().into_owned(),
+                    max_cost_usd: None,
+                    max_turns_per_worker: 20,
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    total_cost_usd: None,
+                    unreported_cost_turns: unrep,
+                    created_at_utc: "2026-12-01T00:00:00Z".to_owned(),
+                    updated_at_utc: "2026-12-01T00:00:00Z".to_owned(),
+                    finished_at_utc: state
+                        .is_terminal()
+                        .then(|| "2026-12-01T00:05:00Z".to_owned()),
+                    applied_at_utc: None,
+                })
+                .await?;
+            // Plant corrupt bytes where run.db would live: any open attempt would fail.
+            let run_dir = hub_home.join("runs").join(id.as_str());
+            std::fs::create_dir_all(&run_dir)?;
+            std::fs::write(run_dir.join("run.db"), b"not a sqlite db")?;
+        }
+
+        let runs = engine.list_runs(None).await?;
+        assert_eq!(runs.len(), 2);
+        let done = runs
+            .iter()
+            .find(|r| r.id == done_id)
+            .ok_or("missing done run")?;
+        assert_eq!(done.unreported_cost_turns, 4);
+        assert_eq!(engine.get_run(&done_id).await?.unreported_cost_turns, 4);
+        assert_eq!(engine.active_run_count().await?, 1);
+        assert!(engine.snapshot(&done_id).await.is_err());
+        Ok(())
     }
 }

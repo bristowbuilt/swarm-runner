@@ -66,6 +66,10 @@ pub(crate) async fn mirror(
     if prev.usage != next.usage {
         hub.update_run_usage(run_id, &next.usage, &now).await?;
     }
+    if prev.unreported_cost_turns != next.unreported_cost_turns {
+        hub.update_run_unreported_cost_turns(run_id, next.unreported_cost_turns, &now)
+            .await?;
+    }
     if prev.budget != next.budget {
         let b = &next.budget;
         hub.update_run_budget(run_id, b.max_cost_usd, b.max_turns_per_worker, &now)
@@ -123,6 +127,8 @@ pub(crate) async fn reconcile(hub: &HubStore, snapshot: &RunSnapshot) -> Result<
     let (run_id, now) = (&snapshot.run_id, now_utc());
     hub.update_run_state(run_id, snapshot.state, &now).await?;
     hub.update_run_usage(run_id, &snapshot.usage, &now).await?;
+    hub.update_run_unreported_cost_turns(run_id, snapshot.unreported_cost_turns, &now)
+        .await?;
     let b = &snapshot.budget;
     hub.update_run_budget(run_id, b.max_cost_usd, b.max_turns_per_worker, &now)
         .await?;

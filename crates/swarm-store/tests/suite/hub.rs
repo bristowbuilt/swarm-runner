@@ -40,6 +40,7 @@ fn run(id: &str, repo: &str) -> Res<HubRunEntry> {
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cost_usd: None,
+        unreported_cost_turns: 0,
         created_at_utc: format!("2026-12-10T00:00:0{}Z", id.len() % 10),
         updated_at_utc: "2026-12-10T00:00:00Z".to_owned(),
         finished_at_utc: None,
@@ -426,7 +427,7 @@ async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResul
     let hub = HubStore::open(&path).await?;
     let ver: i64 =
         crate::common::raw(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
     assert_eq!(ver, i64::try_from(swarm_store::HUB_SCHEMA_VERSION)?);
 
     let repos = hub.list_repos().await?;
@@ -443,8 +444,27 @@ async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResul
     let runs = hub.list_runs(Some(&repos[0].id)).await?;
     assert_eq!(runs.len(), 1);
     assert_eq!(
-        (runs[0].id.as_str(), runs[0].title.as_str()),
-        ("run-v2", "Existing run")
+        (
+            runs[0].id.as_str(),
+            runs[0].title.as_str(),
+            runs[0].unreported_cost_turns
+        ),
+        ("run-v2", "Existing run", 0)
     );
+    assert_eq!(hub.count_active_runs().await?, 1);
+    hub.update_run_unreported_cost_turns(&runs[0].id, 3, "2026-12-01T00:01:00Z")
+        .await?;
+    let updated = hub.get_run(&runs[0].id).await?.ok_or("missing run")?;
+    assert_eq!(updated.unreported_cost_turns, 3);
+    hub.update_run_state(&runs[0].id, RunState::Completed, "2026-12-01T00:02:00Z")
+        .await?;
+    assert_eq!(hub.count_active_runs().await?, 0);
+    let mut legacy_run = serde_json::to_value(&runs[0])?;
+    legacy_run
+        .as_object_mut()
+        .ok_or("run object")?
+        .remove("unreported_cost_turns");
+    let decoded: HubRunEntry = serde_json::from_value(legacy_run)?;
+    assert_eq!(decoded.unreported_cost_turns, 0);
     Ok(())
 }

@@ -39,6 +39,7 @@ async fn completed_run(fx: &Fixture) -> Res<HubRunEntry> {
         total_input_tokens: 1200,
         total_output_tokens: 340,
         total_cost_usd: Some(0.5),
+        unreported_cost_turns: 0,
         created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         updated_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         finished_at_utc: None,

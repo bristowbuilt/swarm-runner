@@ -33,6 +33,7 @@ use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, ro
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
 use crate::turn_attempt::{minutes, rescue_accepted_submission, usd_to_micros};
+use crate::verdict_salvage::try_salvage_verifier_outcome;
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -120,11 +121,24 @@ impl RunCtx {
                 .sync_routed_member(spec, &excluded, &mut active)
                 .await?;
             let attempt_start = Instant::now();
+            let activity_guard = self.member_activity.start_turn(&spec.member);
             let mut result = self.attempt(spec, cur_record, cur_choice).await;
+            drop(activity_guard);
+            self.member_activity.apply_to_record(cur_record);
             let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
                 rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
+            } else if let Some(salvaged) =
+                try_salvage_verifier_outcome(spec.role, spec.lens, &mut result, elapsed_ms)
+            {
+                tracing::warn!(
+                    run = %self.run_id,
+                    member = %spec.member,
+                    tag = salvaged.tag,
+                    note = %salvaged.note,
+                    "salvaged verifier verdict after stall/timeout"
+                );
             }
             let usage = normalize_attempt_usage(&mut result, elapsed_ms);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
@@ -288,6 +302,8 @@ impl RunCtx {
             state: MemberState::Waiting,
             session_id: None,
             turns_used: 0,
+            current_turn_started_at: None,
+            last_activity_at: None,
         });
         if spec.blinded || record.provider != choice.provider || record.model != choice.model {
             record.session_id = None;
@@ -309,6 +325,7 @@ impl RunCtx {
         choice: &ModelChoice,
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
+        self.member_activity.apply_to_record(record);
         // Stable per member: warm ACP/Pi workers keep the MCP config they were started with.
         let existing = self.store.get_member(&spec.member).await?;
         let session_cost_usd = match (&record.session_id, &existing) {

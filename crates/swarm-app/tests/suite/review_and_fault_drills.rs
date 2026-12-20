@@ -1,12 +1,21 @@
 //! End-to-end Hub/AppService drills for step-record + PR summary council coverage (complete
 //! and incomplete) and text-then-quota provider error quoting on step records and fault cards.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
-use swarm_app::{AppService, PrLandRequest, ResolveDecisionRequest, StepRecord};
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
+use axum::routing::any;
+use serde_json::json;
+use swarm_app::{
+    AppService, HubHttpClient, HubMcpTarget, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
+    ResolveDecisionRequest, StepRecord, build_router,
+};
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::Actor::Owner;
 use swarm_core::gates::DecisionKind;
@@ -21,11 +30,15 @@ use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
 use swarm_drivers::LiveDriverExecutor;
 use swarm_drivers::{DriverError, MockDriverExecutor};
 use swarm_github::MockGithubClient;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tower::ServiceExt;
 
 #[cfg(unix)]
 use crate::common::executable;
 use crate::common::{
-    Res, WAIT, base_engine_opts, git, init_git_repo, register_and_launch, wait_snapshot, write,
+    Res, WAIT, base_engine_opts, git, init_git_repo, mcp_call, register_and_launch, wait_snapshot,
+    write,
 };
 
 fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
@@ -319,5 +332,133 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
             && body.contains("1/2 hand-written file(s) reviewed — **unreviewed**: `src/b.rs`")
     );
     service.shutdown().await;
+    Ok(())
+}
+
+async fn spawn_swappable_hub(
+    service: Arc<AppService>,
+) -> Res<(String, Arc<RwLock<Router>>, tokio::task::JoinHandle<()>)> {
+    let slot = Arc::new(RwLock::new(build_router(service)));
+    let slot_ref = Arc::clone(&slot);
+    let proxy = Router::new().fallback(any(move |req: Request<Body>| {
+        let slot = Arc::clone(&slot_ref);
+        async move {
+            let router = slot.read().await.clone();
+            router.oneshot(req).await.unwrap_or_else(|e| match e {})
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy).await;
+    });
+    Ok((url, slot, server))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_slice_token_reload_compact_mcp_and_steps_run_state() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, home) = repo_with_origin(tmp.path())?;
+    let github = Arc::new(MockGithubClient::new());
+    let service1 =
+        Arc::new(mock_service(&home, two_file_mock(false, false), Arc::clone(&github)).await?);
+    let token1 = service1.hub_token().to_owned();
+    let (url, router_slot, server) = spawn_swappable_hub(Arc::clone(&service1)).await?;
+
+    let client = HubHttpClient::connect_for_home(&url, &home)
+        .await?
+        .ok_or("connect_for_home failed")?;
+    let target = HubMcpTarget::Http(client);
+
+    // Owner-only hub-mcp guard: agent cannot register a repo.
+    let reg_err = mcp_call(
+        &target,
+        "register_repo",
+        json!({ "path": repo.to_string_lossy() }),
+    )
+    .await
+    .err()
+    .ok_or("expected owner-only rejection for register_repo over hub-mcp")?;
+    assert!(reg_err.to_lowercase().contains("owner"), "{reg_err}");
+
+    let reg = service1
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Owner,
+        )
+        .await?;
+    let long_goal = format!("Deliver cross-slice integration {}", "x".repeat(300));
+    let run = service1
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: reg.id,
+                title: "cross-slice".to_owned(),
+                goal: long_goal,
+                rigour: Rigour::Standard,
+                max_cost_usd: None,
+                opt_in_flags: BTreeSet::new(),
+                models: None,
+            },
+            Owner,
+        )
+        .await?
+        .run_id;
+    assert_eq!(
+        service1.engine().wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+
+    // Compact list_runs & run_snapshot + inspect_steps run_state before Hub restart.
+    let runs = mcp_call(&target, "list_runs", json!({ "compact": true })).await?;
+    let run_entry = &runs["runs"][0];
+    let preview = run_entry["goal_preview"].as_str().ok_or("goal_preview")?;
+    assert!(preview.chars().count() <= 240 && preview.ends_with('…'));
+    assert!(run_entry.get("goal").is_none());
+    assert!(run_entry["unreported_cost_turns"].as_u64().unwrap_or(0) > 0);
+
+    let snap = mcp_call(
+        &target,
+        "run_snapshot",
+        json!({ "run_id": run.as_str(), "compact": true }),
+    )
+    .await?;
+    assert_eq!(snap["state"], "completed");
+    assert!(snap["unreported_cost_turns"].as_u64().unwrap_or(0) > 0);
+    assert!(snap.get("messages").is_none() && snap.get("turn_usage").is_none());
+    assert!(
+        snap["members"].as_array().is_some_and(
+            |ms| !ms.is_empty() && ms.iter().all(|m| m["last_activity_at"].is_string())
+        )
+    );
+
+    let steps = mcp_call(&target, "inspect_steps", json!({ "run_id": run.as_str() })).await?;
+    assert_eq!(steps["run_state"], "completed");
+    assert!(steps["steps"].as_array().is_some_and(|s| !s.is_empty()));
+
+    // Simulate Hub restart on the same hub_home (rotates hub.token on disk and in AppService).
+    service1.shutdown().await;
+    drop(service1);
+    let service2 = Arc::new(mock_service(&home, two_file_mock(false, false), github).await?);
+    assert_ne!(service2.hub_token(), token1);
+    *router_slot.write().await = build_router(Arc::clone(&service2));
+
+    // Existing HubHttpClient recovers from HTTP 401 via hub.token reload without reconnecting.
+    let snap2 = mcp_call(
+        &target,
+        "run_snapshot",
+        json!({ "run_id": run.as_str(), "compact": true }),
+    )
+    .await?;
+    assert_eq!(snap2["state"], "completed");
+    assert!(snap2["unreported_cost_turns"].as_u64().unwrap_or(0) > 0);
+
+    let steps2 = mcp_call(&target, "inspect_steps", json!({ "run_id": run.as_str() })).await?;
+    assert_eq!(steps2["run_state"], "completed");
+
+    service2.shutdown().await;
+    server.abort();
     Ok(())
 }

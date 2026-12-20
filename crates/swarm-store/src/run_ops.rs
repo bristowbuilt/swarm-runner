@@ -350,6 +350,8 @@ fn member_from_row(row: &Row<'_>) -> Result<MemberSessionRow, StoreError> {
             state: c.en("state")?,
             session_id: session_id.clone(),
             turns_used: c.uint("turns_used")?,
+            current_turn_started_at: None,
+            last_activity_at: None,
         },
         auth_token: c.text("auth_token")?,
         session_cost_usd: if session_id.is_some() { raw_cost } else { 0.0 },

@@ -32,6 +32,7 @@ mod mcp_server;
 #[cfg(test)]
 mod mcp_tests;
 mod mcp_tools;
+mod member_activity;
 mod merge;
 mod model_controls;
 mod model_router;
@@ -52,6 +53,7 @@ mod supervisor;
 mod sync;
 mod time;
 mod turn_attempt;
+mod verdict_salvage;
 mod wiring_check;
 
 pub use controls::ReassignModelSpec;

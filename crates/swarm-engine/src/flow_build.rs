@@ -23,7 +23,7 @@ use crate::error::EngineError;
 use crate::prompts::{
     BuildReply, DiffReviewReply, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, parse_reply, reply_contract,
 };
-use crate::review_batches::run_verifier_batches;
+use crate::review_batches::{format_diff_review_batch_prompt, run_verifier_batches};
 use crate::review_contract;
 use crate::review_input::ReviewPacket;
 use crate::scenario_check::verify_ticket_scenario_tests;
@@ -408,32 +408,15 @@ async fn run_diff_review_batches(
     followup: Option<DiffReviewFollowup>,
 ) -> Result<Option<(bool, String)>, EngineError> {
     let manifest = packet.format_manifest();
+    let c = commit.as_str();
     let Some(outcome) = run_verifier_batches::<DiffReviewReply, _, _, _>(
         ctx,
         turn,
         packet,
         followup,
         MAX_DIFF_COVERAGE_FOLLOWUPS,
-        |batch, idx, total| {
-            let note = crate::review_batches::batch_note(idx, total, false);
-            format!(
-                "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
-                 ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
-                 every hand-written file you reviewed.\n",
-                batch.render_diff()
-            )
-        },
-        |batch, idx, total, missing| {
-            let note = crate::review_batches::batch_note(idx, total, true);
-            format!(
-                "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
-                 Your previous sign-off missed these hand-written files: {}.\n\
-                 Review them below and list them in `reviewed_files`:\n\
-                 ```diff\n{}```\n",
-                missing.join(", "),
-                batch.render_diff()
-            )
-        },
+        |b, i, n| format_diff_review_batch_prompt(ticket_prompt, c, &manifest, b, i, n, None),
+        |b, i, n, m| format_diff_review_batch_prompt(ticket_prompt, c, &manifest, b, i, n, Some(m)),
         |reply| (reply.reviewed_files.as_slice(), reply.approved),
     )
     .await?

@@ -27,6 +27,67 @@ pub(crate) fn batch_note(idx: usize, total: usize, followup: bool) -> String {
     }
 }
 
+/// Returns `true` when this review turn is part of a multi-batch pass (`total > 1`) or carries
+/// a split-file chunk with `part < total`.
+pub(crate) fn is_multi_batch_turn(batch: &DiffBatch, total: usize) -> bool {
+    total > 1
+        || batch
+            .chunks
+            .iter()
+            .any(|c| c.part.is_some_and(|(part, chunk_total)| part < chunk_total))
+}
+
+/// Explicit per-batch JSON reply contract reminder emitted on multi-batch review prompts so
+/// reviewers never reply with plain-text acknowledgments like `"Ready for batch 2 of 6."`.
+/// Returns an empty string for single-batch turns with no split chunks.
+pub(crate) fn multi_batch_reply_reminder(batch: &DiffBatch, idx: usize, total: usize) -> String {
+    if !is_multi_batch_turn(batch, total) {
+        return String::new();
+    }
+    let scope = if total > 1 {
+        format!("batch {idx} of {total}")
+    } else {
+        "this partial diff batch".to_owned()
+    };
+    format!(
+        "\nIMPORTANT ({scope}): You MUST reply to this batch now using the exact required JSON \
+         reply contract (or its submit MCP tool) for the diff shown in this turn. Do NOT reply \
+         with a plain-text acknowledgment (such as \"Ready for batch 2 of 6.\") or wait for \
+         later batches before submitting valid JSON.\n"
+    )
+}
+
+/// Formats one `DiffReview` batch prompt (initial or coverage follow-up), appending
+/// [`multi_batch_reply_reminder`] whenever `total > 1` or a split chunk has `part < total`.
+pub(crate) fn format_diff_review_batch_prompt(
+    ticket_prompt: &str,
+    commit: &str,
+    manifest: &str,
+    batch: &DiffBatch,
+    idx: usize,
+    total: usize,
+    missing: Option<&[String]>,
+) -> String {
+    let note = batch_note(idx, total, missing.is_some());
+    let reminder = multi_batch_reply_reminder(batch, idx, total);
+    match missing {
+        None => format!(
+            "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
+             ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
+             every hand-written file you reviewed.\n{reminder}",
+            batch.render_diff()
+        ),
+        Some(missing) => format!(
+            "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
+             Your previous sign-off missed these hand-written files: {}.\n\
+             Review them below and list them in `reviewed_files`:\n\
+             ```diff\n{}```\n{reminder}",
+            missing.join(", "),
+            batch.render_diff()
+        ),
+    }
+}
+
 /// Outcome of a batched verifier pass after initial batches and bounded coverage follow-ups.
 pub(crate) struct BatchReviewOutcome<T> {
     pub last_reply: Option<T>,

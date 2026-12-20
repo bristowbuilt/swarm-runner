@@ -24,6 +24,8 @@ fn member_row(
             state: MemberState::Working,
             session_id: Some(format!("session-{name}")),
             turns_used: 4,
+            current_turn_started_at: None,
+            last_activity_at: None,
         },
         auth_token: token.to_owned(),
         session_cost_usd: 1.25,

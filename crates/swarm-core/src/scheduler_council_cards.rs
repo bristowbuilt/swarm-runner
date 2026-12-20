@@ -10,6 +10,18 @@ use crate::scheduler_pause::open_pause_decision;
 use crate::scheduler_types::{PauseReason, RunSnapshot};
 use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, RoleId};
 
+/// Warning note added to incomplete-coverage `CouncilEscalation` cards that offer
+/// `Proceed Without Judge` so owners inspect unparsed output before dropping a judge.
+pub(crate) const fn incomplete_judge_drop_warning(can_drop: bool) -> &'static str {
+    if can_drop {
+        "\n\nNote: Before choosing `Proceed Without Judge`, inspect `turn_usage.final_text` for \
+         any incomplete or timed-out judge step(s) (via `swarm-runner steps <run> <step>`) so \
+         unparsed or finished review output is not dropped blindly."
+    } else {
+        ""
+    }
+}
+
 /// Opens the surviving-findings escalation card. `bounce` carries the detail of a fix that
 /// failed to land when the escalation follows an exhausted bounce-retry budget.
 pub(crate) fn open_surviving_findings_card(
@@ -167,4 +179,83 @@ pub(crate) fn open_single_family_card(
         ];
     }
     Ok(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::controls::DecisionChoice;
+    use crate::council::{CouncilRound, ReviewCoverage};
+    use crate::gates::DecisionKind;
+    use crate::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
+    use crate::scheduler_council::handle_council_judge;
+    use crate::scheduler_types::RunSnapshot;
+    use crate::types::{BudgetConfig, ModelFamily, Rigour};
+
+    #[test]
+    fn incomplete_council_card_warns_before_proceed_without_judge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snap = RunSnapshot::new(
+            RepoId::parse("repo-1")?,
+            RunId::parse("run-council-warn")?,
+            Rigour::Standard,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            vec![ModelFamily::Claude, ModelFamily::OpenAi],
+            vec![],
+            BudgetConfig::default(),
+        )?;
+        let j1 = MemberName::parse("judge-1-1")?;
+        let j2 = MemberName::parse("judge-1-2")?;
+        snap.council = Some(CouncilRound::new(
+            "council-1".to_owned(),
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            0,
+            1,
+            vec![
+                (j1.clone(), ModelFamily::Claude),
+                (j2.clone(), ModelFamily::OpenAi),
+            ],
+            false,
+        )?);
+        let full = ReviewCoverage::from_submission(
+            vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+            vec![],
+            &["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+        );
+        let partial = ReviewCoverage::from_submission(
+            vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+            vec![],
+            &["src/a.rs".to_owned()],
+        );
+        let _ = handle_council_judge(
+            &mut snap,
+            "council-1",
+            &j1,
+            &ModelFamily::Claude,
+            vec![],
+            Some(full),
+        )?;
+        let _ = handle_council_judge(
+            &mut snap,
+            "council-1",
+            &j2,
+            &ModelFamily::OpenAi,
+            vec![],
+            Some(partial),
+        )?;
+        let card = snap
+            .decisions
+            .last()
+            .ok_or("expected CouncilEscalation card")?;
+        assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+        assert!(
+            card.options
+                .iter()
+                .any(|o| o == DecisionChoice::OPTION_PROCEED_WITHOUT_JUDGE)
+        );
+        assert!(card.body.contains("turn_usage.final_text"));
+        assert!(card.body.contains("Proceed Without Judge"));
+        Ok(())
+    }
 }

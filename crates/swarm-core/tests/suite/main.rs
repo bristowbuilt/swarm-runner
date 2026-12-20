@@ -11,6 +11,7 @@ mod final_verification;
 mod gates;
 mod model_contracts;
 mod paths_config;
+mod pause_fault_ordering;
 mod pause_rules;
 mod respec;
 mod scheduler_flows;
