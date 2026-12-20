@@ -45,7 +45,12 @@ pub fn verify_scenario_mapping(
             ));
             None
         } else {
-            match match_scenario(&norm_scenarios, item.scenario.trim(), &norm_scenario, ref_pos) {
+            match match_scenario(
+                &norm_scenarios,
+                item.scenario.trim(),
+                &norm_scenario,
+                ref_pos,
+            ) {
                 Ok(idx) => Some(idx),
                 Err(msg) => {
                     errors.push(msg);
@@ -238,7 +243,11 @@ mod tests {
         let Err(errors) = verify_scenario_mapping(&s, &refs) else {
             return Err("expected validation errors for blank fields".to_owned());
         };
-        assert!(errors.iter().any(|e| e.contains("scenario must not be blank")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("scenario must not be blank"))
+        );
         assert!(errors.iter().any(|e| e.contains("test must not be blank")));
         assert!(errors.iter().any(|e| e.contains("not covered")));
         Ok(())
@@ -287,16 +296,17 @@ mod tests {
         let Err(errors) = verify_scenario_mapping(&s, &refs) else {
             return Err("expected unmatched and ambiguous errors".to_owned());
         };
-        assert!(errors.iter().any(|e| e.contains("does not match")));
+        let has_err = |msg: &str| errors.iter().any(|e| e.contains(msg));
+        assert!(has_err("does not match"));
         assert!(errors.iter().any(|e| {
             e.contains("ambiguous") && e.contains("prefix match") && e.contains("1, 2")
         }));
         assert!(errors.iter().any(|e| {
             e.contains("ambiguous") && e.contains("substring match") && e.contains("1, 2")
         }));
-        assert!(errors.iter().any(|e| e.contains("scenario 1 is not covered")));
-        assert!(errors.iter().any(|e| e.contains("scenario 2 is not covered")));
-        assert!(!errors.iter().any(|e| e.contains("scenario 3 is not covered")));
+        assert!(has_err("scenario 1 is not covered"));
+        assert!(has_err("scenario 2 is not covered"));
+        assert!(!has_err("scenario 3 is not covered"));
         Ok(())
     }
 
@@ -307,11 +317,9 @@ mod tests {
         let Err(errors) = verify_scenario_mapping(&s, &refs) else {
             return Err("expected ambiguous exact match".to_owned());
         };
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("ambiguous") && e.contains("exact match") && e.contains("1, 2"))
-        );
+        assert!(errors.iter().any(|e| {
+            e.contains("ambiguous") && e.contains("exact match") && e.contains("1, 2")
+        }));
         Ok(())
     }
 
