@@ -24,6 +24,7 @@ use crate::prompts::{
     BuildReply, DiffReviewReply, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, parse_reply, reply_contract,
 };
 use crate::review_batches::run_verifier_batches;
+use crate::review_contract;
 use crate::review_input::ReviewPacket;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name};
@@ -286,7 +287,7 @@ pub(crate) async fn diff_review(
         SUBMIT_DIFF_SIGNOFF,
         r#"{"approved": true, "summary": "why", "reviewed_files": ["src/x.rs"]}"#,
     );
-    let ticket_prompt = compose_ticket_prompt(&ticket, &snap.tickets);
+    let ticket_prompt = review_contract::compose_diff_review_context(&ctx.goal, &snap, &ticket);
     let Some((approved, summary)) =
         run_diff_review_batches(ctx, &mut turn, &ticket_prompt, commit, &packet, followup).await?
     else {

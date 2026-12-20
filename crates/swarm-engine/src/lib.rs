@@ -39,6 +39,7 @@ mod plan_gate;
 mod prompts;
 mod recover;
 mod review_batches;
+mod review_contract;
 mod review_generated;
 mod review_input;
 mod runtime;
