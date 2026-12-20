@@ -197,6 +197,10 @@ async fn run_prompt_with_grace(
                     member = %req.member,
                     "pi rpc hung after completed assistant reply without agent_end; keeping captured output"
                 );
+                if !req.blinded {
+                    let abort_id = session.next_id("abort");
+                    let _ = io.send(&json!({ "id": abort_id, "type": "abort" })).await;
+                }
                 acc.done = true;
                 break;
             }

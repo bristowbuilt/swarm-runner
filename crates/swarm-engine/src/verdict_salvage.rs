@@ -119,9 +119,7 @@ pub(crate) fn extract_strict_json_object(text: &str) -> Option<Value> {
         return None;
     }
     for (start, _) in trimmed.match_indices('{') {
-        if let Some(prev) = trimmed[..start].trim_end().chars().last()
-            && matches!(prev, ':' | ',' | '[' | '{')
-        {
+        if has_unclosed_json_container(&trimmed[..start]) {
             continue;
         }
         if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&trimmed[start..]) {
@@ -129,6 +127,37 @@ pub(crate) fn extract_strict_json_object(text: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// True when `prefix` contains an unclosed `{` or `[` outside JSON string literals,
+/// indicating a subsequent `{` is nested inside a truncated outer JSON container rather than
+/// starting a standalone JSON object after prose.
+fn has_unclosed_json_container(prefix: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for ch in prefix.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => brace_depth = brace_depth.saturating_add(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth = bracket_depth.saturating_add(1),
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    brace_depth > 0 || bracket_depth > 0
 }
 
 fn strip_json_fence_tag(body: &str) -> &str {
@@ -195,7 +224,17 @@ mod tests {
         .ok_or("expected DiffReview timeout to salvage")?;
         assert_eq!(salvaged.tag, "salvaged_from_timeout");
         assert!(salvaged.note.contains("salvaged_from_timeout"));
-        assert!(matches!(timed_out, Ok(ref o) if o.status == TurnStatus::Completed));
+        let colon_prose = format!("Here is my verdict:\n{valid}");
+        let mut colon_stalled = Ok(outcome(TurnStatus::Stalled, &colon_prose));
+        let salvaged = try_salvage_verifier_outcome(
+            RoleId::Verifier,
+            Some(VerifierLens::DiffReview),
+            &mut colon_stalled,
+            1500,
+        )
+        .ok_or("expected DiffReview after colon-terminated prose to salvage")?;
+        assert_eq!(salvaged.tag, "salvaged_from_stall");
+        assert!(matches!(colon_stalled, Ok(ref o) if o.status == TurnStatus::Completed));
         Ok(())
     }
 
@@ -222,6 +261,18 @@ mod tests {
         );
         assert!(salvaged.is_some_and(|s| s.tag == "salvaged_from_timeout"));
         assert!(matches!(timed_out, Ok(ref o) if o.status == TurnStatus::Completed));
+
+        // Colon-terminated prose before unfenced JSON must salvage cleanly.
+        let with_colon_prose = format!("Here is my verdict:\n{valid}");
+        let mut colon_stalled = Ok(outcome(TurnStatus::Stalled, &with_colon_prose));
+        let salvaged = try_salvage_verifier_outcome(
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            &mut colon_stalled,
+            600,
+        );
+        assert!(salvaged.is_some_and(|s| s.tag == "salvaged_from_stall"));
+        assert!(matches!(colon_stalled, Ok(ref o) if o.status == TurnStatus::Completed));
     }
 
     #[test]
@@ -231,8 +282,9 @@ mod tests {
             r#"{"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs""#,
             // Trailing truncated text after valid JSON
             r#"{"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs"]} wait let me also"#,
-            // Nested inside unclosed outer JSON
+            // Nested inside unclosed outer JSON object or array
             r#"{"outer": {"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs"]}"#,
+            r#"[{"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs"]}"#,
             // Missing required `approved` field
             r#"{"summary": "ok", "reviewed_files": ["src/a.rs"]}"#,
             // Empty `reviewed_files`
