@@ -143,6 +143,8 @@ impl EngineManager {
                 .await?
                 .unwrap_or_else(|| "main".to_owned()),
             github_enabled: false,
+            auto_land_pr: false,
+            auto_babysit_pr: false,
             created_at_utc: now_utc(),
         };
         self.shared.hub.register_repo(&entry).await?;

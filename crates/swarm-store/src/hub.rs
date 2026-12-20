@@ -19,7 +19,8 @@ pub struct HubStore {
     pub(crate) db: Db,
 }
 
-const REPO_COLS: &str = "id, name, path, default_base_branch, github_enabled, created_at";
+const REPO_COLS: &str = "id, name, path, default_base_branch, github_enabled, \
+    auto_land_pr, auto_babysit_pr, created_at";
 const RUN_COLS: &str = "id, repo_id, title, goal, rigour, state, base_branch, base_sha, \
     run_branch, run_root_path, max_cost_usd, max_turns_per_worker, total_input_tokens, \
     total_output_tokens, total_cost_usd, created_at, updated_at, finished_at, applied_at";
@@ -49,13 +50,17 @@ impl HubStore {
         self.db
             .write(move |conn| {
                 conn.execute(
-                    &format!("INSERT INTO repos ({REPO_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
+                    &format!(
+                        "INSERT INTO repos ({REPO_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                    ),
                     params![
                         repo.id.as_str(),
                         repo.name,
                         repo.path,
                         repo.default_base_branch,
                         repo.github_enabled,
+                        repo.auto_land_pr,
+                        repo.auto_babysit_pr,
                         repo.created_at_utc,
                     ],
                 )?;
@@ -105,6 +110,27 @@ impl HubStore {
                 let changed = conn.execute(
                     "UPDATE repos SET default_base_branch = ?2, github_enabled = ?3 WHERE id = ?1",
                     params![id, branch, github_enabled],
+                )?;
+                expect_one(changed, "repo", id)
+            })
+            .await
+    }
+
+    pub async fn update_repo(
+        &self,
+        id: &RepoId,
+        default_base_branch: &str,
+        github_enabled: bool,
+        auto_land_pr: bool,
+        auto_babysit_pr: bool,
+    ) -> Result<(), StoreError> {
+        let (id, branch) = (id.as_str().to_owned(), default_base_branch.to_owned());
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE repos SET default_base_branch = ?2, github_enabled = ?3, \
+                     auto_land_pr = ?4, auto_babysit_pr = ?5 WHERE id = ?1",
+                    params![id, branch, github_enabled, auto_land_pr, auto_babysit_pr],
                 )?;
                 expect_one(changed, "repo", id)
             })
@@ -292,6 +318,8 @@ fn repo_from_row(row: &Row<'_>) -> Result<HubRepoEntry, StoreError> {
         path: c.text("path")?,
         default_base_branch: c.text("default_base_branch")?,
         github_enabled: c.bool("github_enabled")?,
+        auto_land_pr: c.bool("auto_land_pr")?,
+        auto_babysit_pr: c.bool("auto_babysit_pr")?,
         created_at_utc: c.text("created_at")?,
     })
 }

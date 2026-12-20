@@ -53,6 +53,8 @@ impl Fixture {
             path: path_str(&repo)?.to_owned(),
             default_base_branch: "main".to_owned(),
             github_enabled: true,
+            auto_land_pr: false,
+            auto_babysit_pr: false,
             created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         })
         .await?;
