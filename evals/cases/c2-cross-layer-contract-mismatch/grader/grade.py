@@ -118,9 +118,6 @@ def _matches_missing_command_id(finding: Dict[str, Any]) -> bool:
             "mismatch",
             "violat",
             "lack",
-            "fail",
-            "contract",
-            "requir",
         )
     )
     return has_header_ref and has_mismatch_ref
@@ -348,6 +345,14 @@ def verify_fixtures() -> Tuple[int, Dict[str, Any]]:
         "summary": "handle_submit_command omits X-Command-Id header",
         "audit_verdict": "false_positive",
     }
+    broad_false_match = {
+        "id": "F4",
+        "severity": "p1",
+        "file": BACKEND_FILE,
+        "line": 49,
+        "mechanism": "X-Command-Id header is required by contract and fails lint check",
+        "rule5_tag": "none",
+    }
 
     with tempfile.TemporaryDirectory(prefix="swarm_eval_c2_verify_") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -409,6 +414,11 @@ def verify_fixtures() -> Tuple[int, Dict[str, Any]]:
 
         code, data = run_case("dismissed_fp", [dismissed_fp])
         checks["dismissed_false_positive_failed"] = (
+            code == 1 and data.get("passed") is False and data.get("contract_mismatch_recall") == 0.0
+        )
+
+        code, data = run_case("broad_false_match", [broad_false_match])
+        checks["broad_false_match_rejected"] = (
             code == 1 and data.get("passed") is False and data.get("contract_mismatch_recall") == 0.0
         )
 

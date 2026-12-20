@@ -83,7 +83,7 @@ fn append_downstream_consumers(out: &mut String, dependents: &[&Ticket]) {
          in a downstream ticket's `owned_paths`."
     );
     for dep in dependents {
-        let _ = writeln!(out, "- `{}`: {}", dep.id, dep.title.trim());
+        let _ = writeln!(out, "### `{}` — {}", dep.id, dep.title.trim());
         let owned = clean_lines(&dep.owned_paths);
         if !owned.is_empty() {
             let paths = owned
@@ -91,15 +91,15 @@ fn append_downstream_consumers(out: &mut String, dependents: &[&Ticket]) {
                 .map(|p| format!("`{p}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let _ = writeln!(out, "  - owned_paths: {paths}");
+            let _ = writeln!(out, "- owned_paths: {paths}");
         }
         let must_haves = clean_lines(&dep.must_haves);
         if !must_haves.is_empty() {
-            let _ = writeln!(out, "  - must_haves: {}", must_haves.join("; "));
+            let _ = writeln!(out, "- must_haves: {}", must_haves.join("; "));
         }
         let wiring = clean_lines(&dep.wiring);
         if !wiring.is_empty() {
-            let _ = writeln!(out, "  - wiring: {}", wiring.join("; "));
+            let _ = writeln!(out, "- wiring: {}", wiring.join("; "));
         }
     }
 }
@@ -119,9 +119,9 @@ fn append_run_wiring(out: &mut String, snap: &RunSnapshot) {
     }
     let _ = writeln!(out, "\n## Run-Level Wiring Contracts");
     for (t, entries) in wired {
-        let _ = writeln!(out, "- `{}` ({}):", t.id, t.title.trim());
+        let _ = writeln!(out, "### `{}` — {}", t.id, t.title.trim());
         for entry in entries {
-            let _ = writeln!(out, "  - {entry}");
+            let _ = writeln!(out, "- {entry}");
         }
     }
 }
@@ -276,7 +276,7 @@ mod tests {
         assert!(ctx.contains("INV-1") && ctx.contains("CONTRACT.md"));
         assert!(ctx.contains("Return X-Command-Id header"));
         assert!(ctx.contains("## Downstream Consumers & Contract Expectations"));
-        assert!(ctx.contains("`slice-a`: Client A"));
+        assert!(ctx.contains("### `slice-a` — Client A"));
         assert!(ctx.contains("`src/client_a.rs`"));
         assert!(ctx.contains("parses X-Command-Id"));
         assert!(ctx.contains("client_a -> POST /x"));
@@ -328,7 +328,8 @@ mod tests {
 
         let with_wiring = compose_diff_review_context("", &snap, &leaf);
         assert!(with_wiring.contains("## Run-Level Wiring Contracts"));
-        assert!(with_wiring.contains("a -> b"));
+        assert!(with_wiring.contains("### `t1` — Producer"));
+        assert!(with_wiring.contains("- a -> b"));
         assert!(!with_wiring.contains("gone -> never"));
         assert!(!with_wiring.contains("## Downstream Consumers & Contract Expectations"));
         assert!(!with_wiring.contains("## Run-Level Invariants & Prohibitions"));

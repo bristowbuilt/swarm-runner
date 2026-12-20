@@ -171,10 +171,11 @@ impl ReviewPacket {
     }
 
     /// Moves hand-written files named in `priority` to the front while preserving order.
+    /// Strips trailing numeric `:line` and `:line:col` suffixes before repo-path normalization.
     pub(crate) fn prioritize_paths(&mut self, priority: &[String]) {
         let wanted: BTreeSet<String> = priority
             .iter()
-            .filter_map(|p| normalize_repo_path(p))
+            .filter_map(|p| normalize_repo_path(strip_line_col_suffix(p)))
             .collect();
         if wanted.is_empty() {
             return;
@@ -463,3 +464,24 @@ pub(crate) async fn record_turn_coverage(
     }
     Ok(())
 }
+
+/// Strips trailing numeric `:line` or `:line:col` suffixes from a finding path before
+/// `normalize_repo_path`, leaving paths without numeric line suffixes intact.
+pub(crate) fn strip_line_col_suffix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for _ in 0..2 {
+        let Some((head, tail)) = s.rsplit_once(':') else {
+            break;
+        };
+        if !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+#[path = "review_input_tests.rs"]
+mod tests;

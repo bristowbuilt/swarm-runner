@@ -110,6 +110,28 @@ pub(crate) fn compose_blind_judge_brief(
     )
 }
 
+/// Renders all non-cancelled tickets' acceptance scenarios as a flat, anonymized markdown
+/// section (never including `ticket.id` or `ticket.title`) for blind judge and audit briefs.
+pub(crate) fn render_anonymized_acceptance_scenarios(snap: &RunSnapshot) -> Option<String> {
+    let scenarios: Vec<&str> = snap
+        .tickets
+        .iter()
+        .filter(|t| t.state != TicketState::Cancelled)
+        .flat_map(|t| t.acceptance_scenarios.iter())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if scenarios.is_empty() {
+        return None;
+    }
+    let mut out = String::from("## Acceptance scenarios to audit\n");
+    for scenario in scenarios {
+        let _ = writeln!(out, "- {scenario}");
+    }
+    Some(out)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "pure brief formatter testable without RunCtx"
@@ -126,19 +148,8 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
 ) -> String {
     let mut out = format!("Goal of the change:\n{}\n", goal.trim());
 
-    let tickets_with_scenarios: Vec<_> = snap
-        .tickets
-        .iter()
-        .filter(|t| t.state != TicketState::Cancelled && !t.acceptance_scenarios.is_empty())
-        .collect();
-    if !tickets_with_scenarios.is_empty() {
-        out.push_str("\n## Acceptance scenarios to audit\n");
-        for ticket in tickets_with_scenarios {
-            let _ = writeln!(out, "### `{}` — {}", ticket.id, ticket.title.trim());
-            for scenario in &ticket.acceptance_scenarios {
-                let _ = writeln!(out, "- {}", scenario.trim());
-            }
-        }
+    if let Some(scenarios) = render_anonymized_acceptance_scenarios(snap) {
+        let _ = write!(out, "\n{scenarios}");
     }
 
     let checks = final_check_lines(snap);
@@ -182,7 +193,8 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
 
     out.push_str(
         "\nThe working directory is a `.git`-free export of the finished code (you may read any \
-         file in it). ",
+         file in it). When a diff changes a public interface or export, inspect its cross-file \
+         callers and imports in the export to verify contracts stay aligned. ",
     );
     let batch_files = batch
         .files
