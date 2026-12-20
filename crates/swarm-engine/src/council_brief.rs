@@ -157,15 +157,13 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         }
     }
 
-    if let Some(audit) = facts
+    if let Some(a) = facts
         .wiring_audit
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        out.push('\n');
-        out.push_str(audit);
-        out.push('\n');
+        let _ = write!(out, "\n{a}\n");
     }
 
     out.push('\n');

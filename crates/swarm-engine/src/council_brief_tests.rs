@@ -213,3 +213,127 @@ fn wiring_audit_emits_after_run_facts_and_omits_when_empty()
     assert!(!blank_brief.contains("## Mechanical Wiring Audit"));
     Ok(())
 }
+
+// Tests for `crate::wiring_check` live here to keep `wiring_check.rs` within the 500-LOC cap
+// without adding files outside this ticket's `owned_paths`.
+async fn git_ok(r: &std::path::Path, a: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let out = crate::wiring_check::run_git(r, a).await.ok_or("git")?;
+    assert!(out.status.success(), "{a:?}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[test]
+fn wiring_check_extracts_filters_dedups_and_formats() {
+    use crate::wiring_check::{
+        Lang, UnusedPublicSymbol as Sym, clean_src, extract_diff_symbols, extract_sym,
+        format_wiring_audit, is_test_path,
+    };
+
+    let cases = [
+        (
+            Lang::Rs,
+            "pub async fn sync_now() {}",
+            Some(("fn", "sync_now")),
+        ),
+        (Lang::Rs, "#[inline] pub struct W;", Some(("struct", "W"))),
+        (Lang::Rs, "pub static mut C: u8 = 0;", Some(("static", "C"))),
+        (Lang::Rs, "pub(crate) fn i() {}", None),
+        (Lang::Rs, "pub(super) struct P;", None),
+        (Lang::Rs, "pub(in crate::a) enum E {}", None),
+        (Lang::Rs, "pub use foo::Bar;", None),
+        (
+            Lang::Sw,
+            "@MainActor public final class A {}",
+            Some(("class", "A")),
+        ),
+        (Lang::Sw, "public class func sh() {}", Some(("func", "sh"))),
+        (Lang::Sw, "open func ov() {}", Some(("func", "ov"))),
+        (Lang::Sw, "private func hidden() {}", None),
+        (
+            Lang::Ts,
+            "export default function D() {}",
+            Some(("function", "D")),
+        ),
+        (Lang::Ts, "export const enum F { A }", Some(("enum", "F"))),
+        (Lang::Ts, "export { foo };", None),
+    ];
+    for (lang, src, exp) in cases {
+        assert_eq!(
+            extract_sym(lang, src),
+            exp.map(|(k, n)| (k, n.to_owned())),
+            "{src}"
+        );
+    }
+    let mk = |s: &str, l| Sym {
+        file: "src/a.rs".into(),
+        line: l,
+        kind: "fn",
+        symbol: s.into(),
+    };
+    let diff = "diff --git a/src/a.rs b/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,4 @@\n+pub fn new() {}\n+pub fn orphan() {}\n+pub fn orphan() {}\n+pub(crate) fn p() {}\ndiff --git a/src/a_tests.rs b/src/a_tests.rs\n+++ b/src/a_tests.rs\n@@ -0,0 +1 @@\n+pub fn t() {}\ndiff --git a/Generated/G.swift b/Generated/G.swift\n+++ b/Generated/G.swift\n@@ -0,0 +1 @@\n+public func g() {}\n";
+    assert_eq!(extract_diff_symbols(diff, &[]), vec![mk("orphan", 2)]);
+    assert!(is_test_path("ios/VortaTests/F.swift"));
+    assert!(is_test_path("a.test.tsx"));
+    assert!(!is_test_path("src/contest/r.rs"));
+    let (clean, _) = clean_src(
+        "pub fn live() {}\n#[cfg(test)]\nmod t { pub fn h() { dead(); } }\npub fn ok() {}\n",
+        Some(Lang::Rs),
+    );
+    assert!(clean.contains("live") && clean.contains("ok"));
+    assert!(!clean.contains("dead") && !clean.contains("h()"));
+    assert_eq!(format_wiring_audit(&[], 10), None);
+    assert_eq!(format_wiring_audit(&[mk("a", 1)], 0), None);
+    let md = format_wiring_audit(&[mk("a", 1), mk("b", 2), mk("c", 3)], 2).unwrap_or_default();
+    assert!(md.contains("## Mechanical Wiring Audit"));
+    assert!(md.contains("`a`") && md.contains("`b`") && !md.contains("`c`"));
+    assert!(md.contains("1 more omitted"));
+}
+
+#[tokio::test]
+async fn wiring_check_scans_commits_on_non_checked_out_branch()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::wiring_check::{UnusedPublicSymbol as Sym, scan_unwired_public_symbols};
+
+    let dir = tempfile::tempdir()?;
+    let r = dir.path();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "t@e.com"],
+        &["config", "user.name", "t"],
+    ] {
+        git_ok(r, args).await?;
+    }
+    std::fs::create_dir_all(r.join("src"))?;
+    std::fs::write(r.join("src/lib.rs"), "pub fn base_fn() {}\n")?;
+    git_ok(r, &["add", "."]).await?;
+    git_ok(r, &["commit", "-m", "base"]).await?;
+    let base = git_ok(r, &["rev-parse", "HEAD"]).await?;
+
+    std::fs::write(
+        r.join("src/api.rs"),
+        "pub fn wired_fn() {}\npub fn orphan_fn() {}\npub(crate) fn priv_fn() {}\n#[cfg(test)]\nmod t { pub fn cfg_fn() {} fn call() { orphan_fn(); } }\n",
+    )?;
+    std::fs::write(
+        r.join("src/caller.rs"),
+        "fn call() { crate::api::wired_fn(); }\n#[cfg(test)]\nmod tests { fn t() { crate::api::orphan_fn(); } }\n",
+    )?;
+    git_ok(r, &["add", "."]).await?;
+    git_ok(r, &["commit", "-m", "feat"]).await?;
+    let head = git_ok(r, &["rev-parse", "HEAD"]).await?;
+    git_ok(r, &["checkout", &base]).await?;
+
+    assert_eq!(
+        scan_unwired_public_symbols(r, &base, &head, &[]).await,
+        vec![Sym {
+            file: "src/api.rs".into(),
+            line: 2,
+            kind: "fn",
+            symbol: "orphan_fn".into(),
+        }]
+    );
+    assert_eq!(
+        scan_unwired_public_symbols(r, "badref", &head, &[]).await,
+        Vec::new()
+    );
+    Ok(())
+}
