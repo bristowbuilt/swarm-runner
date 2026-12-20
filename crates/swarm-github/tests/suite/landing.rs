@@ -81,6 +81,80 @@ fn body_reports_spend_badge_and_waived_gates() {
     assert!(flagged.contains("| unknown |"));
 }
 
+fn summary_with_goal(goal: String) -> RunPrSummary {
+    RunPrSummary {
+        goal,
+        rigour: Rigour::Standard,
+        ticket_count: 1,
+        input_tokens: 10,
+        output_tokens: 20,
+        cost_usd: Some(0.1),
+        degraded_single_family: false,
+        council_notes: Vec::new(),
+        waived_gates: Vec::new(),
+        council_coverage: Vec::new(),
+        generated_files: Vec::new(),
+        inherited_baseline_failures: Vec::new(),
+    }
+}
+
+fn extract_goal(body: &str) -> Option<&str> {
+    let after = body.split_once("**Goal:** ")?.1;
+    Some(after.split_once("\n\n| Rigour |")?.0)
+}
+
+#[test]
+fn body_preserves_goal_up_to_1500_chars_without_truncation() -> TestResult {
+    let exact_ascii = "a".repeat(1_500);
+    let body = render_pr_body(&summary_with_goal(format!("  {exact_ascii}\n  ")));
+    let rendered = extract_goal(&body).ok_or("missing goal section")?;
+    assert_eq!(rendered, exact_ascii);
+    assert!(!rendered.contains("… [truncated]"));
+
+    let exact_utf8: String = ['é', '漢', '🚀'].into_iter().cycle().take(1_500).collect();
+    let utf8_body = render_pr_body(&summary_with_goal(exact_utf8.clone()));
+    let rendered_utf8 = extract_goal(&utf8_body).ok_or("missing goal section")?;
+    assert_eq!(rendered_utf8, exact_utf8);
+    assert!(!rendered_utf8.contains("… [truncated]"));
+    Ok(())
+}
+
+#[test]
+fn body_truncates_ascii_goal_exceeding_1500_chars() -> TestResult {
+    let mut goal = "x".repeat(1_499);
+    goal.push(' ');
+    goal.push_str(&"y".repeat(250));
+    let expected_prefix = goal.chars().take(1_500).collect::<String>();
+    assert_eq!(expected_prefix.chars().count(), 1_500);
+
+    let body = render_pr_body(&summary_with_goal(goal));
+    let rendered = extract_goal(&body).ok_or("missing goal section")?;
+    assert_eq!(rendered, format!("{expected_prefix}\n\n… [truncated]"));
+    Ok(())
+}
+
+#[test]
+fn body_truncates_multibyte_utf8_goal_on_char_boundary() -> TestResult {
+    let goal: String = ['漢', '🚀', 'é', '界']
+        .into_iter()
+        .cycle()
+        .take(1_650)
+        .collect();
+    assert!(goal.len() > 1_650);
+    let expected_prefix: String = goal.chars().take(1_500).collect();
+    assert_eq!(expected_prefix.chars().count(), 1_500);
+
+    let body = render_pr_body(&summary_with_goal(goal));
+    let rendered = extract_goal(&body).ok_or("missing goal section")?;
+    let (prefix, marker) = rendered
+        .split_once("\n\n… [truncated]")
+        .ok_or("missing truncation marker")?;
+    assert_eq!(marker, "");
+    assert_eq!(prefix, expected_prefix);
+    assert_eq!(prefix.chars().count(), 1_500);
+    Ok(())
+}
+
 #[tokio::test]
 async fn lands_pushes_and_updates_one_pr_idempotently() -> TestResult {
     let fx = Fixture::new().await?;
