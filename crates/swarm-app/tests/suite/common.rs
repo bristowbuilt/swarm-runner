@@ -164,6 +164,7 @@ pub(crate) async fn register_and_launch(
                 UpdateRepoRequest {
                     default_base_branch: None,
                     github_enabled: Some(true),
+                    ..UpdateRepoRequest::default()
                 },
                 Actor::Owner,
             )
