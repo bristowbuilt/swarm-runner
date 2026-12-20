@@ -89,8 +89,22 @@ pub struct RunArgs {
     /// Repo path (registered on first use) or repo id.
     #[arg(long)]
     pub repo: String,
-    #[arg(long)]
-    pub goal: String,
+    /// Inline goal description (mutually exclusive with `--spec-file`).
+    #[arg(
+        long,
+        conflicts_with = "spec_file",
+        required_unless_present = "spec_file"
+    )]
+    pub goal: Option<String>,
+    /// Path to a UTF-8 file containing the run's goal/spec (mutually exclusive with `--goal`).
+    #[arg(
+        long,
+        visible_alias = "goal-file",
+        value_name = "PATH",
+        conflicts_with = "goal",
+        required_unless_present = "goal"
+    )]
+    pub spec_file: Option<PathBuf>,
     #[arg(long)]
     pub title: Option<String>,
     #[arg(long, value_enum, default_value = "standard")]
@@ -123,7 +137,10 @@ pub enum Command {
     Run(RunArgs),
     /// Show runs, or one run's snapshot.
     Status {
-        #[arg(long)]
+        /// Run id to inspect (positional shorthand for `--run <RUN>`).
+        #[arg(value_name = "RUN_ID", conflicts_with = "run")]
+        run_id: Option<String>,
+        #[arg(long, conflicts_with = "run_id")]
         run: Option<String>,
         #[arg(long)]
         repo: Option<String>,
