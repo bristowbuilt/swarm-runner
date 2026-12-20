@@ -175,9 +175,10 @@ impl WorkflowScheduler {
                 ticket_id,
                 builder,
                 commit_sha,
+                handoff_summary,
             } => {
                 require_state(snapshot, running, "BuilderCommitted")?;
-                handle_builder_committed(snapshot, &ticket_id, builder, commit_sha)
+                handle_builder_committed(snapshot, &ticket_id, builder, commit_sha, handoff_summary)
             }
             SchedulerEvent::FastCheckCompleted {
                 ticket_id,
