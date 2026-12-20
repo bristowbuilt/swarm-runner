@@ -62,8 +62,10 @@ mod tests {
 
     #[test]
     fn parse_command_ack_rejects_unexpected_status() {
-        let resp =
-            HttpResponse::new(500, "err").with_header(REQUIRED_COMMAND_ID_HEADER, "cmd-42");
-        assert_eq!(parse_command_ack(&resp), Err(ClientError::UnexpectedStatus(500)));
+        let resp = HttpResponse::new(500, "err").with_header(REQUIRED_COMMAND_ID_HEADER, "cmd-42");
+        assert_eq!(
+            parse_command_ack(&resp),
+            Err(ClientError::UnexpectedStatus(500))
+        );
     }
 }
