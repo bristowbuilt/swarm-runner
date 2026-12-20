@@ -4,6 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::error::EngineError;
+use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
 use crate::prompts::{
     SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN,
     SUBMIT_PLAN_REVIEW, SUBMIT_SPEC, SUBMIT_SPEC_VERDICT,
@@ -37,6 +38,44 @@ fn obj(props: &[(&str, Value)], required: &[&str]) -> Value {
     }
 }
 
+fn spec_brief_schema() -> Value {
+    obj(
+        &[
+            (
+                "requirements",
+                arr(&obj(
+                    &[
+                        ("id", ty("string")),
+                        ("summary", ty("string")),
+                        ("source", ty("string")),
+                    ],
+                    &["id", "summary", "source"],
+                )),
+            ),
+            (
+                "invariants",
+                arr(&obj(
+                    &[
+                        ("id", ty("string")),
+                        ("rule", ty("string")),
+                        ("source", ty("string")),
+                    ],
+                    &["id", "rule", "source"],
+                )),
+            ),
+            (
+                "existing_patterns",
+                arr(&obj(
+                    &[("existing_path", ty("string")), ("pattern", ty("string"))],
+                    &["existing_path", "pattern"],
+                )),
+            ),
+            ("non_goals", str_arr()),
+        ],
+        &["requirements"],
+    )
+}
+
 fn ticket_schema() -> Value {
     obj(
         &[
@@ -46,6 +85,11 @@ fn ticket_schema() -> Value {
             ("owned_paths", str_arr()),
             ("depends_on", str_arr()),
             ("acceptance_scenarios", str_arr()),
+            ("covers_requirements", str_arr()),
+            ("must_haves", str_arr()),
+            ("reference_files", str_arr()),
+            ("wiring", str_arr()),
+            ("handoff_summary", json!({ "type": ["string", "null"] })),
         ],
         &["id", "title", "goal", "owned_paths"],
     )
@@ -76,11 +120,15 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
             &[("channel", ty("string")), ("after_seq", ty("integer"))],
             &[],
         ),
+        SUBMIT_SPEC_BRIEF => spec_brief_schema(),
         SUBMIT_PLAN | "append_tickets" => obj(&[("tickets", arr(&ticket_schema()))], &["tickets"]),
         SUBMIT_PLAN_REVIEW => obj(
             &[
                 ("verdict", str_enum(&["approve", "revise"])),
                 ("feedback", json!({ "type": ["string", "null"] })),
+                ("blocking", ty("boolean")),
+                ("missing_requirements", str_arr()),
+                ("issues", str_arr()),
             ],
             &["verdict"],
         ),
@@ -242,7 +290,8 @@ mod tests {
     use serde_json::json;
 
     use super::tool_input_schema;
-    use crate::prompts::SUBMIT_AUDIT_VERDICTS;
+    use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
+    use crate::prompts::{SUBMIT_AUDIT_VERDICTS, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW};
 
     #[test]
     fn submit_audit_verdicts_schema_exposes_optional_duplicate_of() {
@@ -253,5 +302,43 @@ mod tests {
             item["properties"]["duplicate_of"],
             json!({ "type": ["integer", "null"] })
         );
+    }
+
+    #[test]
+    fn spec_brief_enriched_ticket_and_plan_review_schemas() {
+        let brief = tool_input_schema(SUBMIT_SPEC_BRIEF);
+        assert_eq!(brief["required"], json!(["requirements"]));
+        assert_eq!(brief["properties"]["requirements"]["type"], "array");
+        assert_eq!(brief["properties"]["invariants"]["type"], "array");
+        assert_eq!(brief["properties"]["existing_patterns"]["type"], "array");
+        assert_eq!(brief["properties"]["non_goals"]["type"], "array");
+
+        let plan = tool_input_schema(SUBMIT_PLAN);
+        let ticket = &plan["properties"]["tickets"]["items"];
+        assert_eq!(
+            ticket["required"],
+            json!(["id", "title", "goal", "owned_paths"])
+        );
+        for field in [
+            "covers_requirements",
+            "must_haves",
+            "reference_files",
+            "wiring",
+        ] {
+            assert_eq!(ticket["properties"][field]["type"], "array", "{field}");
+        }
+        assert_eq!(
+            ticket["properties"]["handoff_summary"],
+            json!({ "type": ["string", "null"] })
+        );
+
+        let review = tool_input_schema(SUBMIT_PLAN_REVIEW);
+        assert_eq!(review["required"], json!(["verdict"]));
+        assert_eq!(review["properties"]["blocking"]["type"], "boolean");
+        assert_eq!(
+            review["properties"]["missing_requirements"]["type"],
+            "array"
+        );
+        assert_eq!(review["properties"]["issues"]["type"], "array");
     }
 }

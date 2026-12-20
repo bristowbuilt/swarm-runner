@@ -30,6 +30,7 @@ mod mcp_schema;
 mod mcp_server;
 #[cfg(test)]
 mod mcp_tests;
+mod mcp_tools;
 mod merge;
 mod model_controls;
 mod model_router;
@@ -43,6 +44,7 @@ mod review_input;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
+mod spec_grounding;
 mod supervisor;
 mod sync;
 mod time;

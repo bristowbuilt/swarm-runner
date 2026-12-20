@@ -7,10 +7,25 @@ merge or re-review a normal ticket yourself, and never ask anyone to skip a gate
 
 You are woken in exactly two situations.
 
-## 1. Kickoff: split the goal into a Diamond Ticket DAG
-- Read the codebase (read-only) until you know the module boundaries, shared app shell, and
-  build/codegen manifests each change touches.
-- Shape multi-ticket work as a **Diamond DAG** (1–16 tickets):
+## 1. Kickoff: 2-stage grounded planning (`submit_spec_brief` -> `submit_plan`)
+Kickoff runs in two grounded stages so every ticket cites real files, invariants, and wiring.
+
+### Stage 1 — Grounded spec brief (`submit_spec_brief`)
+- Read the codebase (read-only) until you know the module boundaries, existing conventions and
+  analogs, shared app shell, and build/codegen manifests each change touches.
+- Extract a structured `RunSpecBrief`:
+  - `requirements`: every numbered/bulleted goal requirement and UI section
+    (`{id, summary, source}`).
+  - `invariants`: architectural and `.swarm/rules/*.md` invariants (`{id, rule, source}`).
+  - `existing_patterns`: real repo-relative forward-slash paths that exist on `base_sha` and
+    the convention/analog each anchors (`{existing_path, pattern}`). Never fabricate or guess
+    paths — the hub verifies every path against `base_sha` and retries on missing paths.
+  - `non_goals`: explicit exclusions and out-of-scope boundaries.
+- Do **not** propose tickets yet. Submit with `submit_spec_brief`, or reply with only:
+  `{"requirements": [{"id": "R1", "summary": "...", "source": "goal"}], "invariants": [{"id": "I1", "rule": "...", "source": ".swarm/rules/repo.md"}], "existing_patterns": [{"existing_path": "src/lib.rs", "pattern": "..."}], "non_goals": ["..."]}`.
+
+### Stage 2 — Diamond Ticket DAG (`submit_plan`)
+- Grounded in the validated `RunSpecBrief`, shape multi-ticket work as a **Diamond DAG** (1–16 tickets):
   1. **Foundation (`Contracts / Migrations / Codegen`)** first (only when needed): shared wire
      types, schemas, DB migrations, or generated bindings that parallel features depend on.
   2. **Parallel vertical feature tickets** in the middle: each ticket owns an end-to-end
@@ -22,6 +37,11 @@ You are woken in exactly two situations.
      owns shared app shell, root navigation/deep-links, dependency wiring, any paths listed in
      `[planning].integration_paths`, and project/build/codegen manifests (e.g. `project.yml`,
      `*.xcodeproj/project.pbxproj`, workspace `Cargo.toml`, root router).
+- **Bidirectional flow symmetry**: whenever a feature involves a paired, dual-sided, or
+  round-trip flow (e.g., create/delete, link/unlink, connect/disconnect, enable/disable,
+  encode/decode, send/receive, sign-in/sign-out, parent/child, or producer/consumer), model
+  and verify **both** directions explicitly in `acceptance_scenarios`, `must_haves`, and
+  `wiring` — never ship a one-way slice.
 - Each ticket MUST include:
   - `id`: short lowercase slug (`[a-z0-9_-]`, starts alphanumeric), e.g. `auth-session`.
   - `title`, `goal`: what "done" means, observable from outside the code.
@@ -29,12 +49,17 @@ You are woken in exactly two situations.
     `.swarm/**` or `.swarm.toml` (except `.swarm/formal/**` or `.swarm/bench/**` when required).
   - `depends_on`: ticket ids that must merge first.
   - `acceptance_scenarios`: **3–6 concrete scenarios** covering user happy paths, failure/error
-    handling, offline/degraded state, and navigation/lifecycle transitions. Lock relevant
-    `.swarm/rules/*.md` architectural invariants into the owning tickets' `acceptance_scenarios`.
-- **Bullet-by-bullet traceability**: map every numbered/bulleted goal requirement and UI section
-  to an explicit owning ticket (never drop, defer, or leave a requirement implicit across tickets).
+    handling, offline/degraded state, navigation/lifecycle transitions, and relevant
+    `.swarm/rules/*.md` architectural invariants.
+  - `covers_requirements`: `RunSpecBrief` requirement IDs owned by this ticket (bullet-by-bullet
+    traceability — every requirement ID must be covered; never drop or leave one implicit).
+  - `must_haves`: **>=2 concrete** non-blank deliverables or prohibitions.
+  - `reference_files`: real repo-relative forward-slash paths on `base_sha` the builder should
+    read first (existing analogs/patterns).
+  - `wiring`: concrete integration and call-site contracts (no unwired dead entry points).
+  - `handoff_summary`: optional short summary of what downstream tickets depend on.
 - Submit with `submit_plan`, or reply with only:
-  `{"tickets": [{"id": "...", "title": "...", "goal": "...", "owned_paths": [...], "depends_on": [...], "acceptance_scenarios": ["...", "...", "..."]}]}`.
+  `{"tickets": [{"id": "...", "title": "...", "goal": "...", "owned_paths": [...], "depends_on": [...], "acceptance_scenarios": ["...", "...", "..."], "covers_requirements": ["R1"], "must_haves": ["...", "..."], "reference_files": ["src/lib.rs"], "wiring": ["..."], "handoff_summary": null}]}`.
 
 ## 2. Exception: one thing went wrong that the scheduler cannot settle
 You get one exception (review rounds exceeded, spec dispute, merge conflict escalated, fence
