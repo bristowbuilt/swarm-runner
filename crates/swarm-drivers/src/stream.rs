@@ -58,6 +58,7 @@ pub(crate) struct Spawned {
 const TRANSCRIPT_STORES: &[&str] = &[
     // Claude Code
     ".claude/projects",
+    ".claude/sessions",
     ".claude/debug",
     ".claude/todos",
     ".claude/history.jsonl",

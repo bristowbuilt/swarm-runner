@@ -136,6 +136,7 @@ fn blind_turns_cannot_read_transcripts_and_others_may_write_their_own() -> R {
     let home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
     let stores = [
         ".claude/projects",
+        ".claude/sessions",
         ".claude/debug",
         ".claude/todos",
         ".claude/history.jsonl",
