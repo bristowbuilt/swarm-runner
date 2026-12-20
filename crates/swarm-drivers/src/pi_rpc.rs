@@ -58,7 +58,12 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
         args.push("--no-extensions".to_owned());
     }
     if req.blinded {
-        args.push("--no-session".to_owned());
+        args.extend([
+            "--no-session".to_owned(),
+            "--no-mcp".to_owned(),
+            "--no-skills".to_owned(),
+            "--no-prompt-templates".to_owned(),
+        ]);
     }
     args
 }
@@ -124,6 +129,11 @@ async fn align_session(
     let id = session.next_id("session");
     let reply = request(io, &id, command).await?;
     if reply.get("success").and_then(Value::as_bool) == Some(false) {
+        if req.blinded || wanted.is_none() {
+            return Err(DriverError::Protocol(format!(
+                "pi failed to align session: {reply}"
+            )));
+        }
         tracing::warn!(
             ?reply,
             "pi could not switch session; continuing in the current one"

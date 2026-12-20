@@ -130,9 +130,10 @@ const USER_SECRETS: [&str; 10] = [
     ".pypirc",
 ];
 /// Hub-home entries no agent or check may read: run stores, MCP configs, `hub.db` (every
-/// member token), the Hub bearer token (and its temp file), its lock, stored secrets and
-/// `hub.log` (older Hubs printed the token's auth URL there).
-const HUB_SECRETS: [&str; 10] = [
+/// member token), the Hub bearer token (and its temp file), its lock, stored secrets,
+/// `config.toml` (hub configuration and credentials), and `hub.log` (older Hubs printed the
+/// token's auth URL there).
+const HUB_SECRETS: [&str; 11] = [
     "runs",
     "mcp",
     "hub.db",
@@ -143,6 +144,7 @@ const HUB_SECRETS: [&str; 10] = [
     "hub.lock",
     "hub.log",
     "secrets.json",
+    "config.toml",
 ];
 
 /// The canonical read-deny list for every sandboxed agent turn and check: the user's
@@ -197,7 +199,28 @@ fn collect_siblings(dir: &Path, keep: &[PathBuf], out: &mut Vec<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::sibling_workspace_dirs;
+    use super::{default_denied_read_paths, sibling_workspace_dirs};
+
+    #[test]
+    fn default_denied_read_paths_includes_hub_config_toml() -> Result<(), std::io::Error> {
+        let hub = tempfile::tempdir()?;
+        let denied = default_denied_read_paths(Some(hub.path()));
+        for name in [
+            "runs",
+            "mcp",
+            "hub.db",
+            "hub.token",
+            "secrets.json",
+            "config.toml",
+        ] {
+            let expected = hub.path().join(name).to_string_lossy().into_owned();
+            assert!(
+                denied.contains(&expected),
+                "missing {expected} in {denied:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn siblings_skip_kept_chains_and_missing_roots() -> Result<(), std::io::Error> {

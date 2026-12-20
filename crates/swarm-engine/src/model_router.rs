@@ -46,6 +46,9 @@ pub(crate) struct RouteRequest<'a> {
     pub blinded: bool,
     /// Family of the author/builder whose work a verifier reviews.
     pub avoid_family: Option<&'a ModelFamily>,
+    /// Additional families to avoid on a best-effort basis (e.g. `TraceAudit` avoiding
+    /// both builder and finding-judge families when a third healthy family exists).
+    pub extra_avoid_families: &'a [ModelFamily],
     /// Exact family required (a blind judge bound to its council slot).
     pub want_family: Option<&'a ModelFamily>,
     /// Models already failed over from in this turn.
@@ -221,6 +224,22 @@ pub(crate) fn route(
         && let Some(idx) = pool.iter().position(|c| &c.family != avoid)
     {
         return Ok(pool.swap_remove(idx));
+    }
+    if req.role == RoleId::Verifier
+        && req.lens == Some(VerifierLens::TraceAudit)
+        && (req.avoid_family.is_some() || !req.extra_avoid_families.is_empty())
+    {
+        let avoids = |c: &ModelChoice| {
+            req.avoid_family == Some(&c.family) || req.extra_avoid_families.contains(&c.family)
+        };
+        if let Some(idx) = pool.iter().position(|c| !avoids(c)) {
+            return Ok(pool.swap_remove(idx));
+        }
+        if let Some(avoid) = req.avoid_family
+            && let Some(idx) = pool.iter().position(|c| &c.family != avoid)
+        {
+            return Ok(pool.swap_remove(idx));
+        }
     }
     pool.into_iter().next().ok_or_else(|| {
         EngineError::Preflight(format!(

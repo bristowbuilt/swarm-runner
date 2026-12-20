@@ -124,11 +124,41 @@ async fn prepare_respec_worktree(ctx: &RunCtx, prev: &RunSnapshot, ticket: &Tick
     }
 }
 
+/// Evicts any parked warm worker for `member` and clears its persisted `session_id` so the next
+/// turn never runs inside a deleted worktree inode.
+pub(crate) async fn evict_member_session(ctx: &RunCtx, member: &swarm_core::ids::MemberName) {
+    ctx.shared.driver.release_member(&ctx.run_id, member).await;
+    match ctx.store.get_member(member).await {
+        Ok(Some(mut row)) if row.record.session_id.is_some() => {
+            row.record.session_id = None;
+            if let Err(err) = ctx.store.upsert_member(&row).await {
+                tracing::warn!(%err, %member, "cannot clear member session_id before worktree removal");
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, %member, "cannot read member before worktree removal");
+        }
+    }
+}
+
 /// A retried ticket starts over in a fresh `builders/<ticket>` (unless one of its tasks
 /// is still running in it; that task's result is then dropped as stale).
 pub(crate) async fn reset_ticket_worktree(ctx: &RunCtx, ticket: &TicketId, busy: bool) {
     if busy || !ctx.workspaces.builders_dir().join(ticket.as_str()).exists() {
         return;
+    }
+    match ctx.store.list_members().await {
+        Ok(rows) => {
+            for row in rows {
+                if row.record.ticket_id.as_ref() == Some(ticket) {
+                    evict_member_session(ctx, &row.record.name).await;
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, %ticket, "cannot list members before resetting ticket worktree");
+        }
     }
     if let Err(err) = ctx.workspaces.remove_ticket_worktree(ticket).await {
         tracing::warn!(%err, %ticket, "cannot reset the retried ticket's worktree");

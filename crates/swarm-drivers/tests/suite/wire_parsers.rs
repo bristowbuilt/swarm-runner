@@ -241,17 +241,66 @@ fn acp_permissions_follow_the_turn() -> R {
     let scene = Scene::new()?;
     let mut req = scene.request(DriverKind::Acp, "agy", "x")?;
     assert!(tool_allowed(&req, Some("execute"), Some("cargo test")));
+    assert!(tool_allowed(
+        &req,
+        Some("fetch"),
+        Some("https://example.com")
+    ));
+    assert!(tool_allowed(
+        &req,
+        Some("other"),
+        Some("mcp__github__search")
+    ));
+    assert!(tool_allowed(
+        &req,
+        Some("other"),
+        Some("mcp tool linear/list_issues")
+    ));
     req.sandbox.read_only = true;
     assert!(tool_allowed(&req, Some("execute"), Some("git log")));
     assert!(!tool_allowed(&req, Some("edit"), Some("src/lib.rs")));
-    req.blinded = true;
-    assert!(!tool_allowed(&req, Some("execute"), Some("git log")));
-    assert!(tool_allowed(&req, Some("read"), Some("src/lib.rs")));
     assert!(tool_allowed(
         &req,
-        Some("execute"),
-        Some("MCP Tool swarm/post")
+        Some("fetch"),
+        Some("https://example.com")
     ));
+
+    req.blinded = true;
+    assert!(!tool_allowed(&req, Some("execute"), Some("git log")));
+    assert!(!tool_allowed(
+        &req,
+        Some("fetch"),
+        Some("https://example.com")
+    ));
+    assert!(!tool_allowed(
+        &req,
+        Some("other"),
+        Some("mcp__github__search")
+    ));
+    assert!(!tool_allowed(
+        &req,
+        Some("other"),
+        Some("mcp tool linear/list_issues")
+    ));
+    assert!(tool_allowed(&req, Some("read"), Some("src/lib.rs")));
+    assert!(tool_allowed(&req, Some("search"), Some("rg foo")));
+    assert!(tool_allowed(&req, Some("think"), Some("reasoning")));
+    for allowed_mcp in [
+        "MCP Tool swarm/post",
+        "MCP Tool swarm/submit_blind_findings",
+        "mcp tool submit_blind_findings",
+        "mcp__swarm__submit_blind_findings",
+        "mcp__swarm__post_message",
+        "mcp__submit_blind_findings",
+        "mcp_swarm_submit_blind_findings",
+        "submit_blind_findings",
+        "swarm/submit_blind_findings",
+    ] {
+        assert!(
+            tool_allowed(&req, Some("execute"), Some(allowed_mcp)),
+            "blind turn must allow {allowed_mcp:?}"
+        );
+    }
     let ask = json!({"id":3,"params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});
     assert_eq!(
         permission_reply(&ask, false).pointer("/result/outcome/optionId"),

@@ -66,6 +66,16 @@ pub trait DriverExecutor: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Closes whatever the executor keeps warm for `(run_id, member)` (called before a worktree
+    /// reset).
+    fn release_member<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _member: &'a MemberName,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Closes everything the executor keeps warm (called on engine shutdown).
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})

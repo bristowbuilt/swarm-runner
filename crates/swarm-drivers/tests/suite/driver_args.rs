@@ -3,6 +3,8 @@
 
 use swarm_core::ports::DriverKind;
 use swarm_core::types::SandboxMode;
+use swarm_drivers::acp::AcpProtocol;
+use swarm_drivers::pool::WireProtocol;
 use swarm_drivers::stream::turn_policy;
 use swarm_drivers::{claude_cli, codex_cli, pi_rpc};
 
@@ -66,13 +68,62 @@ fn codex_args_read_the_prompt_from_stdin_after_the_resumed_session() -> R {
 }
 
 #[test]
-fn pi_blind_turns_run_without_a_session_file() -> R {
+fn pi_blind_turns_run_without_session_mcp_skills_or_prompt_templates() -> R {
     let scene = Scene::new()?;
     let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
-    assert!(!pi_rpc::build_args(&req).contains(&"--no-session".to_owned()));
+    let open = pi_rpc::build_args(&req);
+    for flag in [
+        "--no-session",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+    ] {
+        assert!(
+            !open.contains(&flag.to_owned()),
+            "open had {flag}: {open:?}"
+        );
+    }
     req.blinded = true;
     let blind = pi_rpc::build_args(&req);
-    assert!(blind.contains(&"--no-session".to_owned()), "{blind:?}");
+    for flag in [
+        "--no-session",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+    ] {
+        assert!(
+            blind.contains(&flag.to_owned()),
+            "blind missing {flag}: {blind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn acp_blind_command_disables_default_customizations_without_duplicating() -> R {
+    let scene = Scene::new()?;
+    let flag = "--include-default-customizations=false";
+    let mut req = scene.request(DriverKind::Acp, "agy", PROMPT)?;
+    req.command = None;
+    let (prog, open_args) = AcpProtocol.command(&req)?;
+    assert_eq!(prog, "agy");
+    assert!(!open_args.contains(&flag.to_owned()), "{open_args:?}");
+
+    req.blinded = true;
+    let (_, blind_args) = AcpProtocol.command(&req)?;
+    assert_eq!(
+        blind_args.iter().filter(|a| a.as_str() == flag).count(),
+        1,
+        "{blind_args:?}"
+    );
+
+    req.command = Some(vec!["agy".to_owned(), "acp".to_owned(), flag.to_owned()]);
+    let (_, dedup_args) = AcpProtocol.command(&req)?;
+    assert_eq!(
+        dedup_args.iter().filter(|a| a.as_str() == flag).count(),
+        1,
+        "{dedup_args:?}"
+    );
     Ok(())
 }
 
@@ -83,7 +134,27 @@ fn blind_turns_cannot_read_transcripts_and_others_may_write_their_own() -> R {
     };
     let scene = Scene::new()?;
     let home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
-    let stores = [".claude/projects", ".codex/sessions", ".pi/agent/sessions"].map(home);
+    let stores = [
+        ".claude/projects",
+        ".claude/sessions",
+        ".claude/debug",
+        ".claude/todos",
+        ".claude/history.jsonl",
+        ".claude/file-history",
+        ".claude/plans",
+        ".claude/shell-snapshots",
+        ".claude/session-env",
+        ".claude/tasks",
+        ".claude/paste-cache",
+        ".claude/memory",
+        ".codex/sessions",
+        ".codex/archived_sessions",
+        ".codex/log",
+        ".codex/history.jsonl",
+        ".codex/shell_snapshots",
+        ".pi/agent/sessions",
+    ]
+    .map(home);
 
     let mut req = scene.request(DriverKind::ClaudeCli, "claude", PROMPT)?;
     req.sandbox.read_only = true;
@@ -258,12 +329,17 @@ fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
         "implicit",
         "log",
         "cli.log",
+        "crashes",
         "conversation_summaries.db",
         "conversation_summaries.db-wal",
         "conversation_summaries.db-shm",
         "jetbox_summaries_proto.pb",
         "cache/conversation_metadata.json",
         "cache/last_conversations.json",
+        "mcp",
+        "settings.json",
+        "daemon",
+        "presence",
     ] {
         let store = home(&format!(".gemini/antigravity-cli/{rel}"));
         assert!(

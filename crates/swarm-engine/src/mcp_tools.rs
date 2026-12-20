@@ -91,7 +91,7 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 17] = [
     ),
     (
         SUBMIT_AUDIT_VERDICTS,
-        "Audit: {verdicts: [{finding_id, verdict: confirmed|false_positive|out_of_scope, note}]}.",
+        "Audit: {verdicts: [{finding_id, verdict: confirmed|false_positive|out_of_scope, note, duplicate_of?}]}.",
     ),
 ];
 
@@ -177,7 +177,9 @@ mod tests {
     use swarm_core::types::{MemberRecord, MemberState, RoleId, VerifierLens};
 
     use super::{SUBMIT_SPEC_BRIEF, allowed_tools, list_tools, tool_doc, validate_submission};
-    use crate::prompts::{SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC};
+    use crate::prompts::{
+        SUBMIT_AUDIT_VERDICTS, SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC,
+    };
 
     type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -326,6 +328,32 @@ mod tests {
         assert!(
             bad_type.contains("scenario_tests") && bad_type.contains("JSON array"),
             "{bad_type}"
+        );
+    }
+
+    #[test]
+    fn submit_audit_verdicts_doc_mentions_optional_duplicate_of_and_validates() {
+        assert!(tool_doc(SUBMIT_AUDIT_VERDICTS).contains("duplicate_of?"));
+        assert!(
+            validate_submission(
+                SUBMIT_AUDIT_VERDICTS,
+                &json!({"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "root"}]})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_submission(
+                SUBMIT_AUDIT_VERDICTS,
+                &json!({"verdicts": [{"finding_id": 2, "verdict": "confirmed", "note": "dup", "duplicate_of": 1}]})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_submission(
+                SUBMIT_AUDIT_VERDICTS,
+                &json!({"verdicts": [{"finding_id": 2, "verdict": "confirmed", "duplicate_of": "one"}]})
+            )
+            .is_err()
         );
     }
 }

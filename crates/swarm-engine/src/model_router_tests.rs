@@ -18,6 +18,7 @@ fn req<'a>(
         lens,
         blinded,
         avoid_family,
+        extra_avoid_families: &[],
         want_family,
         exclude: &[],
         override_choice: None,
@@ -284,5 +285,30 @@ fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
         .model,
         default_o.model
     );
+    Ok(())
+}
+
+#[test]
+fn trace_audit_avoids_builder_and_judge_families_with_one_and_two_family_fallback()
+-> Result<(), crate::EngineError> {
+    let config = EffectiveConfig::default();
+    let avoids = [ModelFamily::Claude, ModelFamily::Gemini];
+    let mut r = req(
+        RoleId::Verifier,
+        Some(VerifierLens::TraceAudit),
+        false,
+        None,
+        None,
+    );
+    r.extra_avoid_families = &avoids;
+
+    let three = [DriverKind::Acp, DriverKind::PiRpc, DriverKind::ClaudeCli];
+    assert_eq!(route(&config, &three, &r)?.family, ModelFamily::DeepSeek);
+
+    let two = [DriverKind::Acp, DriverKind::ClaudeCli];
+    assert_eq!(route(&config, &two, &r)?.family, ModelFamily::Claude);
+
+    let one = [DriverKind::ClaudeCli];
+    assert_eq!(route(&config, &one, &r)?.family, ModelFamily::Claude);
     Ok(())
 }

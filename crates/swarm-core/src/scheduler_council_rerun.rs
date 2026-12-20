@@ -73,7 +73,8 @@ impl CouncilRound {
     }
 
     /// Clears `judge`'s previous verdict and findings so its re-run replaces only its own
-    /// verdict while every other judge's verdict and findings stay intact.
+    /// verdict while every other judge's verdict and findings stay intact. When resetting from
+    /// `Auditing`, clears stale audit verdicts on surviving findings so Stage 2 re-audits cleanly.
     pub fn reset_judge(&mut self, judge: &MemberName) -> Result<ModelFamily, CoreError> {
         if !self.can_reset_judge() {
             return Err(CoreError::invalid_transition(
@@ -87,10 +88,18 @@ impl CouncilRound {
                 ),
             ));
         }
+        let prev_status = self.status;
         let family = self.require_expected_judge(judge)?;
         self.submitted_judges.remove(judge);
         self.judge_coverage.remove(judge);
         self.findings.retain(|f| &f.judge_member != judge);
+        if prev_status == CouncilStatus::Auditing {
+            for finding in &mut self.findings {
+                finding.auditor = None;
+                finding.audit_verdict = None;
+                finding.audit_note = None;
+            }
+        }
         self.status = CouncilStatus::Judging;
         Ok(family)
     }
@@ -289,5 +298,174 @@ pub(crate) fn prepare_council_rerun(
         other => Err(refuse(format!(
             "step '{step_id}' action {other:?} is not re-runnable"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::council::{AuditVerdict, FindingSeverity, JudgeFindingInput, ReviewCoverage};
+    use crate::ids::{CommitSha, TreeOid};
+
+    fn make_round() -> Result<(CouncilRound, MemberName, MemberName), CoreError> {
+        let j1 = MemberName::parse("judge-1-1")?;
+        let j2 = MemberName::parse("judge-1-2")?;
+        let round = CouncilRound::new(
+            "council-1".to_owned(),
+            CommitSha::parse(&"1".repeat(40))?,
+            TreeOid::parse(&"2".repeat(40))?,
+            0,
+            2,
+            vec![
+                (j1.clone(), ModelFamily::Claude),
+                (j2.clone(), ModelFamily::Gemini),
+            ],
+            false,
+        )?;
+        Ok((round, j1, j2))
+    }
+
+    fn p1(path: &str) -> JudgeFindingInput {
+        JudgeFindingInput {
+            severity: FindingSeverity::P1,
+            file_path: path.to_owned(),
+            summary: format!("issue in {path}"),
+        }
+    }
+
+    fn complete_cov() -> ReviewCoverage {
+        ReviewCoverage {
+            files_to_review: vec!["src/a.rs".to_owned()],
+            reviewed_files: vec!["src/a.rs".to_owned()],
+            generated_files: Vec::new(),
+            ignored_unshown_claims: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reset_judge_from_auditing_clears_surviving_audit_fields() -> Result<(), CoreError> {
+        let (mut round, j1, j2) = make_round()?;
+        round.record_judge_submission(
+            &j1,
+            &ModelFamily::Claude,
+            vec![p1("src/a.rs")],
+            Some(complete_cov()),
+        )?;
+        round.record_judge_submission(
+            &j2,
+            &ModelFamily::Gemini,
+            vec![p1("src/b.rs")],
+            Some(complete_cov()),
+        )?;
+        assert_eq!(round.status, CouncilStatus::Auditing);
+
+        let auditor = MemberName::parse("auditor-1")?;
+        round.record_audit_verdict(
+            1,
+            &auditor,
+            &[],
+            AuditVerdict::FalsePositive,
+            Some("duplicate_of: 2".to_owned()),
+        )?;
+        assert_eq!(round.status, CouncilStatus::Auditing);
+
+        // Unknown judge fails without mutating audit fields or status.
+        let unknown = MemberName::parse("judge-9-9")?;
+        assert!(round.reset_judge(&unknown).is_err());
+        assert_eq!(round.status, CouncilStatus::Auditing);
+        assert_eq!(
+            round.findings[0].audit_verdict,
+            Some(AuditVerdict::FalsePositive)
+        );
+
+        let fam = round.reset_judge(&j2)?;
+        assert_eq!(fam, ModelFamily::Gemini);
+        assert_eq!(round.status, CouncilStatus::Judging);
+        assert!(round.submitted_judges.contains(&j1) && !round.submitted_judges.contains(&j2));
+        assert!(round.judge_coverage.contains_key(&j1) && !round.judge_coverage.contains_key(&j2));
+        assert_eq!(round.findings.len(), 1);
+        let surviving = &round.findings[0];
+        assert_eq!(surviving.judge_member, j1);
+        assert_eq!(surviving.auditor, None);
+        assert_eq!(surviving.audit_verdict, None);
+        assert_eq!(surviving.audit_note, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_judge_from_judging_and_incomplete_coverage_keeps_other_judges_intact()
+    -> Result<(), CoreError> {
+        // Judging (3 judges, 2 submitted): resetting j1 clears only j1 while j2 stays intact.
+        let j1 = MemberName::parse("judge-1-1")?;
+        let j2 = MemberName::parse("judge-1-2")?;
+        let j3 = MemberName::parse("judge-1-3")?;
+        let mut judging = CouncilRound::new(
+            "council-1".to_owned(),
+            CommitSha::parse(&"1".repeat(40))?,
+            TreeOid::parse(&"2".repeat(40))?,
+            0,
+            2,
+            vec![
+                (j1.clone(), ModelFamily::Claude),
+                (j2.clone(), ModelFamily::Gemini),
+                (j3, ModelFamily::OpenAi),
+            ],
+            false,
+        )?;
+        judging.record_judge_submission(
+            &j1,
+            &ModelFamily::Claude,
+            vec![p1("src/a.rs")],
+            Some(complete_cov()),
+        )?;
+        judging.record_judge_submission(
+            &j2,
+            &ModelFamily::Gemini,
+            vec![p1("src/b.rs")],
+            Some(complete_cov()),
+        )?;
+        assert_eq!(judging.status, CouncilStatus::Judging);
+        judging.reset_judge(&j1)?;
+        assert_eq!(judging.status, CouncilStatus::Judging);
+        assert!(!judging.submitted_judges.contains(&j1) && judging.submitted_judges.contains(&j2));
+        assert!(
+            !judging.judge_coverage.contains_key(&j1) && judging.judge_coverage.contains_key(&j2)
+        );
+        assert_eq!(judging.findings.len(), 1);
+        assert_eq!(judging.findings[0].judge_member, j2);
+
+        // Escalated (IncompleteCoverage): j1 has an audited FalsePositive finding and full coverage,
+        // j2 has missing coverage -> resetting j2 keeps j1's submission, coverage, finding, and verdict.
+        let (mut esc, j1, j2) = make_round()?;
+        esc.record_judge_submission(
+            &j1,
+            &ModelFamily::Claude,
+            vec![p1("src/a.rs")],
+            Some(complete_cov()),
+        )?;
+        esc.record_judge_submission(&j2, &ModelFamily::Gemini, Vec::new(), None)?;
+        let auditor = MemberName::parse("auditor-1")?;
+        let outcome = esc.record_audit_verdict(
+            1,
+            &auditor,
+            &[],
+            AuditVerdict::FalsePositive,
+            Some("not a bug".to_owned()),
+        )?;
+        assert!(matches!(outcome, CouncilOutcome::IncompleteCoverage { .. }));
+        assert_eq!(esc.status, CouncilStatus::Escalated);
+
+        esc.reset_judge(&j2)?;
+        assert_eq!(esc.status, CouncilStatus::Judging);
+        assert!(esc.submitted_judges.contains(&j1) && !esc.submitted_judges.contains(&j2));
+        assert!(esc.judge_coverage.contains_key(&j1) && !esc.judge_coverage.contains_key(&j2));
+        assert_eq!(esc.findings.len(), 1);
+        assert_eq!(esc.findings[0].auditor.as_ref(), Some(&auditor));
+        assert_eq!(
+            esc.findings[0].audit_verdict,
+            Some(AuditVerdict::FalsePositive)
+        );
+        assert_eq!(esc.findings[0].audit_note.as_deref(), Some("not a bug"));
+        Ok(())
     }
 }

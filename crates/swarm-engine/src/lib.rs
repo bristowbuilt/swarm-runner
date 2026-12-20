@@ -12,6 +12,7 @@ mod context;
 mod controls;
 mod coordinator;
 mod council;
+mod council_audit_brief;
 mod council_brief;
 mod council_fix;
 mod env_driver;

@@ -4,7 +4,7 @@ use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
 use super::{
     JudgeBriefFacts, OVERRIDE_REASON_BYTES, compose_blind_judge_brief_with_facts,
-    final_check_lines, run_fact_lines,
+    final_check_lines, render_anonymized_acceptance_scenarios, run_fact_lines,
 };
 use crate::review_input::{ReviewFile, ReviewPacket};
 
@@ -211,6 +211,74 @@ fn wiring_audit_emits_after_run_facts_and_omits_when_empty()
         None,
     );
     assert!(!blank_brief.contains("## Mechanical Wiring Audit"));
+    Ok(())
+}
+
+#[test]
+fn blind_brief_anonymizes_scenarios_and_encourages_cross_file_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::ticket::Ticket;
+
+    let mut snap = sample_snap("run-5", Rigour::Standard)?;
+    assert_eq!(render_anonymized_acceptance_scenarios(&snap), None);
+    let specs = [
+        (
+            "secret-alpha",
+            "Secret Alpha Title",
+            "merged",
+            vec!["  returns X-Command-Id header  ", "   "],
+        ),
+        (
+            "secret-beta",
+            "Secret Beta Title",
+            "merged",
+            vec!["rejects malformed payload"],
+        ),
+        (
+            "cancelled-t",
+            "Cancelled Title",
+            "cancelled",
+            vec!["cancelled scenario"],
+        ),
+    ];
+    for (id, title, state, sc) in specs {
+        snap.tickets
+            .push(serde_json::from_value::<Ticket>(serde_json::json!({
+                "id": id, "title": title, "goal": "g", "state": state,
+                "owned_paths": ["src/lib.rs"], "depends_on": [],
+                "acceptance_scenarios": sc, "revision_count": 0
+            }))?);
+    }
+    let rendered = render_anonymized_acceptance_scenarios(&snap).ok_or("missing scenarios")?;
+    assert_eq!(
+        rendered,
+        "## Acceptance scenarios to audit\n- returns X-Command-Id header\n- rejects malformed payload\n"
+    );
+    let (packet, facts) = (sample_packet(), JudgeBriefFacts::default());
+    let batches = packet.batches(1024);
+    let brief = compose_blind_judge_brief_with_facts(
+        "Ship API",
+        &snap,
+        &facts,
+        &packet,
+        &batches[0],
+        1,
+        1,
+        None,
+    );
+    assert!(brief.contains(&rendered) && brief.contains("cross-file callers and imports"));
+    for forbidden in [
+        "secret-alpha",
+        "Secret Alpha Title",
+        "secret-beta",
+        "Secret Beta Title",
+        "cancelled-t",
+        "Cancelled Title",
+        "cancelled scenario",
+        "### `",
+    ] {
+        assert!(!brief.contains(forbidden), "brief leaked {forbidden}");
+    }
     Ok(())
 }
 

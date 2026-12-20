@@ -80,6 +80,8 @@ pub(crate) fn bounce_without_environment_fault(
     };
     if round.fix_round < round.max_fix_rounds {
         round.fix_round += 1;
+    }
+    if round.fix_round < round.max_fix_rounds {
         return Ok(vec![SchedulerAction::StartCouncilFixRound {
             round_id: round.id.clone(),
             confirmed_finding_ids: confirmed,

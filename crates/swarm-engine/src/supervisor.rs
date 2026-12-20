@@ -49,6 +49,7 @@ pub(crate) struct TurnSpec {
     pub brief: String,
     pub contract: String,
     pub avoid_family: Option<ModelFamily>,
+    pub extra_avoid_families: Vec<ModelFamily>,
     pub want_family: Option<ModelFamily>,
     /// The scheduler action this turn belongs to, with the inputs that run exactly this turn
     /// again: an environment-fault card re-runs it on approval.
@@ -73,6 +74,7 @@ impl TurnSpec {
             brief: String::new(),
             contract: String::new(),
             avoid_family: None,
+            extra_avoid_families: Vec::new(),
             want_family: None,
         }
     }
@@ -258,6 +260,7 @@ impl RunCtx {
             lens: spec.lens,
             blinded: spec.blinded,
             avoid_family: spec.avoid_family.as_ref(),
+            extra_avoid_families: &spec.extra_avoid_families,
             want_family: want_family.as_ref(),
             exclude,
             override_choice: override_choice.as_ref(),
@@ -392,12 +395,17 @@ impl RunCtx {
     async fn turn_sandbox(&self, spec: &TurnSpec) -> Result<SandboxPolicy, EngineError> {
         let read_only = spec.read_only();
         let layout = &self.shared.opts.workspace_root;
-        let keep = [
-            layout.run_dir(&self.repo_id, &self.run_id),
-            layout.blind_export_dir(&self.repo_id, &self.run_id),
-            spec.workspace.clone(),
-        ];
-        let keep: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
+        let run_dir = layout.run_dir(&self.repo_id, &self.run_id);
+        let export_dir = layout.blind_export_dir(&self.repo_id, &self.run_id);
+        let keep: Vec<&Path> = if spec.blinded {
+            vec![spec.workspace.as_path()]
+        } else {
+            vec![
+                run_dir.as_path(),
+                export_dir.as_path(),
+                spec.workspace.as_path(),
+            ]
+        };
         let mut denied = vec![spec.workspace.join(".git")];
         let siblings = swarm_sandbox::sibling_workspace_dirs(layout.path(), &keep);
         denied.extend(siblings.into_iter().map(PathBuf::from));

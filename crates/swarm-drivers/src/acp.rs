@@ -20,6 +20,8 @@ use crate::stream::{TurnAccumulator, split_command};
 
 /// Default ACP agent command (Antigravity's `agy acp`).
 pub const DEFAULT_COMMAND: [&str; 2] = ["agy", "acp"];
+/// Flag disabling default user customizations on blinded ACP turns.
+const NO_DEFAULT_CUSTOMIZATIONS: &str = "--include-default-customizations=false";
 /// How long a cancelled prompt may take to settle before its worker is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 
@@ -267,8 +269,12 @@ impl WireProtocol for AcpProtocol {
     type Session = AcpSession;
 
     fn command(&self, req: &TurnRequest) -> Result<(String, Vec<String>), DriverError> {
-        let [program, args @ ..] = DEFAULT_COMMAND;
-        split_command(req, program, &args)
+        let [program, default_args @ ..] = DEFAULT_COMMAND;
+        let (program, mut args) = split_command(req, program, &default_args)?;
+        if req.blinded && !args.iter().any(|a| a == NO_DEFAULT_CUSTOMIZATIONS) {
+            args.push(NO_DEFAULT_CUSTOMIZATIONS.to_owned());
+        }
+        Ok((program, args))
     }
 
     fn initialize<'a>(
