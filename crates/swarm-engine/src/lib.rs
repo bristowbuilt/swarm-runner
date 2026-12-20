@@ -53,6 +53,7 @@ mod supervisor;
 mod sync;
 mod time;
 mod turn_attempt;
+mod verdict_salvage;
 mod wiring_check;
 
 pub use controls::ReassignModelSpec;

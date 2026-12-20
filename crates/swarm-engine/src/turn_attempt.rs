@@ -142,21 +142,7 @@ impl RunCtx {
         step: String,
         result: &Result<TurnOutcome, DriverError>,
     ) {
-        let (status, error) = match result {
-            Ok(o) => {
-                let primary = outcome_error_text(o).map(|e| tail(e, REPORT_TEXT_BYTES));
-                let text = tail(o.final_text.trim(), REPORT_TEXT_BYTES);
-                let error = match (primary, text.is_empty()) {
-                    (Some(p), true) => p.to_owned(),
-                    (Some(p), false) if p == text => p.to_owned(),
-                    (Some(p), false) => format!("{p}\n--- reply so far ---\n{text}"),
-                    (None, true) => "(the agent wrote no text)".to_owned(),
-                    (None, false) => text.to_owned(),
-                };
-                (o.status.clone(), error)
-            }
-            Err(err) => (TurnStatus::Failed(err.to_string()), err.to_string()),
-        };
+        let (status, error) = format_turn_failure_error(spec.lens, &step, result);
         let model = format!("{}/{}", record.provider, record.model);
         self.send_turn_failed(spec, model, step, status, error);
     }
@@ -170,8 +156,12 @@ impl RunCtx {
         reason: &str,
         text: &str,
     ) {
-        let text = tail(text.trim(), REPORT_TEXT_BYTES);
-        let error = format!("{reason}\n--- reply ---\n{text}");
+        let trimmed = text.trim();
+        let bounded = tail(trimmed, REPORT_TEXT_BYTES);
+        let mut error = format!("{reason}\n--- reply ---\n{bounded}");
+        if spec.lens == Some(VerifierLens::BlindJudge) && !trimmed.is_empty() {
+            append_unparsed_judge_warning(&mut error, &step);
+        }
         let status = TurnStatus::Failed(reason.to_owned());
         self.send_turn_failed(spec, model, step, status, error);
     }
@@ -287,6 +277,41 @@ impl RunCtx {
         let acted_on = verdict.await.unwrap_or(false);
         Ok(acted_on.then(|| format!("turn-{row_id}")))
     }
+}
+
+pub(crate) fn format_turn_failure_error(
+    lens: Option<VerifierLens>,
+    step: &str,
+    result: &Result<TurnOutcome, DriverError>,
+) -> (TurnStatus, String) {
+    match result {
+        Ok(o) => {
+            let primary = outcome_error_text(o).map(|e| tail(e, REPORT_TEXT_BYTES));
+            let trimmed = o.final_text.trim();
+            let text = tail(trimmed, REPORT_TEXT_BYTES);
+            let mut error = match (primary, text.is_empty()) {
+                (Some(p), true) => p.to_owned(),
+                (Some(p), false) if p == text => p.to_owned(),
+                (Some(p), false) => format!("{p}\n--- reply so far ---\n{text}"),
+                (None, true) => "(the agent wrote no text)".to_owned(),
+                (None, false) => text.to_owned(),
+            };
+            if lens == Some(VerifierLens::BlindJudge) && !trimmed.is_empty() {
+                append_unparsed_judge_warning(&mut error, step);
+            }
+            (o.status.clone(), error)
+        }
+        Err(err) => (TurnStatus::Failed(err.to_string()), err.to_string()),
+    }
+}
+
+fn append_unparsed_judge_warning(error: &mut String, step: &str) {
+    let _ = write!(
+        error,
+        "\n\nNote: This blind judge left non-empty unparsed output in `turn_usage.final_text` \
+         (step `{step}`). Inspect `turn_usage.final_text` before choosing \
+         `Proceed Without Judge` so finished review output is not dropped blindly."
+    );
 }
 
 fn outcome_error_text(o: &TurnOutcome) -> Option<&str> {

@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use crate::context::RunCtx;
 use crate::council_audit_brief::{
     blocking_confirmed_ids, format_trace_audit_brief, pending_audit_findings,
-    trace_audit_avoid_families,
+    trace_audit_avoid_families, trace_audit_batch_note,
 };
 use crate::council_brief::compose_blind_judge_brief;
 pub(crate) use crate::council_fix::fix;
@@ -369,11 +369,7 @@ pub(crate) async fn audit(
         if pending.is_empty() {
             break;
         }
-        let batch_note = if batches.len() > 1 {
-            format!(" (batch {} of {})", idx + 1, batches.len())
-        } else {
-            String::new()
-        };
+        let batch_note = trace_audit_batch_note(idx + 1, batches.len());
         turn.brief = format_trace_audit_brief(
             &ctx.goal,
             &snap,

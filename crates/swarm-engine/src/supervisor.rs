@@ -33,6 +33,7 @@ use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, ro
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
 use crate::turn_attempt::{minutes, rescue_accepted_submission, usd_to_micros};
+use crate::verdict_salvage::try_salvage_verifier_outcome;
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -128,6 +129,16 @@ impl RunCtx {
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
                 rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
+            } else if let Some(salvaged) =
+                try_salvage_verifier_outcome(spec.role, spec.lens, &mut result, elapsed_ms)
+            {
+                tracing::warn!(
+                    run = %self.run_id,
+                    member = %spec.member,
+                    tag = salvaged.tag,
+                    note = %salvaged.note,
+                    "salvaged verifier verdict after stall/timeout"
+                );
             }
             let usage = normalize_attempt_usage(&mut result, elapsed_ms);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {

@@ -1,18 +1,26 @@
 //! Pi coding agent driver: a persistent `pi --mode rpc` process per worker on
 //! [`StdioRpcPool`](crate::pool::StdioRpcPool), driven over NDJSON stdio.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use swarm_core::ports::{TurnOutcome, TurnRequest};
+use tokio::time::Instant;
 
 use crate::BoxFuture;
 use crate::claude_cli::is_shell_denied;
 use crate::error::DriverError;
-use crate::pi_wire::{apply_event, session_id};
+use crate::pi_wire::{apply_event, continues_agent_loop, is_completed_reply_event, session_id};
 use crate::pool::{WireProtocol, WorkerIo};
 use crate::stream::{TurnAccumulator, split_command};
 
 /// Default executable.
 pub const DEFAULT_PROGRAM: &str = "pi";
+
+/// Grace window after a completed final assistant reply (`turn_end` or `message_end` with
+/// `stopReason: "stop" | "end_turn"`) for `agent_end` to arrive before finishing cleanly with
+/// the captured output instead of hanging until stall/timeout.
+const POST_REPLY_GRACE: Duration = Duration::from_secs(5);
 
 /// The Pi RPC wire protocol.
 #[derive(Debug, Clone, Copy, Default)]
@@ -148,18 +156,64 @@ async fn run_prompt(
     req: &TurnRequest,
     acc: &mut TurnAccumulator,
 ) -> Result<TurnOutcome, DriverError> {
+    run_prompt_with_grace(io, session, req, acc, POST_REPLY_GRACE).await
+}
+
+async fn run_prompt_with_grace(
+    io: &mut WorkerIo,
+    session: &mut PiSession,
+    req: &TurnRequest,
+    acc: &mut TurnAccumulator,
+    post_reply_grace: Duration,
+) -> Result<TurnOutcome, DriverError> {
     align_session(io, session, req).await?;
     let prompt_id = session.next_id("prompt");
     io.send(&json!({ "id": prompt_id, "type": "prompt", "message": req.prompt }))
         .await?;
     *acc = TurnAccumulator::resuming(session.session_id.as_deref());
+    let mut post_reply_deadline: Option<Instant> = None;
     while !acc.done {
-        let event = io.recv().await?;
+        let next = if let Some(deadline) = post_reply_deadline {
+            tokio::select! {
+                ev = io.recv() => Some(ev),
+                () = tokio::time::sleep_until(deadline) => None,
+            }
+        } else {
+            Some(io.recv().await)
+        };
+        let event = match next {
+            Some(Ok(event)) => event,
+            Some(Err(_)) if post_reply_deadline.is_some() => {
+                tracing::warn!(
+                    member = %req.member,
+                    "pi rpc closed stdout after completed assistant reply; keeping captured output"
+                );
+                acc.done = true;
+                break;
+            }
+            Some(Err(err)) => return Err(err),
+            None => {
+                tracing::warn!(
+                    member = %req.member,
+                    "pi rpc hung after completed assistant reply without agent_end; keeping captured output"
+                );
+                acc.done = true;
+                break;
+            }
+        };
         let is_other_response = event.get("type").and_then(Value::as_str) == Some("response")
             && event.get("id").and_then(Value::as_str) != Some(prompt_id.as_str());
         if !is_other_response {
             apply_event(acc, &event);
             io.set_tools_in_flight(acc.tools_in_flight());
+            if acc.done {
+                break;
+            }
+            if is_completed_reply_event(&event, acc) {
+                post_reply_deadline = Some(Instant::now() + post_reply_grace);
+            } else if continues_agent_loop(&event) {
+                post_reply_deadline = None;
+            }
         }
     }
     session.used = true;
@@ -206,5 +260,111 @@ impl WireProtocol for PiProtocol {
 
     fn session_id(session: &PiSession) -> Option<String> {
         session.session_id.clone()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use swarm_core::ids::{MemberName, RunId};
+    use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
+    use swarm_core::types::{RoleId, SandboxPolicy};
+    use tokio::sync::watch;
+
+    use super::{PiProtocol, PiSession, run_prompt_with_grace};
+    use crate::BoxFuture;
+    use crate::error::DriverError;
+    use crate::pool::{StdioRpcPool, WireProtocol, WorkerIo};
+    use crate::stream::TurnAccumulator;
+
+    struct FastPi(Duration);
+
+    impl WireProtocol for FastPi {
+        type Session = PiSession;
+
+        fn command(&self, req: &TurnRequest) -> Result<(String, Vec<String>), DriverError> {
+            PiProtocol.command(req)
+        }
+
+        fn initialize<'a>(
+            &'a self,
+            io: &'a mut WorkerIo,
+            req: &'a TurnRequest,
+        ) -> BoxFuture<'a, Result<PiSession, DriverError>> {
+            PiProtocol.initialize(io, req)
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            io: &'a mut WorkerIo,
+            session: &'a mut PiSession,
+            req: &'a TurnRequest,
+            acc: &'a mut TurnAccumulator,
+        ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>> {
+            let grace = self.0;
+            Box::pin(run_prompt_with_grace(io, session, req, acc, grace))
+        }
+
+        fn session_id(session: &PiSession) -> Option<String> {
+            PiProtocol::session_id(session)
+        }
+    }
+
+    #[tokio::test]
+    async fn post_reply_hang_preserves_completed_output_without_stalling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("fake-pi-hang");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"pi-hang-1"}}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"findings\":[],\"reviewed_files\":[\"src/a.rs\"]}"}],"usage":{"input":10,"output":5}}}'
+      printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"findings\":[],\"reviewed_files\":[\"src/a.rs\"]}"}]}}'
+      sleep 30 ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let ws = dir.path().to_string_lossy().into_owned();
+        let req = TurnRequest {
+            run_id: RunId::parse("run-pi-hang")?,
+            member: MemberName::parse("judge-1-1")?,
+            role: RoleId::Verifier,
+            lens: None,
+            blinded: true,
+            driver: DriverKind::PiRpc,
+            provider: "pi".to_owned(),
+            model: "test".to_owned(),
+            workspace_path: ws.clone(),
+            command: Some(vec![script.to_string_lossy().into_owned()]),
+            env: BTreeMap::new(),
+            prompt: "review".to_owned(),
+            session_id: None,
+            prior_session_cost_micros: None,
+            sandbox: SandboxPolicy::off(ws),
+            inactivity_timeout: Some(Duration::from_secs(5)),
+        };
+        let pool = StdioRpcPool::new(FastPi(Duration::from_millis(80)), 1);
+        let (_tx, cancel) = watch::channel(false);
+        let out = pool.run_turn(&req, Duration::from_secs(10), cancel).await?;
+        assert_eq!(out.status, TurnStatus::Completed, "{out:?}");
+        assert_eq!(
+            out.final_text,
+            r#"{"findings":[],"reviewed_files":["src/a.rs"]}"#
+        );
+        assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (10, 5));
+        pool.shutdown().await;
+        Ok(())
     }
 }

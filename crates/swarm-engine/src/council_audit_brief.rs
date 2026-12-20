@@ -98,6 +98,15 @@ pub(crate) fn render_trace_audit_context(snap: &RunSnapshot) -> String {
     out
 }
 
+/// Returns `" (batch <index> of <total>)"` when `total > 1`, else an empty string.
+pub(crate) fn trace_audit_batch_note(index: usize, total: usize) -> String {
+    if total > 1 {
+        format!(" (batch {index} of {total})")
+    } else {
+        String::new()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "pure audit brief formatter testable without RunCtx"
@@ -113,12 +122,77 @@ pub(crate) fn format_trace_audit_brief(
     findings_text: &str,
 ) -> String {
     let context = render_trace_audit_context(snap);
+    let batch_reminder = if batch_note.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nIMPORTANT{batch_note}: You MUST return the exact JSON reply contract \
+             (`submit_audit_verdicts` or the JSON object with `verdicts`) for this batch — \
+             never reply with a plain-text acknowledgment or wait for the next batch. \
+             Include verdicts for every finding you can resolve from this batch and the \
+             workspace (or `\"verdicts\": []` if none can be resolved yet)."
+        )
+    };
     format!(
         "Run goal:\n{}\n{context}\nBase..HEAD range: {base_sha}..{head_sha}\n\n{manifest}\n\
          Unified diff ({base_sha}..{head_sha}){batch_note}:\n```diff\n{batch_diff}```\n\n\
          Blind council findings to trace on the run-root head {head_sha}:\n{findings_text}\n\
          If multiple findings describe the same root defect, confirm the canonical finding and \
-         set `duplicate_of` to its `finding_id` on the duplicates.",
+         set `duplicate_of` to its `finding_id` on the duplicates.{batch_reminder}",
         goal.trim()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
+    use swarm_core::scheduler::RunSnapshot;
+    use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
+
+    use super::{format_trace_audit_brief, trace_audit_batch_note};
+
+    #[test]
+    fn multi_batch_trace_audit_brief_emits_json_reply_contract_reminder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snap = RunSnapshot::new(
+            RepoId::parse("repo-1")?,
+            RunId::parse("run-audit-batch")?,
+            Rigour::Standard,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            vec![ModelFamily::Claude],
+            vec![],
+            BudgetConfig::default(),
+        )?;
+        let single_note = trace_audit_batch_note(1, 1);
+        assert_eq!(single_note, "");
+        let single = format_trace_audit_brief(
+            "Ship it",
+            &snap,
+            "base",
+            "head",
+            "manifest",
+            &single_note,
+            "diff",
+            "findings",
+        );
+        assert!(!single.contains("plain-text acknowledgment"));
+
+        let multi_note = trace_audit_batch_note(1, 3);
+        assert_eq!(multi_note, " (batch 1 of 3)");
+        let multi = format_trace_audit_brief(
+            "Ship it",
+            &snap,
+            "base",
+            "head",
+            "manifest",
+            &multi_note,
+            "diff",
+            "findings",
+        );
+        assert!(multi.contains("IMPORTANT (batch 1 of 3)"));
+        assert!(multi.contains("exact JSON reply contract"));
+        assert!(multi.contains("plain-text acknowledgment"));
+        Ok(())
+    }
 }
