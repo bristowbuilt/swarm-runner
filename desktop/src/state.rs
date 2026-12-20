@@ -226,6 +226,7 @@ mod tests {
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cost_usd: None,
+            unreported_cost_turns: 0,
             created_at_utc: "2026-12-01T00:00:00Z".to_owned(),
             updated_at_utc: "2026-12-01T00:00:00Z".to_owned(),
             finished_at_utc: None,
