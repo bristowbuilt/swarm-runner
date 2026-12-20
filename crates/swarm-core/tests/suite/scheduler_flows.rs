@@ -317,6 +317,7 @@ fn spec_author_cannot_commit_as_builder_and_duplicate_spec_ids_are_atomic() -> R
             ticket_id: tid("t1")?,
             builder: member(SPEC_AUTHOR)?,
             commit_sha: sha('a')?,
+            handoff_summary: None,
         },
     );
     assert!(matches!(by_author, Err(CoreError::RoleConflict { .. })));

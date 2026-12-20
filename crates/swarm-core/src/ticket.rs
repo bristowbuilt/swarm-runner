@@ -253,6 +253,14 @@ pub fn compose_ticket_prompt(ticket: &Ticket, all_tickets: &[Ticket]) -> String 
     out
 }
 
+pub(crate) fn normalize_handoff_summary(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&trimmed, MAX_DEP_SUMMARY_CHARS))
+}
+
 fn clean_lines(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -405,4 +413,87 @@ fn check_parallel_owned_paths(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{MemberName, RepoId, RunId, TreeOid};
+    use crate::scheduler::{RunSnapshot, RunState, SchedulerEvent, WorkflowScheduler};
+    use crate::types::{BudgetConfig, ModelFamily};
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    fn h(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+    fn snap(state: &str, summary: Option<&str>) -> R<RunSnapshot> {
+        let mut s = RunSnapshot::new(
+            RepoId::parse("r")?,
+            RunId::parse("u")?,
+            Rigour::Fast,
+            CommitSha::parse(&h('0'))?,
+            TreeOid::parse(&h('0'))?,
+            vec![ModelFamily::Claude, ModelFamily::Gemini],
+            vec![],
+            BudgetConfig::default(),
+        )?;
+        s.state = RunState::Running;
+        s.tickets.push(serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "T", "goal": "G", "state": state,
+            "owned_paths": ["a.rs"], "depends_on": [], "handoff_summary": summary,
+            "base_sha": h('0'), "head_sha": null, "merged_sha": null, "revision_count": 0
+        }))?);
+        Ok(s)
+    }
+    fn ev(handoff_summary: Option<String>) -> R<SchedulerEvent> {
+        Ok(SchedulerEvent::BuilderCommitted {
+            ticket_id: TicketId::parse("t1")?,
+            builder: MemberName::parse("b1")?,
+            commit_sha: CommitSha::parse(&h('a'))?,
+            handoff_summary,
+        })
+    }
+
+    #[test]
+    fn builder_committed_trims_normalizes_blank_and_truncates_utf8() -> R {
+        let mut s = snap("building", None)?;
+        let e = ev(Some("  Added POST /x with X-Command-Id  ".into()))?;
+        WorkflowScheduler::advance(&mut s, e)?;
+        let got = s.tickets[0].handoff_summary.as_deref();
+        assert_eq!(got, Some("Added POST /x with X-Command-Id"));
+        for blank in [None, Some(String::new()), Some("   \t\n  ".into())] {
+            WorkflowScheduler::advance(&mut s, ev(blank)?)?;
+            assert_eq!(s.tickets[0].handoff_summary, None);
+        }
+        let exact = "漢".repeat(MAX_DEP_SUMMARY_CHARS);
+        let padded = Some(format!("  {exact}  "));
+        assert_eq!(normalize_handoff_summary(padded), Some(exact));
+        for raw in ["漢".repeat(600), "🚀".repeat(600), "a🚀漢".repeat(220)] {
+            WorkflowScheduler::advance(&mut s, ev(Some(raw))?)?;
+            let st = s.tickets[0].handoff_summary.as_deref().ok_or("missing")?;
+            assert!(st.chars().count() <= MAX_DEP_SUMMARY_CHARS && st.ends_with("..."));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_builder_committed_defaults_none_and_rejected_event_preserves_summary() -> R {
+        let sha_a = h('a');
+        let j = serde_json::json!({
+            "type": "builder_committed", "ticket_id": "t1", "builder": "b1", "commit_sha": sha_a
+        });
+        let dec: SchedulerEvent = serde_json::from_value(j)?;
+        assert!(matches!(
+            dec,
+            SchedulerEvent::BuilderCommitted {
+                handoff_summary: None,
+                ..
+            }
+        ));
+        let mut s = snap("diff_review", Some("prev"))?;
+        let res = WorkflowScheduler::advance(&mut s, dec);
+        assert!(matches!(res, Err(CoreError::InvalidTransition { .. })));
+        assert_eq!(s.tickets[0].handoff_summary.as_deref(), Some("prev"));
+        Ok(())
+    }
 }

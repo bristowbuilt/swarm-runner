@@ -24,6 +24,7 @@ use crate::prompts::{
     BuildReply, DiffReviewReply, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, parse_reply, reply_contract,
 };
 use crate::review_batches::run_verifier_batches;
+use crate::review_contract;
 use crate::review_input::ReviewPacket;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name};
@@ -98,6 +99,7 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
                 ticket_id: ticket_id.clone(),
                 builder: member,
                 commit_sha: head,
+                handoff_summary: non_empty_summary(&summary),
             });
             return Ok(());
         }
@@ -111,6 +113,11 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
         },
     ));
     Ok(())
+}
+
+fn non_empty_summary(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Where the ticket's own changes start: its merge base with the run-root head (so siblings
@@ -280,7 +287,7 @@ pub(crate) async fn diff_review(
         SUBMIT_DIFF_SIGNOFF,
         r#"{"approved": true, "summary": "why", "reviewed_files": ["src/x.rs"]}"#,
     );
-    let ticket_prompt = compose_ticket_prompt(&ticket, &snap.tickets);
+    let ticket_prompt = review_contract::compose_diff_review_context(&ctx.goal, &snap, &ticket);
     let Some((approved, summary)) =
         run_diff_review_batches(ctx, &mut turn, &ticket_prompt, commit, &packet, followup).await?
     else {
@@ -377,7 +384,7 @@ mod tests {
 
     use swarm_core::ids::CommitSha;
 
-    use super::diff_base;
+    use super::{diff_base, non_empty_summary};
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -429,5 +436,15 @@ mod tests {
         assert_eq!(changed, "t.txt", "sibling files are not the ticket's");
         assert_eq!(diff_base(repo, &head, None, base.clone()).await?, base);
         Ok(())
+    }
+
+    #[test]
+    fn non_empty_summary_trims_and_maps_blank_to_none() {
+        assert_eq!(
+            non_empty_summary("  Added POST /x with X-Command-Id  "),
+            Some("Added POST /x with X-Command-Id".to_owned())
+        );
+        assert_eq!(non_empty_summary(""), None);
+        assert_eq!(non_empty_summary("   \t\n  "), None);
     }
 }

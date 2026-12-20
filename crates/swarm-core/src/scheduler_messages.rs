@@ -130,6 +130,8 @@ pub enum SchedulerEvent {
         ticket_id: TicketId,
         builder: MemberName,
         commit_sha: CommitSha,
+        #[serde(default)]
+        handoff_summary: Option<String>,
     },
     FastCheckCompleted {
         ticket_id: TicketId,

@@ -100,6 +100,34 @@ impl DriverExecutor for ParkRaceDriver {
     }
 }
 
+fn init_fixture(root: &Path) -> Res<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    let (repo, home) = (root.join("repo"), root.join("hub"));
+    std::fs::create_dir_all(repo.join(".swarm/jigs/sh"))?;
+    std::fs::create_dir_all(repo.join("src"))?;
+    std::fs::create_dir_all(&home)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    std::fs::write(repo.join(".swarm.toml"), "[project]\njigs = [\"sh\"]\n")?;
+    std::fs::write(repo.join(".swarm/jigs/sh/check"), "#!/bin/sh\nexit 0\n")?;
+    std::fs::write(repo.join("src/base.txt"), "base\n")?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-q", "-m", "initial"])?;
+    let cfg = home.join("owner-config.toml");
+    std::fs::write(
+        &cfg,
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+    Ok((repo, home, cfg))
+}
+
 /// Forces the exact race ordering:
 ///   1. Builder task 1 is in `inflight["build:t1"]` and `last_rejection` is set (so the stall
 ///      check cannot mask a skipped spawn).
@@ -112,33 +140,7 @@ impl DriverExecutor for ParkRaceDriver {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("repo");
-    let home = tmp.path().join("hub");
-    std::fs::create_dir_all(&repo)?;
-    std::fs::create_dir_all(&home)?;
-    git(&repo, &["init", "-q", "-b", "main"])?;
-    for (k, v) in [
-        ("user.name", "Owner"),
-        ("user.email", "owner@example.com"),
-        ("commit.gpgsign", "false"),
-    ] {
-        git(&repo, &["config", k, v])?;
-    }
-    std::fs::create_dir_all(repo.join(".swarm/jigs/sh"))?;
-    std::fs::create_dir_all(repo.join("src"))?;
-    std::fs::write(repo.join(".swarm.toml"), "[project]\njigs = [\"sh\"]\n")?;
-    std::fs::write(repo.join(".swarm/jigs/sh/check"), "#!/bin/sh\nexit 0\n")?;
-    std::fs::write(repo.join("src/base.txt"), "base\n")?;
-    git(&repo, &["add", "-A"])?;
-    git(&repo, &["commit", "-q", "-m", "initial"])?;
-
-    let cfg = home.join("owner-config.toml");
-    std::fs::write(
-        &cfg,
-        "[sandbox]\nmode = \"off\"\n\n\
-         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
-         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
-    )?;
+    let (repo, home, cfg) = init_fixture(tmp.path())?;
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -182,6 +184,7 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
         ticket_id: TicketId::parse("missing-ticket")?,
         builder: MemberName::parse("build-missing")?,
         commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567")?,
+        handoff_summary: None,
     });
     engine.pause_run(&run, Actor::Owner).await?;
 
@@ -217,9 +220,14 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
         2,
         "released builder task must have been spawned and run"
     );
+    let done_snap = engine.snapshot(&run).await?;
     assert!(
-        engine.snapshot(&run).await?.decisions.is_empty(),
+        done_snap.decisions.is_empty(),
         "must complete without any stall/halt decision card"
+    );
+    assert_eq!(
+        done_snap.tickets[0].handoff_summary.as_deref(),
+        Some("built t1")
     );
     engine.shutdown().await;
     Ok(())
