@@ -190,10 +190,6 @@ pub(crate) struct SpecReply {
     pub test_paths: Vec<String>,
     #[serde(default)]
     pub non_goals: Vec<String>,
-    #[allow(
-        dead_code,
-        reason = "read by downstream scenario traceability wiring in flow_spec"
-    )]
     #[serde(default)]
     pub scenario_tests: Vec<ScenarioTestRef>,
 }
@@ -203,10 +199,6 @@ pub(crate) struct SpecReply {
 pub(crate) struct BuildReply {
     #[serde(default)]
     pub summary: String,
-    #[allow(
-        dead_code,
-        reason = "read by downstream scenario traceability wiring in flow_build"
-    )]
     #[serde(default)]
     pub scenario_tests: Vec<ScenarioTestRef>,
 }
