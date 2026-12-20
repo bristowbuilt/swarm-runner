@@ -249,6 +249,24 @@ fn strip_attrs<'a>(mut s: &'a str, pfx: &str, br: bool) -> &'a str {
     s.trim_start()
 }
 
+fn sym_kind(lang: Lang, tok: &str, name: &str) -> Option<&'static str> {
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let sfx = |s: &str| name.strip_suffix(s).is_some_and(|r| !r.is_empty());
+    let cb = name.starts_with("on") && name.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase);
+    match (lang, tok) {
+        (Lang::Rs, "fn") => Some("rust_fn"),
+        (Lang::Ts, "function") => Some("ts_export"),
+        (Lang::Ts, "const") if name != "enum" => Some("ts_export"),
+        (Lang::Sw, "func") => Some("swift_func"),
+        (Lang::Sw, "struct") if sfx("View") => Some("swift_view"),
+        (Lang::Sw, "class") if sfx("ViewModel") => Some("swift_vm"),
+        (Lang::Sw, "var") if cb => Some("swift_callback"),
+        _ => None,
+    }
+}
+
 pub(crate) fn extract_sym(lang: Lang, line: &str) -> Option<(&'static str, String)> {
     let s = match lang {
         Lang::Rs => strip_attrs(line, "#", true),
@@ -264,26 +282,15 @@ pub(crate) fn extract_sym(lang: Lang, line: &str) -> Option<(&'static str, Strin
     if !ok {
         return None;
     }
-    let kinds = match lang {
-        Lang::Rs => "fn struct enum trait type const static",
-        Lang::Sw => "func class struct enum protocol actor typealias var let",
-        Lang::Ts => "function class interface type enum const let var",
-    };
     loop {
         let (tok, next) = word(rest);
-        let skip = match lang {
-            Lang::Rs => {
-                matches!(tok, "async" | "unsafe")
-                    || (tok == "const" && matches!(word(next).0, "fn" | "unsafe"))
-            }
-            Lang::Sw => {
-                has(SWIFT_MODS, tok)
-                    || (tok == "class" && matches!(word(next).0, "func" | "var" | "let"))
-            }
-            Lang::Ts => {
-                matches!(tok, "declare" | "abstract" | "async" | "default")
-                    || (tok == "const" && word(next).0 == "enum")
-            }
+        let skip = match (lang, tok) {
+            (Lang::Rs, "async" | "unsafe")
+            | (Lang::Ts, "declare" | "abstract" | "async" | "default") => true,
+            (Lang::Rs, "const") => matches!(word(next).0, "fn" | "unsafe"),
+            (Lang::Sw, "class") => matches!(word(next).0, "func" | "var" | "let"),
+            (Lang::Sw, _) => has(SWIFT_MODS, tok),
+            _ => false,
         };
         if skip {
             rest = next;
@@ -304,18 +311,13 @@ pub(crate) fn extract_sym(lang: Lang, line: &str) -> Option<(&'static str, Strin
                 .unwrap_or(next);
             continue;
         }
-        let kind = kinds.split(' ').find(|&k| k == tok)?;
-        let tgt = match (lang, tok) {
-            (Lang::Rs, "static") if word(next).0 == "mut" => word(next).1,
-            (Lang::Ts, "function") => next.trim_start().strip_prefix('*').unwrap_or(next),
-            _ => next,
+        let tgt = if lang == Lang::Ts && tok == "function" {
+            next.trim_start().strip_prefix('*').unwrap_or(next)
+        } else {
+            next
         };
         let name = word(tgt).0;
-        return name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            .then(|| (kind, name.to_owned()));
+        return sym_kind(lang, tok, name).map(|k| (k, name.to_owned()));
     }
 }
 

@@ -76,27 +76,27 @@ fn write_synthetic_polyglot(ws: &Path) -> Result<(), DriverError> {
     let files = [
         (
             "Sources/App/UnwiredView.swift",
-            "public struct UnwiredSettingsCard {}\n",
+            "public struct UnwiredSettingsCardView {\n    public var localTitle: String = \"\"\n    public let localCount: Int = 0\n}\n",
         ),
         (
             "Sources/App/UnwiredService.swift",
-            "public func fetchOrphanProfile() -> Int { 1 }\n",
+            "public struct HelperData {}\npublic func fetchOrphanProfile() -> Int { 1 }\n",
         ),
         (
             "src/orphan_api.rs",
-            "pub fn orphan_export_endpoint() -> u32 { 42 }\n",
+            "pub struct IgnoredRsType;\npub fn orphan_export_endpoint() -> u32 { 42 }\n",
         ),
         (
             "web/orphanWidget.ts",
-            "export function renderOrphanBanner(): string { return \"x\"; }\n",
+            "export interface IgnoredTsIface {}\nexport function renderOrphanBanner(): string { return \"x\"; }\n",
         ),
         (
             "Sources/App/WiredModel.swift",
-            "public struct WiredModel {}\n",
+            "public struct WiredCardView {}\n",
         ),
         (
             "Sources/App/WiredConsumer.swift",
-            "let wiredConsumerRef = WiredModel()\n",
+            "let wiredConsumerRef = WiredCardView()\n",
         ),
         (
             "src/wired_helper.rs",
@@ -169,16 +169,24 @@ async fn diff_review_wiring_audit_catches_all_four_unwired_with_zero_false_posit
     let prompt = prompts.first().ok_or("missing diff review prompt")?;
     assert!(prompt.contains("\n## Mechanical Wiring Audit\n"));
     let table = take_audit_table(prompt);
-    for unwired in [
-        "UnwiredSettingsCard",
-        "fetchOrphanProfile",
-        "orphan_export_endpoint",
-        "renderOrphanBanner",
+    for (kind, unwired) in [
+        ("swift_view", "UnwiredSettingsCardView"),
+        ("swift_func", "fetchOrphanProfile"),
+        ("rust_fn", "orphan_export_endpoint"),
+        ("ts_export", "renderOrphanBanner"),
     ] {
-        assert!(table.contains(unwired), "missing {unwired}:\n{table}");
+        assert!(
+            table.contains(&format!("`{kind}`")) && table.contains(unwired),
+            "missing {kind} {unwired}:\n{table}"
+        );
     }
     for clean in [
-        "WiredModel",
+        "localTitle",
+        "localCount",
+        "HelperData",
+        "IgnoredRsType",
+        "IgnoredTsIface",
+        "WiredCardView",
         "wired_helper_fn",
         "wiredFormatValue",
         "testOnlyHelperSwift",

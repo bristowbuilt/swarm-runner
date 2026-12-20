@@ -223,38 +223,62 @@ async fn git_ok(r: &std::path::Path, a: &[&str]) -> Result<String, Box<dyn std::
 }
 
 #[test]
-fn wiring_check_extracts_filters_dedups_and_formats() {
-    use crate::wiring_check::{
-        Lang, UnusedPublicSymbol as Sym, clean_src, extract_diff_symbols, extract_sym,
-        format_wiring_audit, is_test_path,
-    };
+fn wiring_check_extract_sym_matches_rust_and_ts_patterns() {
+    use crate::wiring_check::{Lang, extract_sym};
 
     let cases = [
         (
             Lang::Rs,
             "pub async fn sync_now() {}",
-            Some(("fn", "sync_now")),
+            Some(("rust_fn", "sync_now")),
         ),
-        (Lang::Rs, "#[inline] pub struct W;", Some(("struct", "W"))),
-        (Lang::Rs, "pub static mut C: u8 = 0;", Some(("static", "C"))),
+        (
+            Lang::Rs,
+            "pub unsafe extern \"C\" fn abi_call() {}",
+            Some(("rust_fn", "abi_call")),
+        ),
+        (
+            Lang::Rs,
+            "pub const unsafe fn cu_fn() {}",
+            Some(("rust_fn", "cu_fn")),
+        ),
+        (Lang::Rs, "#[inline] pub struct W;", None),
+        (Lang::Rs, "pub enum E { A }", None),
+        (Lang::Rs, "pub trait T {}", None),
+        (Lang::Rs, "pub type Alias = u8;", None),
+        (Lang::Rs, "pub const LIMIT: usize = 3;", None),
+        (Lang::Rs, "pub static mut C: u8 = 0;", None),
         (Lang::Rs, "pub(crate) fn i() {}", None),
         (Lang::Rs, "pub(super) struct P;", None),
         (Lang::Rs, "pub(in crate::a) enum E {}", None),
         (Lang::Rs, "pub use foo::Bar;", None),
         (
-            Lang::Sw,
-            "@MainActor public final class A {}",
-            Some(("class", "A")),
-        ),
-        (Lang::Sw, "public class func sh() {}", Some(("func", "sh"))),
-        (Lang::Sw, "open func ov() {}", Some(("func", "ov"))),
-        (Lang::Sw, "private func hidden() {}", None),
-        (
             Lang::Ts,
             "export default function D() {}",
-            Some(("function", "D")),
+            Some(("ts_export", "D")),
         ),
-        (Lang::Ts, "export const enum F { A }", Some(("enum", "F"))),
+        (
+            Lang::Ts,
+            "export function* gen() {}",
+            Some(("ts_export", "gen")),
+        ),
+        (
+            Lang::Ts,
+            "export const API_URL = \"/\";",
+            Some(("ts_export", "API_URL")),
+        ),
+        (
+            Lang::Ts,
+            "export const enumValue = 1;",
+            Some(("ts_export", "enumValue")),
+        ),
+        (Lang::Ts, "export const enum F { A }", None),
+        (Lang::Ts, "export class C {}", None),
+        (Lang::Ts, "export interface I {}", None),
+        (Lang::Ts, "export type T = string;", None),
+        (Lang::Ts, "export enum E { A }", None),
+        (Lang::Ts, "export let x = 1;", None),
+        (Lang::Ts, "export var y = 1;", None),
         (Lang::Ts, "export { foo };", None),
     ];
     for (lang, src, exp) in cases {
@@ -264,10 +288,70 @@ fn wiring_check_extracts_filters_dedups_and_formats() {
             "{src}"
         );
     }
+}
+
+#[test]
+fn wiring_check_extract_sym_matches_swift_patterns() {
+    use crate::wiring_check::{Lang, extract_sym};
+
+    let cases = [
+        (
+            "public struct SettingsView: View {}",
+            Some(("swift_view", "SettingsView")),
+        ),
+        ("public struct View {}", None),
+        ("public struct HelperModel {}", None),
+        (
+            "@MainActor public final class ProfileViewModel {}",
+            Some(("swift_vm", "ProfileViewModel")),
+        ),
+        (
+            "public class AuthViewModel {}",
+            Some(("swift_vm", "AuthViewModel")),
+        ),
+        ("public class ViewModel {}", None),
+        ("@MainActor public final class A {}", None),
+        (
+            "public var onDismiss: (() -> Void)?",
+            Some(("swift_callback", "onDismiss")),
+        ),
+        (
+            "public private(set) var onSelect: (Int) -> Void",
+            Some(("swift_callback", "onSelect")),
+        ),
+        ("public var title: String = \"\"", None),
+        ("public var online: Bool = false", None),
+        ("public var on: Bool = false", None),
+        ("public let onTap: (() -> Void)?", None),
+        ("public let id: Int = 0", None),
+        ("public enum State { case idle }", None),
+        ("public protocol Serving {}", None),
+        ("public actor Store {}", None),
+        ("public typealias ID = String", None),
+        ("public class func sh() {}", Some(("swift_func", "sh"))),
+        ("open func ov() {}", Some(("swift_func", "ov"))),
+        ("private func hidden() {}", None),
+    ];
+    for (src, exp) in cases {
+        assert_eq!(
+            extract_sym(Lang::Sw, src),
+            exp.map(|(k, n)| (k, n.to_owned())),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn wiring_check_extracts_filters_dedups_and_formats() {
+    use crate::wiring_check::{
+        Lang, UnusedPublicSymbol as Sym, clean_src, extract_diff_symbols, format_wiring_audit,
+        is_test_path,
+    };
+
     let mk = |s: &str, l| Sym {
         file: "src/a.rs".into(),
         line: l,
-        kind: "fn",
+        kind: "rust_fn",
         symbol: s.into(),
     };
     let diff = "diff --git a/src/a.rs b/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,4 @@\n+pub fn new() {}\n+pub fn orphan() {}\n+pub fn orphan() {}\n+pub(crate) fn p() {}\ndiff --git a/src/a_tests.rs b/src/a_tests.rs\n+++ b/src/a_tests.rs\n@@ -0,0 +1 @@\n+pub fn t() {}\ndiff --git a/Generated/G.swift b/Generated/G.swift\n+++ b/Generated/G.swift\n@@ -0,0 +1 @@\n+public func g() {}\n";
@@ -327,7 +411,7 @@ async fn wiring_check_scans_commits_on_non_checked_out_branch()
         vec![Sym {
             file: "src/api.rs".into(),
             line: 2,
-            kind: "fn",
+            kind: "rust_fn",
             symbol: "orphan_fn".into(),
         }]
     );
