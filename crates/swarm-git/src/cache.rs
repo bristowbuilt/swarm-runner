@@ -172,9 +172,35 @@ pub fn sccache_env() -> BTreeMap<String, String> {
 /// Like [`sccache_env`], searching for `sccache` on the explicit `path_env` (e.g.
 /// `declared_path(&config.env.path)`).
 pub fn sccache_env_in_path(path_env: &str) -> BTreeMap<String, String> {
+    sccache_env_for_sandbox(path_env, swarm_core::types::SandboxMode::Off)
+}
+
+/// Like [`sccache_env_in_path`], refusing to inject `RUSTC_WRAPPER=sccache` under
+/// `SandboxMode::Enforced` when no unsandboxed `sccache` daemon is listening.
+pub fn sccache_env_for_sandbox(
+    path_env: &str,
+    sandbox_mode: swarm_core::types::SandboxMode,
+) -> BTreeMap<String, String> {
     let preset = std::env::var_os("RUSTC_WRAPPER").is_some_and(|v| !v.is_empty());
+    let daemon_reachable = !preset
+        && sandbox_mode == swarm_core::types::SandboxMode::Enforced
+        && swarm_sandbox::sccache::sccache_server_is_reachable_host();
+    sccache_env_in_path_with_probe(path_env, sandbox_mode, preset, daemon_reachable)
+}
+
+/// Pure core of [`sccache_env_for_sandbox`]: injects `RUSTC_WRAPPER=<bin>` only when not
+/// already preset, `sccache` resolves on `path_env`, and either `sandbox_mode == SandboxMode::Off`
+/// or `daemon_reachable` is `true`.
+pub fn sccache_env_in_path_with_probe(
+    path_env: &str,
+    sandbox_mode: swarm_core::types::SandboxMode,
+    preset: bool,
+    daemon_reachable: bool,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    let allowed = sandbox_mode == swarm_core::types::SandboxMode::Off || daemon_reachable;
     if !preset
+        && allowed
         && let Some(bin) = swarm_sandbox::platform::resolve_executable_in_path("sccache", path_env)
     {
         env.insert(
@@ -183,4 +209,53 @@ pub fn sccache_env_in_path(path_env: &str) -> BTreeMap<String, String> {
         );
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::types::SandboxMode;
+
+    use super::sccache_env_in_path_with_probe;
+
+    #[test]
+    fn sccache_env_in_path_with_probe_skips_enforced_when_daemon_unreachable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bin_name = if cfg!(windows) {
+            "sccache.exe"
+        } else {
+            "sccache"
+        };
+        let bin = dir.path().join(bin_name);
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms)?;
+        }
+        let path_env = dir.path().to_string_lossy();
+        let expected = bin.to_string_lossy().into_owned();
+
+        let cases = [
+            (SandboxMode::Off, false, false, Some(expected.as_str())),
+            (SandboxMode::Off, false, true, Some(expected.as_str())),
+            (SandboxMode::Off, true, false, None),
+            (SandboxMode::Off, true, true, None),
+            (SandboxMode::Enforced, false, false, None),
+            (SandboxMode::Enforced, false, true, Some(expected.as_str())),
+            (SandboxMode::Enforced, true, false, None),
+            (SandboxMode::Enforced, true, true, None),
+        ];
+        for (mode, preset, reachable, want) in cases {
+            let env = sccache_env_in_path_with_probe(&path_env, mode, preset, reachable);
+            assert_eq!(
+                env.get("RUSTC_WRAPPER").map(String::as_str),
+                want,
+                "mode={mode:?} preset={preset} reachable={reachable}"
+            );
+        }
+        Ok(())
+    }
 }

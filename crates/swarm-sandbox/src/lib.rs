@@ -11,6 +11,7 @@ pub mod env;
 pub mod error;
 pub mod platform;
 mod policy;
+pub mod sccache;
 pub mod seatbelt;
 pub mod win;
 
@@ -146,6 +147,12 @@ pub fn build_sandboxed_command_with_env(
     final_env
         .entry("PATH".to_owned())
         .or_insert_with(platform::login_shell_path);
+    if sccache::sanitize_sandboxed_sccache_env(&mut final_env, policy.mode) {
+        tracing::debug!(
+            program,
+            "stripped sccache RUSTC_WRAPPER under enforced sandbox: no unsandboxed sccache daemon reachable"
+        );
+    }
     let env_keys = env::env_var_names(&final_env);
     std_cmd.env_clear().current_dir(&cwd).envs(&final_env);
     Ok(PreparedCommand {

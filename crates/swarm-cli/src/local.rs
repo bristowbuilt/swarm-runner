@@ -52,6 +52,8 @@ pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError
         }
         Err(err) => return Err(err),
     };
+    let login_path = swarm_sandbox::platform::login_shell_path();
+    let _ = swarm_sandbox::sccache::ensure_unsandboxed_sccache_daemon(&login_path).await;
     let service = Arc::new(service.with_ui_dist_dir(ui));
     let base = loopback_base_url(listener.local_addr()?.port());
     if std::io::stderr().is_terminal() {

@@ -281,3 +281,43 @@ exit 0"#,
     assert_eq!(visual.status, CheckStatus::Passed, "{}", visual.summary);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_check_env_for_sandbox_strips_unreachable_sccache_when_enforced() -> TestResult {
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use swarm_checks::definition::build_check_env_for_sandbox;
+    use swarm_core::types::SandboxMode;
+
+    let repo = Repo::new()?;
+    let base = repo.commit("sccache-guard")?;
+    let tools = tempfile::tempdir()?;
+    let tools_dir = tools.path().to_string_lossy().into_owned();
+    script(tools.path(), "sccache", "exit 0")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let dead_port = listener.local_addr()?.port().to_string();
+    drop(listener);
+
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config.env.path = vec![tools_dir];
+    let mut extra = BTreeMap::new();
+    extra.insert("SCCACHE_SERVER_PORT".to_owned(), dead_port);
+
+    let enforced =
+        build_check_env_for_sandbox(&ctx.effective_config, &extra, SandboxMode::Enforced);
+    assert!(
+        !enforced.contains_key("RUSTC_WRAPPER"),
+        "expected RUSTC_WRAPPER stripped under Enforced when daemon is unreachable"
+    );
+
+    let off = build_check_env_for_sandbox(&ctx.effective_config, &extra, SandboxMode::Off);
+    if std::env::var_os("RUSTC_WRAPPER").is_none_or(|v| v.is_empty()) {
+        assert_eq!(
+            off.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(tools.path().join("sccache").to_string_lossy().as_ref())
+        );
+    }
+    Ok(())
+}
