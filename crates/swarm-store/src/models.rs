@@ -16,6 +16,10 @@ pub struct HubRepoEntry {
     pub path: String,
     pub default_base_branch: String,
     pub github_enabled: bool,
+    #[serde(default)]
+    pub auto_land_pr: bool,
+    #[serde(default)]
+    pub auto_babysit_pr: bool,
     pub created_at_utc: String,
 }
 

@@ -17,6 +17,8 @@ fn repo(id: &str, path: &str) -> Res<HubRepoEntry> {
         path: path.to_owned(),
         default_base_branch: "main".to_owned(),
         github_enabled: false,
+        auto_land_pr: false,
+        auto_babysit_pr: false,
         created_at_utc: format!("2026-12-0{}T00:00:00Z", path.len() % 9),
     })
 }
@@ -295,5 +297,154 @@ async fn pr_babysitter_crud() -> TestResult {
         hub.delete_pr_babysitter("pr-42").await,
         Err(StoreError::NotFound { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_repo_persists_toggles_and_keeps_settings_compatible() -> TestResult {
+    let (_dir, hub) = seeded().await?;
+    let a = repo("repo-a", "/src/a")?;
+    assert!(!a.auto_land_pr && !a.auto_babysit_pr);
+
+    // Enable both toggles via update_repo.
+    hub.update_repo(&a.id, "release", true, true, true).await?;
+    let got = hub.get_repo(&a.id).await?.ok_or("repo")?;
+    assert_eq!(
+        (
+            got.default_base_branch.as_str(),
+            got.github_enabled,
+            got.auto_land_pr,
+            got.auto_babysit_pr
+        ),
+        ("release", true, true, true)
+    );
+    let listed = hub
+        .list_repos()
+        .await?
+        .into_iter()
+        .find(|r| r.id == a.id)
+        .ok_or("listed")?;
+    assert_eq!(listed, got);
+
+    // Legacy update_repo_settings updates only branch/github_enabled without clobbering toggles.
+    hub.update_repo_settings(&a.id, "develop", true).await?;
+    let got = hub.get_repo(&a.id).await?.ok_or("repo")?;
+    assert_eq!(
+        (
+            got.default_base_branch.as_str(),
+            got.github_enabled,
+            got.auto_land_pr,
+            got.auto_babysit_pr
+        ),
+        ("develop", true, true, true)
+    );
+
+    // Disable only auto_land_pr, then both.
+    hub.update_repo(&a.id, "main", true, false, true).await?;
+    let got = hub.get_repo(&a.id).await?.ok_or("repo")?;
+    assert_eq!((got.auto_land_pr, got.auto_babysit_pr), (false, true));
+    hub.update_repo(&a.id, "main", false, false, false).await?;
+    let got = hub.get_repo(&a.id).await?.ok_or("repo")?;
+    assert_eq!(
+        (
+            got.default_base_branch.as_str(),
+            got.github_enabled,
+            got.auto_land_pr,
+            got.auto_babysit_pr
+        ),
+        ("main", false, false, false)
+    );
+
+    // Non-existent repo returns NotFound.
+    let err = hub
+        .update_repo(&RepoId::parse("ghost")?, "main", true, true, false)
+        .await
+        .err()
+        .ok_or("missing")?;
+    assert!(
+        matches!(err, StoreError::NotFound { entity: "repo", .. }),
+        "{err:?}"
+    );
+
+    // Legacy JSON without auto_land_pr / auto_babysit_pr defaults both to false.
+    let legacy = r#"{"id":"legacy","name":"L","path":"/src/l","default_base_branch":"main","github_enabled":true,"created_at_utc":"2026-12-01T00:00:00Z"}"#;
+    let decoded: HubRepoEntry = serde_json::from_str(legacy)?;
+    assert_eq!(
+        (
+            decoded.github_enabled,
+            decoded.auto_land_pr,
+            decoded.auto_babysit_pr,
+        ),
+        (true, false, false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResult {
+    let (_dir, path) = crate::common::temp_db("hub-v2.db")?;
+    std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+    {
+        let conn = crate::common::raw(&path)?;
+        conn.execute_batch(
+            "CREATE TABLE repos (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, \
+             default_base_branch TEXT NOT NULL, github_enabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); \
+             CREATE TABLE runs (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE, \
+             title TEXT NOT NULL, goal TEXT NOT NULL, rigour TEXT NOT NULL, state TEXT NOT NULL, \
+             base_branch TEXT NOT NULL, base_sha TEXT NOT NULL, run_branch TEXT NOT NULL, run_root_path TEXT NOT NULL, \
+             max_cost_usd REAL, max_turns_per_worker INTEGER NOT NULL, total_input_tokens INTEGER NOT NULL DEFAULT 0, \
+             total_output_tokens INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, finished_at TEXT, applied_at TEXT); \
+             CREATE INDEX idx_runs_repo ON runs(repo_id); \
+             CREATE TABLE decision_cards (run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, id TEXT NOT NULL, \
+             kind TEXT NOT NULL, gate_id TEXT, code_tree_oid TEXT, title TEXT NOT NULL, body TEXT NOT NULL, \
+             options_json TEXT NOT NULL, status TEXT NOT NULL, resolution_choice TEXT, resolution_note TEXT, \
+             created_at TEXT NOT NULL, resolved_at TEXT, reruns_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (run_id, id)); \
+             CREATE TABLE pr_babysitters (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE, \
+             run_id TEXT REFERENCES runs(id) ON DELETE SET NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, \
+             base_branch TEXT NOT NULL, state TEXT NOT NULL, fix_rounds_used INTEGER NOT NULL DEFAULT 0, \
+             max_fix_rounds INTEGER NOT NULL, last_error TEXT, updated_at TEXT NOT NULL); \
+             PRAGMA user_version = 2;",
+        )?;
+        conn.execute(
+            "INSERT INTO repos (id, name, path, default_base_branch, github_enabled, created_at) \
+             VALUES ('repo-v2', 'Repo V2', '/src/v2', 'main', 1, '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        let sha_hex = sha(1)?;
+        conn.execute(
+            "INSERT INTO runs (id, repo_id, title, goal, rigour, state, base_branch, base_sha, \
+             run_branch, run_root_path, max_cost_usd, max_turns_per_worker, total_input_tokens, \
+             total_output_tokens, total_cost_usd, created_at, updated_at, finished_at, applied_at) \
+             VALUES ('run-v2', 'repo-v2', 'Existing run', 'Preserve me', 'standard', 'running', \
+             'main', ?1, 'swarm/run-v2', '/runs/v2', NULL, 20, 0, 0, NULL, \
+             '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL)",
+            rusqlite::params![sha_hex.as_str()],
+        )?;
+    }
+
+    let hub = HubStore::open(&path).await?;
+    let ver: i64 =
+        crate::common::raw(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(ver, 3);
+    assert_eq!(ver, i64::try_from(swarm_store::HUB_SCHEMA_VERSION)?);
+
+    let repos = hub.list_repos().await?;
+    assert_eq!(repos.len(), 1);
+    assert_eq!(
+        (
+            repos[0].id.as_str(),
+            repos[0].github_enabled,
+            repos[0].auto_land_pr,
+            repos[0].auto_babysit_pr
+        ),
+        ("repo-v2", true, false, false)
+    );
+    let runs = hub.list_runs(Some(&repos[0].id)).await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (runs[0].id.as_str(), runs[0].title.as_str()),
+        ("run-v2", "Existing run")
+    );
     Ok(())
 }

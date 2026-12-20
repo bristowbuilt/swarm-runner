@@ -15,7 +15,7 @@ pub(crate) enum SchemaSpec {
 }
 
 /// `hub.db` migrations (current version = `HUB_MIGRATIONS.len()`).
-pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
+pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3];
 
 /// Current `run.db` schema version.
 pub(crate) const RUN_SCHEMA_VERSION: usize = 14;
@@ -91,6 +91,12 @@ CREATE TABLE pr_babysitters (
 /// The steps an environment-fault card re-runs on approval.
 const HUB_V2: &str = "
 ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
+";
+
+/// Per-repo PR automation toggles (auto-land and auto-babysit).
+const HUB_V3: &str = "
+ALTER TABLE repos ADD COLUMN auto_land_pr INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE repos ADD COLUMN auto_babysit_pr INTEGER NOT NULL DEFAULT 0;
 ";
 
 const RUN_SCHEMA: &str = "
