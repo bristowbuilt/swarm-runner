@@ -176,12 +176,31 @@ pub(crate) struct PlanReviewReply {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum ExceptionReply {
-    RetryTicket { ticket_id: TicketId },
-    RespecTicket { ticket_id: TicketId, reason: String },
-    CancelTicket { ticket_id: TicketId },
-    AppendTickets { tickets: Vec<PlanTicket> },
-    RequestGateOverride { gate_id: String, reason: String },
-    Escalate { reason: String },
+    RetryTicket {
+        ticket_id: TicketId,
+    },
+    RespecTicket {
+        ticket_id: TicketId,
+        reason: String,
+    },
+    ExpandTicketFence {
+        ticket_id: TicketId,
+        add_paths: Vec<String>,
+        reason: String,
+    },
+    CancelTicket {
+        ticket_id: TicketId,
+    },
+    AppendTickets {
+        tickets: Vec<PlanTicket>,
+    },
+    RequestGateOverride {
+        gate_id: String,
+        reason: String,
+    },
+    Escalate {
+        reason: String,
+    },
 }
 
 /// `submit_spec`.

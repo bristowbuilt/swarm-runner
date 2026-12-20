@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::error::EngineError;
-use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
+use crate::mcp_tools::{EXPAND_TICKET_FENCE, SUBMIT_SPEC_BRIEF};
 use crate::prompts::{
     SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN,
     SUBMIT_PLAN_REVIEW, SUBMIT_SPEC, SUBMIT_SPEC_VERDICT,
@@ -116,6 +116,27 @@ fn criterion_verdict_schema() -> Value {
     })
 }
 
+fn audit_verdicts_schema() -> Value {
+    obj(
+        &[(
+            "verdicts",
+            arr(&obj(
+                &[
+                    ("finding_id", ty("integer")),
+                    (
+                        "verdict",
+                        str_enum(&["confirmed", "false_positive", "out_of_scope"]),
+                    ),
+                    ("note", json!({ "type": ["string", "null"] })),
+                    ("duplicate_of", json!({ "type": ["integer", "null"] })),
+                ],
+                &["finding_id", "verdict"],
+            )),
+        )],
+        &["verdicts"],
+    )
+}
+
 /// Complete JSON Schema (`inputSchema`) for one agent MCP tool.
 pub(crate) fn tool_input_schema(tool: &str) -> Value {
     match tool {
@@ -143,6 +164,14 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
         "respec_ticket" => obj(
             &[("ticket_id", ty("string")), ("reason", ty("string"))],
             &["ticket_id", "reason"],
+        ),
+        EXPAND_TICKET_FENCE => obj(
+            &[
+                ("ticket_id", ty("string")),
+                ("add_paths", str_arr()),
+                ("reason", ty("string")),
+            ],
+            &["ticket_id", "add_paths", "reason"],
         ),
         "request_gate_override" => obj(
             &[("gate_id", ty("string")), ("reason", ty("string"))],
@@ -198,24 +227,7 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
             ],
             &["findings", "reviewed_files"],
         ),
-        SUBMIT_AUDIT_VERDICTS => obj(
-            &[(
-                "verdicts",
-                arr(&obj(
-                    &[
-                        ("finding_id", ty("integer")),
-                        (
-                            "verdict",
-                            str_enum(&["confirmed", "false_positive", "out_of_scope"]),
-                        ),
-                        ("note", json!({ "type": ["string", "null"] })),
-                        ("duplicate_of", json!({ "type": ["integer", "null"] })),
-                    ],
-                    &["finding_id", "verdict"],
-                )),
-            )],
-            &["verdicts"],
-        ),
+        SUBMIT_AUDIT_VERDICTS => audit_verdicts_schema(),
         _ => json!({ "type": "object" }),
     }
 }
@@ -307,7 +319,7 @@ mod tests {
     use serde_json::json;
 
     use super::tool_input_schema;
-    use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
+    use crate::mcp_tools::{EXPAND_TICKET_FENCE, SUBMIT_SPEC_BRIEF};
     use crate::prompts::{
         SUBMIT_AUDIT_VERDICTS, SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC,
     };
@@ -380,5 +392,18 @@ mod tests {
             assert_eq!(st["items"]["properties"]["scenario"]["type"], "string");
             assert_eq!(st["items"]["properties"]["test"]["type"], "string");
         }
+    }
+
+    #[test]
+    fn expand_ticket_fence_schema_requires_ticket_paths_and_reason() {
+        let schema = tool_input_schema(EXPAND_TICKET_FENCE);
+        assert_eq!(
+            schema["required"],
+            json!(["ticket_id", "add_paths", "reason"])
+        );
+        assert_eq!(schema["properties"]["ticket_id"]["type"], "string");
+        assert_eq!(schema["properties"]["add_paths"]["type"], "array");
+        assert_eq!(schema["properties"]["add_paths"]["items"]["type"], "string");
+        assert_eq!(schema["properties"]["reason"]["type"], "string");
     }
 }

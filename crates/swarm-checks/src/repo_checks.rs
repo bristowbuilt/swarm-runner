@@ -45,9 +45,9 @@ pub(crate) async fn run_configured_checks(
     let mut duration_ms = 0u64;
     let mut lines = Vec::with_capacity(cmds.len());
     let mut raw_failures: Vec<(String, bool)> = Vec::new();
-    let mut parts: Vec<(bool, String)> = jig_outcome
+    let mut parts: Vec<(CheckStatus, String)> = jig_outcome
         .iter()
-        .filter_map(|j| Some((j.status == CheckStatus::Passed, j.output_excerpt.clone()?)))
+        .filter_map(|j| Some((j.status, j.output_excerpt.clone()?)))
         .collect();
 
     for cmd in cmds {
@@ -77,10 +77,7 @@ pub(crate) async fn run_configured_checks(
         if one != CheckStatus::Passed {
             raw_failures.push((label.clone(), res.truncated));
         }
-        parts.push((
-            one == CheckStatus::Passed,
-            format!("== {label} ==\n{}", res.output.trim()),
-        ));
+        parts.push((one, format!("== {label} ==\n{}", res.output.trim())));
         status = status.worst(one);
     }
 

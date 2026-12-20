@@ -68,6 +68,13 @@ expansion, final check failed). Pick exactly one action:
 - `respec_ticket {ticket_id, reason}` – (`formal` rigour only) supersede a defective or
   unsatisfiable locked spec and send the ticket back to `@spec-author` (resets the ticket
   worktree to the prior spec commit; builder code is discarded).
+- `expand_ticket_fence {ticket_id, add_paths, reason}` – add 1–5 bounded, justified
+  repo-relative paths to an active `building` / `spec_authoring` ticket's `owned_paths`
+  and re-dispatch it without discarding its worktree (e.g. a 1-file compile/test seam
+  reported when a build hits the path fence). Strictly rejects repo-wide wildcards,
+  `[planning].frozen_paths`, protected `[checks]` files, `.swarm/**`, `.swarm.toml`,
+  `.gitattributes`, locked spec files, duplicates, and any path overlapping another
+  active ticket's `owned_paths` (total cap: 32 paths).
 - `cancel_ticket {ticket_id}` – drop it (dependents are cancelled too).
 - `append_tickets {tickets}` – add follow-up tickets (e.g. to fix a failing final check).
 - `request_gate_override {gate_id, reason}` – ask the **owner** to decide; you cannot waive

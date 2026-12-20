@@ -129,16 +129,18 @@ impl CheckStatus {
         }
     }
 
-    /// The status of a suite holding both parts. A part that could not run makes the whole
-    /// suite an environment fault (its other results say nothing about the code), so
-    /// `MissingTool` > `EnvironmentFailure` > `Failed` > `Passed`.
+    /// The status of a suite holding both parts.
+    /// `MissingTool` > `Failed` > `EnvironmentFailure` > `Passed`:
+    /// a confirmed code failure (`Failed`) is never masked by a concurrent timeout or
+    /// transient `EnvironmentFailure` in another jig or command, while `MissingTool` still
+    /// surfaces a missing host dependency.
     #[must_use]
     pub const fn worst(self, other: Self) -> Self {
         const fn rank(s: CheckStatus) -> u8 {
             match s {
                 CheckStatus::Passed => 0,
-                CheckStatus::Failed => 1,
-                CheckStatus::EnvironmentFailure => 2,
+                CheckStatus::EnvironmentFailure => 1,
+                CheckStatus::Failed => 2,
                 CheckStatus::MissingTool => 3,
             }
         }

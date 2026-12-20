@@ -16,6 +16,9 @@ use swarm_engine::{DecisionResolution, EngineManager};
 
 use crate::common::{Harness, Res, Script, WAIT, commit_all, engine_options, respond, spec, write};
 
+#[path = "mixed_fault_drills.rs"]
+mod mixed_fault_drills;
+
 fn init_custom_jig_repo(
     tmp: &std::path::Path,
     jig: &str,

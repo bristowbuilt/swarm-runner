@@ -21,7 +21,7 @@ use swarm_core::ids::MemberName;
 use swarm_core::scheduler::{
     Actor, CoordinatorException, RunState, SchedulerAction, SchedulerEvent,
 };
-use swarm_core::ticket::{Ticket, TicketDag};
+use swarm_core::ticket::{Ticket, TicketDag, TicketState};
 use swarm_core::types::RoleId;
 
 /// Planning attempts before the run reports an error.
@@ -321,6 +321,35 @@ pub(crate) async fn kickoff(
     .await
 }
 
+async fn apply_fence_expansion(
+    ctx: &RunCtx,
+    ticket_state: Option<TicketState>,
+    ticket_id: swarm_core::ids::TicketId,
+    add_paths: Vec<String>,
+    reason: String,
+) -> Result<(), EngineError> {
+    let event = SchedulerEvent::TicketFenceExpanded {
+        ticket_id: ticket_id.clone(),
+        add_paths: add_paths.clone(),
+        reason: reason.clone(),
+        frozen_paths: ctx.config.planning.frozen_paths.clone(),
+        protected_check_paths: ctx.protected_check_paths.clone(),
+    };
+    ctx.submit(event).await?;
+    let target = if ticket_state == Some(TicketState::SpecAuthoring) {
+        crate::flow_spec::spec_author_name(&ticket_id)?
+    } else {
+        crate::flow_build::builder_name(&ticket_id)?
+    };
+    let body = format!(
+        "fence expanded (+[{}]): {}; continue and submit your build",
+        add_paths.join(", "),
+        reason.trim()
+    );
+    ctx.feedback(target.as_str(), &body).await;
+    Ok(())
+}
+
 /// `WakeCoordinatorException`: one decision, applied through the scheduler or the owner.
 pub(crate) async fn exception(
     ctx: &Arc<RunCtx>,
@@ -359,10 +388,17 @@ pub(crate) async fn exception(
             "append_tickets | request_gate_override | escalate",
             r#"{"action": "request_gate_override", "gate_id": "...", "reason": "..."}"#,
         ),
-        _ => (
-            "retry_ticket | respec_ticket | cancel_ticket | append_tickets | escalate",
-            r#"{"action": "retry_ticket", "ticket_id": "t1"}"#,
-        ),
+        _ => {
+            let ex = if matches!(exc, CoordinatorException::FenceExpansionRequested { .. }) {
+                r#"{"action": "expand_ticket_fence", "ticket_id": "t1", "add_paths": ["src/seam.rs"], "reason": "1-file compile seam"}"#
+            } else {
+                r#"{"action": "retry_ticket", "ticket_id": "t1"}"#
+            };
+            (
+                "expand_ticket_fence | retry_ticket | respec_ticket | cancel_ticket | append_tickets | escalate",
+                ex,
+            )
+        }
     };
     spec.contract = reply_contract(actions, example);
     let Some(decision) = ctx.run_turn_parsed::<ExceptionReply>(&spec).await? else {
@@ -375,6 +411,18 @@ pub(crate) async fn exception(
         },
         ExceptionReply::RespecTicket { ticket_id, reason } => {
             SchedulerEvent::TicketRespecced { ticket_id, reason }
+        }
+        ExceptionReply::ExpandTicketFence {
+            ticket_id,
+            add_paths,
+            reason,
+        } => {
+            let ticket_state = snap
+                .tickets
+                .iter()
+                .find(|t| t.id == ticket_id)
+                .map(|t| t.state);
+            return apply_fence_expansion(ctx, ticket_state, ticket_id, add_paths, reason).await;
         }
         ExceptionReply::CancelTicket { ticket_id } => SchedulerEvent::TicketCancelled {
             ticket_id,

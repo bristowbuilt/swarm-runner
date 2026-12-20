@@ -197,6 +197,31 @@ async fn timeout_kills_the_jig_and_is_an_environment_failure() -> TestResult {
 }
 
 #[tokio::test]
+async fn mixed_timeout_and_code_failure_reports_failed_with_code_error_at_tail() -> TestResult {
+    let (repo, base) = jig_repo()?;
+    for ids in [&["hang", "fail"][..], &["fail", "hang"][..]] {
+        let outcome = run(&repo, &base, ids, JigMode::Full, Duration::from_secs(2)).await?;
+        assert_eq!(
+            outcome.status,
+            CheckStatus::Failed,
+            "{ids:?}: {}",
+            outcome.summary
+        );
+        assert!(
+            outcome.summary.contains("hang:") && outcome.summary.contains("fail:"),
+            "{ids:?}: {}",
+            outcome.summary
+        );
+        let excerpt = outcome.output_excerpt.as_deref().unwrap_or_default();
+        assert!(
+            excerpt.ends_with("boom"),
+            "{ids:?}: expected code error at tail, got {excerpt:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn fast_and_full_modes_pass_the_documented_arguments() -> TestResult {
     let (repo, base) = jig_repo()?;
     let args_file = repo.scratch().join("args.txt");
