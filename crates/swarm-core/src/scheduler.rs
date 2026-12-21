@@ -12,6 +12,7 @@ use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
     handle_council_judge,
 };
+use crate::scheduler_fence::handle_ticket_fence_expanded;
 use crate::scheduler_final::{
     handle_final_checks_completed, handle_required_checks, handle_turn_usage,
 };
@@ -38,6 +39,7 @@ pub use crate::scheduler_control_rules::{
     check_decision_resolution_authority, council_judge_family_conflict, is_agent_resolvable_card,
     require_agent_control_allowed,
 };
+pub use crate::scheduler_fence::{MAX_FENCE_EXPANSION_PATHS_PER_CALL, MAX_TICKET_OWNED_PATHS};
 pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
     SchedulerEvent, StepRerun,
@@ -379,6 +381,20 @@ impl WorkflowScheduler {
                 require_state(snapshot, running, "TicketRespecced")?;
                 handle_ticket_respecced(snapshot, &ticket_id, &reason)
             }
+            SchedulerEvent::TicketFenceExpanded {
+                ticket_id,
+                add_paths,
+                reason,
+                frozen_paths,
+                protected_check_paths,
+            } => handle_ticket_fence_expanded(
+                snapshot,
+                &ticket_id,
+                &add_paths,
+                &reason,
+                &frozen_paths,
+                &protected_check_paths,
+            ),
             SchedulerEvent::TicketCancelled { ticket_id, actor } => {
                 require_state(snapshot, running, "TicketCancelled")?;
                 handle_ticket_cancelled(snapshot, &ticket_id, actor)

@@ -242,6 +242,7 @@ export interface CouncilRound {
   findings: CouncilFinding[];
   dropped_judges?: DroppedJudge[];
   judge_coverage?: Record<string, ReviewCoverage>;
+  scope_base_sha?: string | null;
 }
 
 export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault" | "plan_review";
@@ -320,6 +321,7 @@ export interface RunSnapshot {
   peak_member_turns?: number;
   unreported_cost_turns?: number;
   spec_brief?: RunSpecBrief | null;
+  prev_council_head?: string | null;
 }
 
 export interface MemberRecord {

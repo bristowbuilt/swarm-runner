@@ -77,7 +77,7 @@ fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineEr
             None,
             Some(&ModelFamily::Gemini)
         )?,
-        "gemini-4-carbon-high"
+        "gemini-4-neon-medium"
     );
     assert_eq!(
         pick(
@@ -139,7 +139,7 @@ fn zero_config_synthesizes_one_model_per_installed_cli() -> Result<(), crate::En
 }
 
 #[test]
-fn zero_config_routes_neon_default_flash_verifier_and_opus_carbon_flash_council()
+fn zero_config_routes_neon_default_flash_verifier_and_opus_neon_flash_council()
 -> Result<(), crate::EngineError> {
     assert_default_lineup(&EffectiveConfig::default())
 }
@@ -162,7 +162,7 @@ fn explicit_default_profile_matches_zero_config_routing() -> Result<(), crate::E
     );
     config.lens_models.insert(
         VerifierLens::BlindJudge,
-        make(DriverKind::Acp, "antigravity", "gemini-4-carbon-high"),
+        make(DriverKind::Acp, "antigravity", "gemini-4-neon-medium"),
     );
     config.lens_models.insert(
         VerifierLens::TraceAudit,

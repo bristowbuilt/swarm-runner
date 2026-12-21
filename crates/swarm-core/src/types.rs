@@ -25,7 +25,7 @@ pub enum Rigour {
     /// Well-defined feature/bugfix: per-ticket diff review + full check on HEAD.
     Fast,
     /// Default production rigor (Batch Council): Diamond DAG + cross-family plan gate +
-    /// parallel builders + full check + multi-family blind council (up to 3 fix rounds).
+    /// parallel builders + full check + multi-family blind council (up to 1 fix round).
     #[default]
     Standard,
     /// High-stakes changes: `Standard` plus locked PDD specs, per-ticket diff review, and
@@ -66,7 +66,8 @@ impl Rigour {
     pub const fn max_council_fix_rounds(self) -> u32 {
         match self {
             Self::Tweak | Self::Fast => 0,
-            Self::Standard | Self::Formal => 3,
+            Self::Standard => 1,
+            Self::Formal => 3,
         }
     }
 

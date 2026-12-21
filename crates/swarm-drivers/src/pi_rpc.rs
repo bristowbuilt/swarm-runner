@@ -57,7 +57,8 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
         _ if !model.is_empty() => args.extend(["--model".to_owned(), model.to_owned()]),
         _ => {}
     }
-    if let Some(session) = req.session_id.as_deref().map(str::trim)
+    if !req.blinded
+        && let Some(session) = req.session_id.as_deref().map(str::trim)
         && !session.is_empty()
     {
         args.extend(["--session".to_owned(), session.to_owned()]);
@@ -125,11 +126,14 @@ async fn align_session(
     session: &mut PiSession,
     req: &TurnRequest,
 ) -> Result<(), DriverError> {
-    let wanted = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let wanted = (!req.blinded)
+        .then(|| {
+            req.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
     let command = match wanted {
         Some(want) if session.session_id.as_deref() != Some(want) => {
             json!({ "type": "switch_session", "sessionPath": want })
@@ -252,7 +256,11 @@ impl WireProtocol for PiProtocol {
     ) -> BoxFuture<'a, Result<PiSession, DriverError>> {
         Box::pin(async move {
             let mut session = PiSession {
-                session_id: req.session_id.clone(),
+                session_id: if req.blinded {
+                    None
+                } else {
+                    req.session_id.clone()
+                },
                 ..PiSession::default()
             };
             refresh_session(io, &mut session).await?;

@@ -1,3 +1,5 @@
+use core::fmt::Write as _;
+
 use crate::baseline::{BaselineMatch, FailureSignature, compare_failure_to_baseline};
 use crate::error::CoreError;
 use crate::gates::{
@@ -149,6 +151,16 @@ pub(crate) fn handle_final_checks_completed(
         }
     }
 
+    let has_missing_tool = env_faults
+        .iter()
+        .any(|(_, _, p)| p.status == CheckStatus::MissingTool);
+    if !work_failures.is_empty() && !env_faults.is_empty() && !has_missing_tool {
+        return Ok(vec![combine_work_failures_with_env_notes(
+            work_failures,
+            &env_faults,
+        )]);
+    }
+
     if !env_faults.is_empty() {
         let mut actions = Vec::new();
         for (step, check_id, payload) in env_faults {
@@ -207,9 +219,8 @@ pub(crate) fn handle_final_checks_completed(
     try_complete_run(snapshot)
 }
 
-/// Packs one or more final-check work failures into a single `@coordinator` exception action.
-pub(crate) fn combine_work_failures(mut work_failures: Vec<(String, String)>) -> SchedulerAction {
-    let (check_id, detail) = if work_failures.len() == 1 {
+fn format_work_failures(mut work_failures: Vec<(String, String)>) -> (String, String) {
+    if work_failures.len() == 1 {
         work_failures.remove(0)
     } else {
         let ids: Vec<&str> = work_failures.iter().map(|(id, _)| id.as_str()).collect();
@@ -218,7 +229,33 @@ pub(crate) fn combine_work_failures(mut work_failures: Vec<(String, String)>) ->
             .map(|(id, d)| format!("### {id}\n{d}"))
             .collect();
         (ids.join(","), combined.join("\n\n"))
-    };
+    }
+}
+
+/// Packs one or more final-check work failures into a single `@coordinator` exception action.
+pub(crate) fn combine_work_failures(work_failures: Vec<(String, String)>) -> SchedulerAction {
+    let (check_id, detail) = format_work_failures(work_failures);
+    SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
+        check_id,
+        detail,
+    })
+}
+
+/// Packs mixed final-check code failures and concurrent `EnvironmentFailure` notes so the code
+/// failure routes prominently to `@coordinator` while noting the env failure(s).
+fn combine_work_failures_with_env_notes(
+    work_failures: Vec<(String, String)>,
+    env_faults: &[(String, String, FinalCheckResult)],
+) -> SchedulerAction {
+    let (check_id, mut detail) = format_work_failures(work_failures);
+    if !env_faults.is_empty() {
+        detail.push_str(
+            "\n\n### Concurrent environment failure(s) (will re-run automatically after code fix)\n",
+        );
+        for (step, env_check_id, payload) in env_faults {
+            let _ = writeln!(detail, "- `{env_check_id}` ({step}): {}", payload.summary);
+        }
+    }
     SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
         check_id,
         detail,

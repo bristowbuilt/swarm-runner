@@ -20,6 +20,9 @@ use crate::common::{
     Harness, Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write,
 };
 
+#[path = "fence_expansion.rs"]
+mod fence_expansion;
+
 fn init_respec_repo(tmp: &Path, jig: &str) -> Res<(PathBuf, PathBuf, PathBuf)> {
     let repo = tmp.join("repo");
     let home = tmp.join("hub");

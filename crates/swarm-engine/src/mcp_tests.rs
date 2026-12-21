@@ -348,6 +348,9 @@ fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
         "submit_plan_review" => json!({"verdict": "approve", "blocking": false}),
         "retry_ticket" | "cancel_ticket" => json!({"ticket_id": "t1"}),
         "respec_ticket" => json!({"ticket_id": "t1", "reason": "bad spec"}),
+        "expand_ticket_fence" => {
+            json!({"ticket_id": "t1", "add_paths": ["src/seam.rs"], "reason": "compile seam"})
+        }
         "request_gate_override" => {
             json!({"gate_id": "full_check_on_head", "reason": "need owner"})
         }
@@ -454,8 +457,8 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
     }
     assert_eq!(
         covered.len(),
-        17,
-        "expected all 17 agent MCP tools: {covered:?}"
+        18,
+        "expected all 18 agent MCP tools: {covered:?}"
     );
     server.shutdown().await;
     Ok(())

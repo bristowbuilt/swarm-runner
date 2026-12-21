@@ -465,3 +465,6 @@ async fn split_large_file_listed_before_final_part_not_flagged_in_ignored_unshow
     h.engine.shutdown().await;
     Ok(())
 }
+
+#[path = "blind_batch_stateless.rs"]
+mod blind_batch_stateless;

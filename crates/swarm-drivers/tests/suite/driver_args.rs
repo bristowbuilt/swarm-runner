@@ -44,12 +44,21 @@ fn claude_args_keep_the_prompt_off_argv_and_lock_down_blind_and_read_only_turns(
     );
 
     req.blinded = true;
+    req.session_id = Some("leaked-sess".to_owned());
     let blind = claude_cli::build_args(&req);
     assert!(
         blind.contains(&"--no-session-persistence".to_owned()),
         "{blind:?}"
     );
     assert!(blind.contains(&"Read,Glob,Grep".to_owned()), "{blind:?}");
+    assert!(
+        !blind.contains(&"--resume".to_owned()),
+        "blind claude turn must never pass --resume: {blind:?}"
+    );
+    assert!(
+        !blind.contains(&"leaked-sess".to_owned()),
+        "blind claude turn must never leak session id: {blind:?}"
+    );
     Ok(())
 }
 
@@ -84,6 +93,7 @@ fn pi_blind_turns_run_without_session_mcp_skills_or_prompt_templates() -> R {
         );
     }
     req.blinded = true;
+    req.session_id = Some("leaked-sess".to_owned());
     let blind = pi_rpc::build_args(&req);
     for flag in [
         "--no-session",
@@ -96,6 +106,14 @@ fn pi_blind_turns_run_without_session_mcp_skills_or_prompt_templates() -> R {
             "blind missing {flag}: {blind:?}"
         );
     }
+    assert!(
+        !blind.contains(&"--session".to_owned()),
+        "blind pi turn must never pass --session: {blind:?}"
+    );
+    assert!(
+        !blind.contains(&"leaked-sess".to_owned()),
+        "blind pi turn must never leak session id: {blind:?}"
+    );
     Ok(())
 }
 

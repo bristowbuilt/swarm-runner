@@ -190,17 +190,31 @@ pub(crate) fn excerpt(output: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| tail(trimmed, EXCERPT_BYTES).to_owned())
 }
 
-/// The output a check keeps from its `(passed, output)` parts: the failing ones' when any
-/// failed (each getting a fair share of [`EXCERPT_BYTES`] so every failure stays visible),
-/// else everything.
-pub(crate) fn kept_output(parts: &[(bool, String)]) -> Option<String> {
-    let any_failed = parts.iter().any(|(passed, _)| !passed);
-    let shown: Vec<&str> = parts
+/// The output a check keeps from its `(status, output)` parts: when any part did not pass,
+/// drops `Passed` parts and places `EnvironmentFailure` before `Failed` / `MissingTool`
+/// (preserving relative order in each bucket) so real code errors remain at the tail.
+pub(crate) fn kept_output(parts: &[(CheckStatus, String)]) -> Option<String> {
+    let any_failed = parts
         .iter()
-        .filter(|(passed, _)| !(any_failed && *passed))
-        .map(|(_, text)| text.trim())
-        .filter(|text| !text.is_empty())
-        .collect();
+        .any(|(status, _)| *status != CheckStatus::Passed);
+    let mut env_parts = Vec::new();
+    let mut other_parts = Vec::new();
+    for (status, text) in parts {
+        if any_failed && *status == CheckStatus::Passed {
+            continue;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if any_failed && *status == CheckStatus::EnvironmentFailure {
+            env_parts.push(trimmed);
+        } else {
+            other_parts.push(trimmed);
+        }
+    }
+    env_parts.extend(other_parts);
+    let shown = env_parts;
     if shown.is_empty() {
         return None;
     }
@@ -330,7 +344,7 @@ pub(crate) async fn run_scripts(
             });
         }
         let shown = format!("== {} ==\n{}", script.label, res.output.trim());
-        parts.push((one == CheckStatus::Passed, shown));
+        parts.push((one, shown));
         status = status.worst(one);
     }
     let summary = lines.join("; ");

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use swarm_core::config::{ResolvedRunModels, RoleModelOverride};
 use swarm_core::council::{
-    AuditVerdict, CouncilFinding, CouncilRound, CouncilStatus, FindingSeverity,
+    AuditVerdict, CouncilFinding, CouncilRound, CouncilStatus, FindingSeverity, PriorCouncilFinding,
 };
 use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, ProofRecord};
 use swarm_core::ids::{
@@ -231,6 +231,7 @@ pub(crate) fn council(round_id: &str, fix_round: u32) -> Res<CouncilRound> {
         status: CouncilStatus::Fixing,
         dropped_judges: Vec::new(),
         judge_coverage: BTreeMap::new(),
+        scope_base_sha: (fix_round >= 1).then(|| sha(4)).transpose()?,
         findings: vec![
             finding(
                 3,
@@ -298,6 +299,15 @@ fn sample_spec_brief() -> RunSpecBrief {
         }],
         non_goals: vec!["no schema downgrade".to_owned()],
     }
+}
+
+fn sample_prior_findings() -> Vec<PriorCouncilFinding> {
+    vec![PriorCouncilFinding {
+        severity: FindingSeverity::P1,
+        file_path: "src/lib.rs".to_owned(),
+        summary: "missing guard".to_owned(),
+        audit_note: Some("confirmed at line 12".to_owned()),
+    }]
 }
 
 /// A snapshot exercising every `RunSnapshot` field, lifecycle state, and ordering edge.
@@ -394,6 +404,8 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     snap.verify_sandbox_override = Some(SandboxMode::Enforced);
     snap.models_override = Some(models_override());
     snap.spec_brief = Some(sample_spec_brief());
+    snap.prev_council_head = Some(sha(4)?);
+    snap.prev_council_findings = sample_prior_findings();
     snap.next_decision_seq = 4;
     snap.next_council_seq = 2;
     Ok(snap)

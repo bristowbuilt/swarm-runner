@@ -24,7 +24,8 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
     held_json, step_reruns_json, model_reassignments_json, models_override_json, \
     reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
-    peak_member_turns, unreported_cost_turns, spec_brief_json";
+    peak_member_turns, unreported_cost_turns, spec_brief_json, prev_council_head, \
+    prev_council_findings_json";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -231,7 +232,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)"
         ),
         params![
             s.run_id.as_str(),
@@ -271,6 +272,10 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             s.peak_member_turns,
             s.unreported_cost_turns,
             s.spec_brief.as_ref().map(json).transpose()?,
+            s.prev_council_head
+                .as_ref()
+                .map(swarm_core::ids::CommitSha::as_str),
+            json(&s.prev_council_findings)?,
         ],
     )?;
     Ok(())
@@ -316,6 +321,8 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         peak_member_turns: c.uint("peak_member_turns")?,
         unreported_cost_turns: c.uint("unreported_cost_turns")?,
         spec_brief: c.opt_json("spec_brief_json")?,
+        prev_council_head: c.opt_id("prev_council_head")?,
+        prev_council_findings: c.json("prev_council_findings_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }

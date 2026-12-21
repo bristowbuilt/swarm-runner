@@ -395,3 +395,10 @@ async fn fallback_model(
     .unwrap_or(DriverKind::Acp);
     swarm_engine::default_model_for(driver)
 }
+
+/// Best-effort warm-up of the unsandboxed `sccache` daemon on the login-shell `PATH`, shared
+/// by the standalone CLI Hub and the desktop embedded Hub.
+pub async fn warm_unsandboxed_sccache_daemon() -> bool {
+    let login_path = swarm_sandbox::platform::login_shell_path();
+    swarm_sandbox::sccache::ensure_unsandboxed_sccache_daemon(&login_path).await
+}

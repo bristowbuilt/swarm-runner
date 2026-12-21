@@ -113,6 +113,8 @@ impl EmbeddedHub {
         let service = AppService::open_live(opts)
             .await
             .map_err(|err| format!("cannot open the embedded Hub: {err}"))?;
+        #[cfg(not(test))]
+        let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
         if endpoint.used_fallback_port {
             warn!(
                 preferred_port,

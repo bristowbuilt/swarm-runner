@@ -61,12 +61,24 @@ pub fn build_check_env(
     config: &EffectiveConfig,
     extra: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    build_check_env_for_sandbox(config, extra, SandboxMode::Off)
+}
+
+/// Like [`build_check_env`], refusing to inject or keep `sccache` as `RUSTC_WRAPPER` under
+/// `SandboxMode::Enforced` when no unsandboxed `sccache` daemon is listening.
+pub fn build_check_env_for_sandbox(
+    config: &EffectiveConfig,
+    extra: &BTreeMap<String, String>,
+    sandbox_mode: SandboxMode,
+) -> BTreeMap<String, String> {
     let search_path = swarm_sandbox::declared_path(&config.env.path);
-    let mut merged = swarm_git::cache::sccache_env_in_path(&search_path);
+    let mut merged = swarm_git::cache::sccache_env_for_sandbox(&search_path, sandbox_mode);
     for (k, v) in extra {
         merged.insert(k.clone(), v.clone());
     }
-    declared_env(ChildEnvKind::Check, &config.env, &merged)
+    let mut out = declared_env(ChildEnvKind::Check, &config.env, &merged);
+    let _ = swarm_sandbox::sccache::sanitize_sandboxed_sccache_env(&mut out, sandbox_mode);
+    out
 }
 
 /// Inputs to [`build_check_context`]: the repo, worktree, base and head commits, config,
@@ -92,7 +104,8 @@ pub async fn build_check_context(spec: CheckContextSpec) -> Result<CheckContext,
     let code_tree_oid = compute_code_tree_oid(&repo_path, spec.head_sha.as_str()).await?;
     let changed_files =
         changed_files_between(&repo_path, spec.base_sha.as_str(), spec.head_sha.as_str()).await?;
-    let env = build_check_env(&spec.effective_config, &BTreeMap::new());
+    let env =
+        build_check_env_for_sandbox(&spec.effective_config, &BTreeMap::new(), spec.sandbox.mode);
     Ok(CheckContext {
         repo_path,
         worktree_path,

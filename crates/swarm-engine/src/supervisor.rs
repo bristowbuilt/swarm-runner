@@ -325,6 +325,9 @@ impl RunCtx {
         choice: &ModelChoice,
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
+        if spec.blinded {
+            record.session_id = None;
+        }
         self.member_activity.apply_to_record(record);
         // Stable per member: warm ACP/Pi workers keep the MCP config they were started with.
         let existing = self.store.get_member(&spec.member).await?;

@@ -88,6 +88,8 @@ pub(crate) fn handle_tickets_appended(
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
     snapshot.council = None;
+    snapshot.prev_council_head = None;
+    snapshot.prev_council_findings.clear();
     snapshot.set_stage(RunState::Running);
     prune_moot_final_card_reruns(snapshot);
     let mut actions = Vec::new();

@@ -123,6 +123,9 @@ fn multi_finding_trace_audit_starts_once_and_blocks_conflicted_auditors() -> R {
 #[test]
 fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate() -> R {
     let mut snap = snapshot(Rigour::Standard, &three_families(), &[])?;
+    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 1);
+    assert_eq!(Rigour::Formal.max_council_fix_rounds(), 3);
+    snap.budget.max_council_fix_rounds = Some(3);
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut snap, "t1", "unused", '1')?;
     let started = pass_final_checks(&mut snap)?;
@@ -131,11 +134,7 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
     };
     assert_eq!(plan.judge_count(), 3);
     assert_eq!(judges.len(), 3);
-    assert_eq!(
-        snap.council.as_ref().map(|c| c.max_fix_rounds),
-        Some(3),
-        "Standard defaults to 3 council fix rounds"
-    );
+    assert_eq!(snap.council.as_ref().map(|c| c.max_fix_rounds), Some(3));
 
     let fix_merged = |snap: &mut RunSnapshot, round_id: &str, seed: char| {
         let run_root = crate::support::run_root(seed, 0, 2, &locked_hashes(snap))?;

@@ -102,9 +102,9 @@ verification. It is alpha: the command line and Hub API may still change.
   `duplicate_of` (`finding_id`) to one canonical confirmed finding; duplicates collapse to
   `false_positive` with a `"duplicate of finding #<id>"` note (self-cycles, mutual cycles,
   missing targets, and non-`confirmed` targets are ignored safely so findings are never
-  dropped). Confirmed findings trigger up to 3 bounded council fix rounds
-  (`max_council_fix_rounds = 3` by default, configurable by the owner in
-  `~/.swarm-runner/config.toml`). Findings that survive go to you as a decision card.
+  dropped). Confirmed findings trigger up to 1 bounded council fix round at standard (3 at
+  formal), configurable by the owner in `~/.swarm-runner/config.toml` via
+  `budget.max_council_fix_rounds`. Findings that survive go to you as a decision card.
 - **Decision cards.** When a run needs you (a `plan_review` escalation, spec dispute, budget
   cap, gate override, or findings that survived the council), it pauses with a decision card.
   Approve or reject it in the Hub or with `swarm-runner decisions`.
@@ -118,7 +118,7 @@ Batch Council and formal verification:
 | --- | --- | --- |
 | `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
 | `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
-| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates, consumer-aware cross-family `diff_review` on non-leaf tickets) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 3 fix rounds. |
+| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates, consumer-aware cross-family `diff_review` on non-leaf tickets) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 1 fix round. |
 | `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review` on every ticket, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
 ## Roles
@@ -261,7 +261,7 @@ model = "claude-sonnet-4-5"
 | `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review`, enforced by `plan_gate` so entries stay on a leaf ticket rather than split across parallel slices), `frozen_paths` (non-blank repo-relative paths enforced by `plan_gate` — no ticket's `owned_paths` may overlap them; also injected into `@coordinator` kickoff and `plan_review`), and `notes` (injected alongside them into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
-| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
+| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `1` at `standard`, `3` at `formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
 | `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
@@ -272,20 +272,20 @@ model = "claude-sonnet-4-5"
 See [`models.example.toml`](models.example.toml) for a ready-to-copy `~/.swarm-runner/config.toml`
 profile that keeps reviewing lenses independent of authoring:
 
-- `acp` / `antigravity`: `gemini-4-neon-medium` for `default` (`coordinator`, `spec_author`, `builder`) and `gemini-4-carbon-high` for the Gemini `blind_judge` council slot.
+- `acp` / `antigravity`: `gemini-4-neon-medium` for `default` (`coordinator`, `spec_author`, `builder`) and `gemini-4-neon-medium` for the Gemini `blind_judge` council slot.
 - `pi_rpc` / `deepseek`: `deepseek/deepseek-flash` for `verifier` (`plan_review`, `spec_review`, `diff_review`) and the DeepSeek `blind_judge` council slot.
 - `claude_cli` / `anthropic`: `opus` for `trace_audit` and the Claude `blind_judge` council slot.
 
 `codex_cli` has no shell-free tool mode, so it cannot run `blind_judge` turns and does not count
 toward blind-council healthy families; use `claude_cli`, `acp`, or `pi_rpc` for blind judges
-(with three blind-capable families healthy, the council runs `opus`, `gemini-4-carbon-high`, and
+(with three blind-capable families healthy, the council runs `opus`, `gemini-4-neon-medium`, and
 `deepseek/deepseek-flash`).
 
 Equivalent per-run `--models-json` override (matches `RunModelsConfig`: `default`, `roles`, `lenses`):
 
 ```sh
 swarm-runner run --repo . --goal "..." --rigour standard \
-  --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-carbon-high"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
+  --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
 ```
 
 Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in

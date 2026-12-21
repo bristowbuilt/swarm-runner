@@ -237,3 +237,177 @@ fn pending_audit_and_blocking_confirmed_helpers_filter_accurately()
     assert_eq!(blocking, BTreeSet::from([1]));
     Ok(())
 }
+
+async fn git_cmd(
+    repo: &std::path::Path,
+    args: &[&str],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let out = swarm_sandbox::platform::command_with_path("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .await?;
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[tokio::test]
+async fn resolve_council_diff_base_scopes_valid_ancestor_and_falls_back_on_missing_same_or_unrelated_sha()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::council::CouncilRound;
+    use swarm_core::ids::{CommitSha, TreeOid};
+
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path();
+    let commit = |file: &str, body: &str, msg: &str| {
+        let repo = repo.to_path_buf();
+        let (file, body, msg) = (file.to_owned(), body.to_owned(), msg.to_owned());
+        async move {
+            std::fs::write(repo.join(&file), &body)?;
+            git_cmd(&repo, &["add", "."]).await?;
+            git_cmd(&repo, &["commit", "-q", "-m", &msg]).await?;
+            Ok::<_, Box<dyn std::error::Error>>(CommitSha::parse(
+                &git_cmd(&repo, &["rev-parse", "HEAD"]).await?,
+            )?)
+        }
+    };
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@e.com"],
+        &["config", "user.name", "t"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git_cmd(repo, args).await?;
+    }
+    let base_sha = commit("a.txt", "base\n", "base").await?;
+    let h1 = commit("a.txt", "c1\n", "c1").await?;
+    let h2 = commit("b.txt", "fix\n", "fix").await?;
+    git_cmd(repo, &["checkout", "-q", "--orphan", "other"]).await?;
+    let orphan = commit("orphan.txt", "o\n", "orphan").await?;
+    git_cmd(repo, &["checkout", "-q", "main"]).await?;
+
+    let missing = CommitSha::parse(&"f".repeat(40))?;
+    let mk_round = |fix_round: u32,
+                    scope: Option<CommitSha>|
+     -> Result<CouncilRound, Box<dyn std::error::Error>> {
+        let mut r = CouncilRound::new(
+            format!("council-{}", fix_round + 1),
+            h2.clone(),
+            TreeOid::parse(&"b".repeat(40))?,
+            fix_round,
+            3,
+            vec![(MemberName::parse("judge-1-1")?, ModelFamily::Claude)],
+            true,
+        )?;
+        r.scope_base_sha = scope;
+        Ok(r)
+    };
+
+    let r0 = mk_round(0, Some(h1.clone()))?;
+    let r1 = mk_round(1, Some(h1.clone()))?;
+    let r1_none = mk_round(1, None)?;
+    let r1_same = mk_round(1, Some(h2.clone()))?;
+    let r1_orphan = mk_round(1, Some(orphan))?;
+    let r1_missing = mk_round(1, Some(missing))?;
+
+    for (round, prev, expected) in [
+        (Some(&r0), Some(&h1), (base_sha.clone(), false)),
+        (Some(&r1), None, (h1.clone(), true)),
+        (Some(&r1_none), Some(&h1), (h1.clone(), true)),
+        (Some(&r1_none), None, (base_sha.clone(), false)),
+        (Some(&r1_same), Some(&h2), (base_sha.clone(), false)),
+        (Some(&r1_orphan), None, (base_sha.clone(), false)),
+        (Some(&r1_missing), None, (base_sha.clone(), false)),
+        (None, Some(&h1), (base_sha.clone(), false)),
+    ] {
+        assert_eq!(
+            super::resolve_council_diff_base(repo, &base_sha, round, prev, &h2).await,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_reverification_brief_lists_prior_confirmed_findings_and_remains_strictly_blind()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::council_brief::{JudgeBriefFacts, compose_blind_judge_brief_with_facts};
+    use crate::review_input::{ReviewFile, ReviewPacket};
+    use swarm_core::council::PriorCouncilFinding;
+    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
+    use swarm_core::scheduler::RunSnapshot;
+    use swarm_core::types::{BudgetConfig, Rigour};
+
+    let snap = RunSnapshot::new(
+        RepoId::parse("repo-1")?,
+        RunId::parse("run-scoped")?,
+        Rigour::Standard,
+        CommitSha::parse(&"a".repeat(40))?,
+        TreeOid::parse(&"b".repeat(40))?,
+        vec![ModelFamily::Claude, ModelFamily::OpenAi],
+        Vec::new(),
+        BudgetConfig::default(),
+    )?;
+    let packet = ReviewPacket {
+        hand_written: vec![ReviewFile {
+            path: "src/fix.txt".to_owned(),
+            added_lines: Some(1),
+            deleted_lines: Some(0),
+            is_binary: false,
+            diff: "diff --git a/src/fix.txt b/src/fix.txt\n+fixed\n".to_owned(),
+        }],
+        generated: Vec::new(),
+    };
+    let batches = packet.batches(1024);
+    let facts = JudgeBriefFacts {
+        scoped_reverification: true,
+        prior_confirmed_findings: vec![PriorCouncilFinding {
+            severity: FindingSeverity::P1,
+            file_path: "src/feature_a.rs".to_owned(),
+            summary: "missing overflow guard".to_owned(),
+            audit_note: Some("reproduced on boundary value".to_owned()),
+        }],
+        ..JudgeBriefFacts::default()
+    };
+    let brief = compose_blind_judge_brief_with_facts(
+        "Ship fix",
+        &snap,
+        &facts,
+        &packet,
+        &batches[0],
+        1,
+        1,
+        None,
+    );
+    let scope_pos = brief
+        .find("## Re-verification scope (post-fix diff only)")
+        .ok_or("missing re-verification section")?;
+    let manifest_pos = brief
+        .find("## Changed files manifest")
+        .ok_or("missing manifest section")?;
+    assert!(scope_pos < manifest_pos);
+    assert!(brief.contains("### Confirmed blocking defects being verified"));
+    assert!(brief.contains("- [P1] `src/feature_a.rs`: missing overflow guard (audit note: reproduced on boundary value)"));
+    for forbidden in [
+        "judge-",
+        "audit-",
+        "build-",
+        "fix-council-",
+        "@coordinator",
+        "claude",
+        "codex",
+        "gemini",
+        "anthropic",
+        "openai",
+    ] {
+        assert!(
+            !brief.to_ascii_lowercase().contains(forbidden),
+            "scoped brief leaked {forbidden}"
+        );
+    }
+    Ok(())
+}

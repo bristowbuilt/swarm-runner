@@ -1,7 +1,7 @@
 use crate::controls::DecisionChoice;
 use crate::council::{
     AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilStatus, JudgeFindingInput,
-    ReviewCoverage,
+    ReviewCoverage, confirmed_blocking_blind_summary,
 };
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
@@ -52,6 +52,12 @@ pub(crate) fn start_blind_council(
         judges,
         plan.is_degraded_single_family(),
     )?;
+    if round.fix_round >= 1
+        && let Some(prev) = snapshot.prev_council_head.as_ref()
+        && prev != &head
+    {
+        round.scope_base_sha = Some(prev.clone());
+    }
     // Apply any pre-council member or verifier-role model reassignments so expected_judges
     // and the dispatched StartBlindCouncil action agree with the router.
     let planned_members: Vec<MemberName> = round
@@ -359,9 +365,13 @@ pub(crate) fn handle_council_fix_merged(
             "council fixes are only accepted while Fixing",
         ));
     }
+    let prev_head = round.head_sha.clone();
+    let prev_findings = confirmed_blocking_blind_summary(round);
     let head_sha = run_root.run_root_head.clone();
     let code_tree_oid = run_root.code_tree_oid.clone();
     apply_run_root_state(snapshot, run_root);
+    snapshot.prev_council_head = Some(prev_head);
+    snapshot.prev_council_findings = prev_findings;
     snapshot.completed_council_fix_rounds += 1;
     snapshot.council = None;
     snapshot.set_stage(RunState::FinalVerification);

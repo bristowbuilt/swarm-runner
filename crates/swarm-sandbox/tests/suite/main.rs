@@ -6,6 +6,7 @@ mod bwrap_args;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod live_sandbox;
 mod process;
+mod sccache_guard;
 #[cfg(unix)]
 mod seatbelt_profile;
 mod support;

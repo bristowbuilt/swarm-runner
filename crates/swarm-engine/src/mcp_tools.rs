@@ -18,11 +18,13 @@ pub(crate) use crate::prompts::SUBMIT_SPEC_BRIEF;
 
 pub(crate) const POST_MESSAGE: &str = "post_message";
 pub(crate) const READ_MESSAGES: &str = "read_messages";
+pub(crate) const EXPAND_TICKET_FENCE: &str = "expand_ticket_fence";
 
 /// Coordinator exception tools; a call is submitted as `{"action": <tool>, ...arguments}`.
-pub(crate) const COORDINATOR_ACTIONS: [&str; 6] = [
+pub(crate) const COORDINATOR_ACTIONS: [&str; 7] = [
     "retry_ticket",
     "respec_ticket",
+    EXPAND_TICKET_FENCE,
     "cancel_ticket",
     "append_tickets",
     "request_gate_override",
@@ -30,7 +32,7 @@ pub(crate) const COORDINATOR_ACTIONS: [&str; 6] = [
 ];
 
 /// `(tool, description)` of every tool the endpoint knows.
-pub(crate) const TOOL_DOCS: [(&str, &str); 17] = [
+pub(crate) const TOOL_DOCS: [(&str, &str); 18] = [
     (POST_MESSAGE, "Post {channel, body} to the run board."),
     (
         READ_MESSAGES,
@@ -55,6 +57,10 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 17] = [
     (
         "respec_ticket",
         "Supersede a defective/unsatisfiable spec and return the ticket to @spec-author: {ticket_id, reason}.",
+    ),
+    (
+        EXPAND_TICKET_FENCE,
+        "Add bounded, justified path(s) to an active ticket's owned_paths and re-dispatch it (max 5 paths/call, never frozen/protected/locked/overlapping): {ticket_id, add_paths: [...], reason}.",
     ),
     (
         "cancel_ticket",
@@ -176,7 +182,10 @@ mod tests {
     use swarm_core::ids::MemberName;
     use swarm_core::types::{MemberRecord, MemberState, RoleId, VerifierLens};
 
-    use super::{SUBMIT_SPEC_BRIEF, allowed_tools, list_tools, tool_doc, validate_submission};
+    use super::{
+        EXPAND_TICKET_FENCE, SUBMIT_SPEC_BRIEF, allowed_tools, list_tools, tool_doc,
+        validate_submission,
+    };
     use crate::prompts::{
         SUBMIT_AUDIT_VERDICTS, SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC,
     };
@@ -357,5 +366,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn expand_ticket_fence_is_coordinator_only_and_validated() -> Res<()> {
+        let coord = member("coordinator", RoleId::Coordinator, None, false)?;
+        let listed = list_tools(&coord);
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .ok_or("tools array missing")?
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&EXPAND_TICKET_FENCE));
+        assert!(tool_doc(EXPAND_TICKET_FENCE).contains("add_paths"));
+
+        for (role, lens, blinded) in [
+            (RoleId::SpecAuthor, None, false),
+            (RoleId::Builder, None, false),
+            (RoleId::Verifier, Some(VerifierLens::PlanReview), false),
+            (RoleId::Verifier, Some(VerifierLens::SpecReview), false),
+            (RoleId::Verifier, Some(VerifierLens::DiffReview), false),
+            (RoleId::Verifier, Some(VerifierLens::TraceAudit), false),
+            (RoleId::Verifier, Some(VerifierLens::BlindJudge), true),
+        ] {
+            let other = member("worker-1", role, lens, blinded)?;
+            assert!(
+                !allowed_tools(&other).contains(&EXPAND_TICKET_FENCE),
+                "{role:?}/{lens:?} must not access expand_ticket_fence"
+            );
+        }
+
+        assert!(
+            validate_submission(
+                EXPAND_TICKET_FENCE,
+                &json!({
+                    "action": EXPAND_TICKET_FENCE,
+                    "ticket_id": "t1",
+                    "add_paths": ["src/seam.rs"],
+                    "reason": "1-file compile seam"
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_submission(
+                EXPAND_TICKET_FENCE,
+                &json!({
+                    "action": EXPAND_TICKET_FENCE,
+                    "ticket_id": "t1",
+                    "add_paths": "src/seam.rs",
+                    "reason": "wrong type"
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_submission(
+                EXPAND_TICKET_FENCE,
+                &json!({
+                    "action": EXPAND_TICKET_FENCE,
+                    "ticket_id": "t1"
+                })
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

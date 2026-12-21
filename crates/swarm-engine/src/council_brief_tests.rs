@@ -60,6 +60,7 @@ fn run_facts_print_only_when_present_and_stay_blind() -> Result<(), Box<dyn std:
         family_rule_overrides: 1,
         reduced_council: Some((2, 3)),
         wiring_audit: None,
+        ..JudgeBriefFacts::default()
     };
     let lines = run_fact_lines(&facts);
     assert_eq!(lines.len(), 3);
@@ -170,6 +171,7 @@ fn wiring_audit_emits_after_run_facts_and_omits_when_empty()
         family_rule_overrides: 0,
         reduced_council: None,
         wiring_audit: Some(audit.to_owned()),
+        ..JudgeBriefFacts::default()
     };
     let brief = compose_blind_judge_brief_with_facts(
         "Wire action",
