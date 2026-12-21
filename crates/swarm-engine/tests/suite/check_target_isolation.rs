@@ -194,3 +194,25 @@ async fn swift_scratch_dirs_are_removed_with_check_worktrees() -> Res<()> {
     assert!(!merge_scratch.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn engine_manager_honors_global_max_concurrent_build_jobs() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let cfg = home.join("config.toml");
+    std::fs::write(&cfg, "[budget]\nmax_concurrent_build_jobs = 2\n")?;
+    let mut opts = swarm_engine::EngineOptions::new(&home);
+    opts.global_config_path = Some(cfg);
+    opts.resume_runs = false;
+    let driver: Arc<dyn swarm_drivers::DriverExecutor> = Arc::new(
+        swarm_drivers::mock::MockDriverExecutor::with_handler(|_| {
+            Err(swarm_drivers::DriverError::Protocol("unused".to_owned()))
+        }),
+    );
+    let engine =
+        swarm_engine::EngineManager::open(opts, driver, ProjectCheckRegistry::new()).await?;
+    assert_eq!(engine.build_jobs().max_permits(), 2);
+    engine.shutdown().await;
+    Ok(())
+}

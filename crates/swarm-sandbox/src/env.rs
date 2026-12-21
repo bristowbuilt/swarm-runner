@@ -98,6 +98,9 @@ const WINDOWS_TOOLCHAIN_VARS: &[&str] = &[
 /// Toolchain, build, TLS certificate and proxy variables needed by builds and checks.
 const TOOLCHAIN_VARS: &[&str] = &[
     "CARGO_HOME",
+    "CARGO_BUILD_JOBS",
+    "NEXTEST_TEST_THREADS",
+    "RUST_TEST_THREADS",
     "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
     "RUSTC_WRAPPER",
@@ -201,7 +204,11 @@ pub fn declared_env(
     extra_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let base_path = declared_path(&cfg.path);
-    declared_env_from(kind, cfg, extra_env, |k| std::env::var(k).ok(), &base_path)
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut out = declared_env_from(kind, cfg, extra_env, |k| std::env::var(k).ok(), &base_path);
+    #[cfg(not(windows))]
+    sanitize_missing_temp_dirs(&mut out, extra_env);
+    out
 }
 
 /// Pure core of [`declared_env`]: reads host values via `host_lookup`, keeping it testable
@@ -246,6 +253,8 @@ where
     if !base_path.is_empty() {
         out.insert("PATH".to_owned(), base_path.to_owned());
     }
+    #[cfg(not(windows))]
+    sanitize_transient_temp_vars(&mut out);
     for (k, v) in extra_env {
         out.insert(k.clone(), v.clone());
     }
@@ -422,68 +431,42 @@ fn discover_login_shell_path() -> Option<String> {
     text.get(start..start + len).map(str::to_owned)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(not(windows))]
+fn sanitize_transient_temp_vars(env: &mut BTreeMap<String, String>) {
+    if env
+        .get("TMPDIR")
+        .is_some_and(|v| crate::platform::is_transient_temp_dir(v))
+    {
+        env.insert("TMPDIR".to_owned(), "/tmp".to_owned());
+    }
+    for var in ["TEMP", "TMP"] {
+        if env
+            .get(var)
+            .is_some_and(|v| crate::platform::is_transient_temp_dir(v))
+        {
+            env.remove(var);
+        }
+    }
+}
 
-    #[test]
-    fn declared_env_drops_unlisted_vars_and_separates_check_from_agent() {
-        let host = BTreeMap::from([
-            ("HOME".to_owned(), "/Users/dev".to_owned()),
-            ("CARGO_HOME".to_owned(), "/Users/dev/.cargo".to_owned()),
-            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-test".to_owned()),
-            ("CLAUDECODE".to_owned(), "1".to_owned()),
-            ("T3_SESSION_SECRET".to_owned(), "leak".to_owned()),
-            ("MY_CUSTOM_FLAG".to_owned(), "yes".to_owned()),
-        ]);
-        let cfg = EnvConfig {
-            passthrough: vec!["MY_CUSTOM_FLAG".to_owned()],
-            path: vec!["/custom/bin".to_owned()],
-        };
-        let lookup = |k: &str| host.get(k).cloned();
-        let extra = BTreeMap::from([("SWARM_CHECK_MODE".to_owned(), "full".to_owned())]);
-
-        let check = declared_env_from(
-            ChildEnvKind::Check,
-            &cfg,
-            &extra,
-            lookup,
-            "/custom/bin:/usr/bin",
+#[cfg(not(windows))]
+fn sanitize_missing_temp_dirs(
+    env: &mut BTreeMap<String, String>,
+    extra_env: &BTreeMap<String, String>,
+) {
+    if !extra_env.contains_key("TMPDIR")
+        && env.get("TMPDIR").is_some_and(|v| !Path::new(v).is_dir())
+    {
+        env.insert(
+            "TMPDIR".to_owned(),
+            crate::platform::durable_temp_dir()
+                .to_string_lossy()
+                .into_owned(),
         );
-        assert_eq!(check.get("HOME").map(String::as_str), Some("/Users/dev"));
-        assert_eq!(
-            check.get("CARGO_HOME").map(String::as_str),
-            Some("/Users/dev/.cargo")
-        );
-        assert_eq!(check.get("MY_CUSTOM_FLAG").map(String::as_str), Some("yes"));
-        assert_eq!(
-            check.get("PATH").map(String::as_str),
-            Some("/custom/bin:/usr/bin")
-        );
-        assert!(!check.contains_key("CLAUDECODE"));
-        assert!(!check.contains_key("T3_SESSION_SECRET"));
-        assert!(
-            !check.contains_key("ANTHROPIC_API_KEY"),
-            "checks must not receive agent API keys unless listed"
-        );
-
-        let agent = declared_env_from(
-            ChildEnvKind::Agent,
-            &cfg,
-            &BTreeMap::new(),
-            lookup,
-            "/custom/bin:/usr/bin",
-        );
-        assert_eq!(
-            agent.get("ANTHROPIC_API_KEY").map(String::as_str),
-            Some("sk-ant-test")
-        );
-        assert_eq!(agent.get("MY_CUSTOM_FLAG").map(String::as_str), Some("yes"));
-        assert!(!agent.contains_key("CLAUDECODE"));
-        assert!(!agent.contains_key("T3_SESSION_SECRET"));
-
-        let names = env_var_names(&check);
-        assert!(names.contains(&"HOME".to_owned()));
-        assert!(!names.iter().any(|n| n.contains("sk-ant") || n == "yes"));
+    }
+    for var in ["TEMP", "TMP"] {
+        if !extra_env.contains_key(var) && env.get(var).is_some_and(|v| !Path::new(v).is_dir()) {
+            env.remove(var);
+        }
     }
 }

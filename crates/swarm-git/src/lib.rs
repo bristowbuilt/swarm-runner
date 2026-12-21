@@ -11,6 +11,7 @@ pub mod apply;
 pub mod blind;
 pub mod cache;
 mod cmd;
+mod dep_seed;
 pub mod error;
 pub mod gc;
 pub mod layout;

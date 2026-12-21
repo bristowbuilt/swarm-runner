@@ -45,6 +45,7 @@ pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError
             return Err(err);
         }
     };
+    let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
     let service = match AppService::open_live(opts).await {
         Ok(service) => service,
         Err(err) if err.class().1 == "conflict" && already_serving(port, &home).await => {
@@ -52,7 +53,6 @@ pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError
         }
         Err(err) => return Err(err),
     };
-    let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
     let service = Arc::new(service.with_ui_dist_dir(ui));
     let base = loopback_base_url(listener.local_addr()?.port());
     if std::io::stderr().is_terminal() {

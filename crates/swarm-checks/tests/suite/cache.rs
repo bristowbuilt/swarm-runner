@@ -23,6 +23,26 @@ fn limiter_validates_and_reports_permits() -> TestResult {
     assert!((1..=4).contains(&default_max_build_jobs()));
     let limiter = BuildJobLimiter::new(3)?;
     assert_eq!((limiter.max_permits(), limiter.available_permits()), (3, 3));
+    for (cpus, jobs, want) in [(8, 2, 4), (8, 4, 2), (4, 1, 4), (16, 4, 4), (1, 4, 1)] {
+        assert_eq!(
+            BuildJobLimiter::per_job_parallelism_for(cpus, jobs),
+            want,
+            "cpus={cpus} jobs={jobs}"
+        );
+    }
+    let mut env =
+        std::collections::BTreeMap::from([("CARGO_BUILD_JOBS".to_owned(), "7".to_owned())]);
+    limiter.apply_parallelism_env(&mut env);
+    let expected = limiter.per_job_parallelism().to_string();
+    assert_eq!(env.get("CARGO_BUILD_JOBS").map(String::as_str), Some("7"));
+    assert_eq!(
+        env.get("NEXTEST_TEST_THREADS").map(String::as_str),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        env.get("RUST_TEST_THREADS").map(String::as_str),
+        Some(expected.as_str())
+    );
     Ok(())
 }
 

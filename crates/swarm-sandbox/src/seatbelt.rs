@@ -61,7 +61,9 @@ pub fn render_seatbelt_profile_with_path(
     let mut allow: Vec<String> = DEV_LITERALS.iter().map(|p| literal(p)).collect();
     allow.push(PTY_SLAVE_RULE.to_owned());
     allow.extend(TEMP_ROOTS.iter().map(|p| subpath(Path::new(p))));
-    if let Some(tmp) = std::env::var("TMPDIR").ok().filter(|t| !t.is_empty())
+    if let Some(tmp) = std::env::var("TMPDIR")
+        .ok()
+        .filter(|t| !crate::platform::is_transient_temp_dir(t))
         && let Ok(tmp) = check_path("TMPDIR", &tmp)
     {
         allow.extend(with_canonical(&tmp).iter().map(|p| subpath(p)));
@@ -77,7 +79,7 @@ pub fn render_seatbelt_profile_with_path(
             .map(|p| subpath(&p)),
     );
 
-    let mut locked: Vec<PathBuf> = with_canonical(&std::env::temp_dir())
+    let mut locked: Vec<PathBuf> = with_canonical(&crate::platform::durable_temp_dir())
         .into_iter()
         .map(|t| t.join(PROFILE_DIR_NAME))
         .collect();
@@ -157,7 +159,7 @@ impl TempProfileGuard {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-        let dir = std::env::temp_dir().join(PROFILE_DIR_NAME);
+        let dir = crate::platform::durable_temp_dir().join(PROFILE_DIR_NAME);
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err.into()),
             _ => {}

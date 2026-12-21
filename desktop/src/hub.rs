@@ -110,11 +110,11 @@ impl EmbeddedHub {
     pub(crate) async fn start(opts: EngineOptions, preferred_port: u16) -> Result<Self, String> {
         let (listener, endpoint) = bind_embedded_listener(preferred_port).await?;
         let ui = std::env::var_os(UI_DIST_ENV).map(Into::into);
+        #[cfg(not(test))]
+        let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
         let service = AppService::open_live(opts)
             .await
             .map_err(|err| format!("cannot open the embedded Hub: {err}"))?;
-        #[cfg(not(test))]
-        let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
         if endpoint.used_fallback_port {
             warn!(
                 preferred_port,

@@ -266,3 +266,86 @@ async fn retarget_ticket_worktree_ignores_untracked_swift_build_dir() -> TestRes
     assert!(wt.join("ios/.build/debug/b.o").is_file());
     Ok(())
 }
+
+#[tokio::test]
+async fn check_dep_seed_keeps_third_party_deps_and_strips_workspace_crates() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    crate::common::write(
+        &fx.repo,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )?;
+    crate::common::write(
+        &fx.repo,
+        "crates/my-app/Cargo.toml",
+        "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    crate::common::write(&fx.repo, "crates/my-app/src/lib.rs", "pub fn a() {}\n")?;
+    crate::common::commit_all(&fx.repo, "workspace manifest")?;
+    let ws = fx.run("run-seed").await?;
+
+    let target = fx.repo.join("target");
+    crate::common::write(&target, "debug/build/serde/abc/out/libserde.rmeta", "dep")?;
+    crate::common::write(&target, "debug/.fingerprint/serde-123/lib-serde", "fp")?;
+    crate::common::write(&target, "debug/deps/libserde-123.rmeta", "dep")?;
+    crate::common::write(&target, "debug/build/my-app/def/out/lib.rmeta", "ws")?;
+    crate::common::write(&target, "debug/build/my_app/ghi/out/lib.rmeta", "ws")?;
+    crate::common::write(&target, "debug/.fingerprint/my-app-456/lib", "ws")?;
+    crate::common::write(&target, "debug/.fingerprint/my_app-789/lib", "ws")?;
+    crate::common::write(&target, "debug/deps/libmy_app-789.rmeta", "ws")?;
+    crate::common::write(&target, "debug/incremental/my_app-0/s", "inc")?;
+
+    let wt = ws.create_check_worktree("seed", &base).await?;
+    let wt_target = wt.target_dir().to_path_buf();
+    let warmed = swarm_git::cache::warm_check_target_dir(
+        &fx.repo,
+        &wt_target,
+        &ws.run_dir().join("check-dep-seed"),
+    )
+    .await?;
+    assert_eq!(warmed, cfg!(target_os = "macos"));
+    if cfg!(target_os = "macos") {
+        assert!(
+            wt_target
+                .join("debug/build/serde/abc/out/libserde.rmeta")
+                .is_file()
+        );
+        assert!(
+            wt_target
+                .join("debug/.fingerprint/serde-123/lib-serde")
+                .is_file()
+        );
+        assert!(wt_target.join("debug/deps/libserde-123.rmeta").is_file());
+        assert!(!wt_target.join("debug/build/my-app").exists());
+        assert!(!wt_target.join("debug/build/my_app").exists());
+        assert!(!wt_target.join("debug/.fingerprint/my-app-456").exists());
+        assert!(!wt_target.join("debug/.fingerprint/my_app-789").exists());
+        assert!(!wt_target.join("debug/deps/libmy_app-789.rmeta").exists());
+        assert!(!wt_target.join("debug/incremental").exists());
+        // Source target stays untouched.
+        assert!(
+            target
+                .join("debug/build/my-app/def/out/lib.rmeta")
+                .is_file()
+        );
+
+        // Add workspace artifacts back and verify promote strips them into check-dep-seed.
+        crate::common::write(&wt_target, "debug/build/my_app/new/out/lib.rmeta", "ws2")?;
+        crate::common::write(&wt_target, "debug/incremental/new/s", "inc2")?;
+        let seed_dir = ws.run_dir().join("check-dep-seed");
+        assert!(swarm_git::cache::promote_check_dep_seed(&fx.repo, &wt_target, &seed_dir).await?);
+        assert!(
+            seed_dir
+                .join("debug/build/serde/abc/out/libserde.rmeta")
+                .is_file()
+        );
+        assert!(!seed_dir.join("debug/build/my_app").exists());
+        assert!(!seed_dir.join("debug/incremental").exists());
+        ws.cleanup_check_worktrees().await?;
+        assert!(!seed_dir.exists());
+    } else {
+        ws.cleanup_check_worktrees().await?;
+    }
+    Ok(())
+}

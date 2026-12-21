@@ -145,8 +145,10 @@ async fn warm_named_caches(
     Ok(warmed)
 }
 
+pub use crate::dep_seed::{promote_check_dep_seed, warm_check_target_dir};
+
 /// Removes `target/<profile>/incremental` and `target/<triple>/<profile>/incremental`.
-async fn strip_incremental(target: &Path) -> Result<(), GitError> {
+pub(crate) async fn strip_incremental(target: &Path) -> Result<(), GitError> {
     let mut level1 = tokio::fs::read_dir(target).await?;
     while let Some(a) = level1.next_entry().await? {
         if !a.file_type().await?.is_dir() {

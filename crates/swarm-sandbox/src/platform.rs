@@ -196,6 +196,30 @@ pub fn set_runtime_scratch_hub_home(hub_home: &Path) {
     let _ = RUNTIME_SCRATCH_ROOT.set(hub_home.join("runtime-scratch"));
 }
 
+/// Returns `true` when `path` is blank or points inside a transient T3 Code temp directory
+/// (which vanishes when the launching session ends and must never be pinned by long-lived daemons).
+pub fn is_transient_temp_dir(path: &str) -> bool {
+    path.trim().is_empty() || path.contains(".t3/userdata")
+}
+
+/// Returns a durable temp directory for daemons, scratch files, and sandbox profiles: on Unix,
+/// falls back to `/tmp` when `std::env::temp_dir()` is transient or does not exist.
+pub fn durable_temp_dir() -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        let candidate = std::env::temp_dir();
+        if !is_transient_temp_dir(&candidate.to_string_lossy()) && candidate.is_dir() {
+            candidate
+        } else {
+            PathBuf::from("/tmp")
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir()
+    }
+}
+
 /// `<hub_home>/runtime-scratch` for the configured Hub home (else
 /// `<temp>/swarm-runner-runtime-scratch`, so code run without a Hub home, such as tests, never
 /// writes into the owner's): hub-owned scratch for generated scripts and temporary git index
@@ -206,7 +230,7 @@ pub fn runtime_scratch_root() -> PathBuf {
     RUNTIME_SCRATCH_ROOT
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("swarm-runner-runtime-scratch"))
+        .unwrap_or_else(|| durable_temp_dir().join("swarm-runner-runtime-scratch"))
 }
 
 /// Creates a fresh, private (`0700` on Unix) directory `<runtime scratch>/<tag>-<unique>`.

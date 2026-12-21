@@ -470,6 +470,9 @@ pub(crate) async fn resume(
         entry.base_sha.clone(),
     )
     .await?;
+    if let Err(err) = workspaces.cleanup_check_worktrees().await {
+        tracing::warn!(run = %entry.id, %err, "cannot clean up stale check worktrees on resume");
+    }
     let id = RunIdentity {
         run_id: entry.id.clone(),
         repo_id: entry.repo_id.clone(),

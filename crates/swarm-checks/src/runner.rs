@@ -111,7 +111,8 @@ impl CheckRunner {
         test_command: &[String],
     ) -> Result<(RedTestEvidence, CheckOutcome), CheckError> {
         let resolved = self.resolve(ctx);
-        let env = resolved.env_for(&BTreeMap::new());
+        let mut env = resolved.env_for(&BTreeMap::new());
+        self.limiter.apply_parallelism_env(&mut env);
         let env_keys = swarm_sandbox::env_var_names(&env);
         let run = async {
             let _slot = self.limiter.acquire().await?;
@@ -185,7 +186,8 @@ impl CheckRunner {
         );
         let run = || async {
             let _slot = self.limiter.acquire().await?;
-            let env = ctx.env_for(&BTreeMap::new());
+            let mut env = ctx.env_for(&BTreeMap::new());
+            self.limiter.apply_parallelism_env(&mut env);
             run_spec_command(
                 &ctx.worktree_path,
                 &ctx.commit_sha,
@@ -228,11 +230,24 @@ impl CheckRunner {
         let key = Self::key(&ctx, mode.proof_kind(), extra);
         let run = || async {
             let _slot = self.limiter.acquire().await?;
-            let env = ctx.env_for(&BTreeMap::new());
+            let mut env = ctx.env_for(&BTreeMap::new());
+            self.limiter.apply_parallelism_env(&mut env);
+            let mut jig_extra = BTreeMap::new();
+            for key in [
+                "CARGO_BUILD_JOBS",
+                "NEXTEST_TEST_THREADS",
+                "RUST_TEST_THREADS",
+            ] {
+                if !ctx.env.contains_key(key)
+                    && let Some(val) = env.get(key)
+                {
+                    jig_extra.insert(key.to_owned(), val.clone());
+                }
+            }
             let jig_outcome = if self.jigs.jigs().is_empty() {
                 None
             } else {
-                Some(self.jigs.run(mode, &ctx, base, &BTreeMap::new()).await?)
+                Some(self.jigs.run(mode, &ctx, base, &jig_extra).await?)
             };
             run_configured_checks(&ctx, mode, base, jig_outcome, &env).await
         };
