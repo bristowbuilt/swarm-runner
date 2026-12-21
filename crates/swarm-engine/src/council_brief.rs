@@ -244,8 +244,10 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
 
     out.push_str(
         "\nThe working directory is a `.git`-free export of the finished code (you may read any \
-         file in it). When a diff changes a public interface or export, inspect its cross-file \
-         callers and imports in the export to verify contracts stay aligned. ",
+         file in it). Shell execution (`run_command`, `bash`, or any shell command) is forbidden \
+         and immediately aborts the turn; inspect files and cross-file callers and imports using \
+         only `read_file`/`Read` and read-only search tools (`search_export`, \
+         `list_export_files`, `Glob`/`Grep`) to verify contracts stay aligned. ",
     );
     let batch_files = batch
         .files

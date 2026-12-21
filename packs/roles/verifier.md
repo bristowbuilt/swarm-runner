@@ -95,6 +95,11 @@ or run state. Do not try to find them. Hunt for real defects: P0 (data loss, sec
 unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
 No style nits.
 
+**Tool restrictions (read-only, no shell):** Shell execution (`run_command`, `bash`, or any
+shell command) is forbidden in blind-judge turns; attempting it is refused and immediately
+aborts the turn. Inspect files and cross-file callers using only `read_file`/`Read` and
+read-only search tools (`search_export`, `list_export_files`, `Glob`/`Grep`).
+
 Audit every ticket's `acceptance_scenarios` and run this **App-Wiring & Lifecycle Checklist**:
 - **Navigation & back stack**: push/pop back navigation, deep-link entry, state preservation.
 - **Relink / unlink & session lifecycle**: account or resource relink/unlink, sign-out cleanup,

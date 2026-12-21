@@ -18,6 +18,7 @@ mod mcp_activity;
 mod merge_train;
 mod pause_drills;
 mod plan_gate;
+mod refused_tool_retry;
 mod respec;
 mod restart_gc;
 mod review_coverage;

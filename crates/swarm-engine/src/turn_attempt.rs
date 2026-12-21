@@ -10,6 +10,7 @@ use swarm_core::ports::{Fault, TurnOutcome, TurnStatus, tail};
 use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
 use swarm_core::types::{MemberRecord, MemberState, UsageMetrics, VerifierLens};
 use swarm_drivers::DriverError;
+use swarm_drivers::acp_wire::{REFUSED_TOOL_ERROR_PREFIX, is_refused_tool_error};
 use swarm_store::{MemberSessionRow, TurnUsageRow};
 use tokio::sync::oneshot;
 
@@ -19,6 +20,7 @@ use crate::model_router::ModelChoice;
 use crate::prompts::parse_reply;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, short_uuid};
+use crate::verdict_salvage::try_salvage_verifier_outcome;
 
 /// Parsed reply of a turn together with its step record id.
 #[derive(Debug, Clone)]
@@ -131,6 +133,30 @@ impl RunCtx {
         spec: &TurnSpec,
     ) -> Result<Option<T>, EngineError> {
         Ok(self.run_turn_parsed_reply(spec).await?.map(|p| p.value))
+    }
+
+    /// Rescues an accepted MCP submission or salvages a verifier verdict from a stalled/timed-out
+    /// turn before accounting and failure classification.
+    pub(crate) fn rescue_or_salvage(
+        &self,
+        spec: &TurnSpec,
+        result: &mut Result<TurnOutcome, DriverError>,
+        has_submission: bool,
+        elapsed_ms: u64,
+    ) {
+        if has_submission {
+            rescue_accepted_submission(result, *self.cancel.borrow(), elapsed_ms);
+        } else if let Some(salvaged) =
+            try_salvage_verifier_outcome(spec.role, spec.lens, result, elapsed_ms)
+        {
+            tracing::warn!(
+                run = %self.run_id,
+                member = %spec.member,
+                tag = salvaged.tag,
+                note = %salvaged.note,
+                "salvaged verifier verdict after stall/timeout"
+            );
+        }
     }
 
     /// Hands a turn that ended without a reply (retries spent) to the scheduler, quoting the
@@ -353,6 +379,76 @@ pub(crate) fn usd_to_micros(usd: f64) -> u64 {
 /// An owner `[budget]` limit in minutes, if set.
 pub(crate) fn minutes(limit: Option<u32>) -> Option<Duration> {
     limit.map(|m| Duration::from_secs(u64::from(m) * 60))
+}
+
+/// Action for a failed turn that aborted after one or more refused tool calls.
+pub(crate) enum RefusedToolAction {
+    /// Retry once with a corrective brief naming the refused tool call and allowed tools.
+    CorrectiveRetry(Box<TurnSpec>),
+    /// The single corrective retry also failed with a refused tool call; escalate now.
+    Escalate,
+}
+
+/// Checks whether a failed turn ended with a refused-tool abort (`is_refused_tool_error`).
+/// Returns `Some(CorrectiveRetry)` on the first refusal (setting `*retried = true`),
+/// `Some(Escalate)` on a repeated refusal, or `None` for non-refusal failures.
+pub(crate) fn check_refused_tool_retry(
+    spec: &TurnSpec,
+    result: &Result<TurnOutcome, DriverError>,
+    retried: &mut bool,
+) -> Option<RefusedToolAction> {
+    let reason = refused_tool_reason(result)?;
+    if *retried {
+        return Some(RefusedToolAction::Escalate);
+    }
+    *retried = true;
+    tracing::warn!(
+        member = %spec.member,
+        reason,
+        "retrying turn once with corrective brief after refused tool call"
+    );
+    Some(RefusedToolAction::CorrectiveRetry(Box::new(
+        refused_tool_retry_spec(spec, reason),
+    )))
+}
+
+fn refused_tool_reason(result: &Result<TurnOutcome, DriverError>) -> Option<&str> {
+    match result {
+        Ok(outcome) => match &outcome.status {
+            TurnStatus::Failed(reason) if is_refused_tool_error(reason) => Some(reason.trim()),
+            TurnStatus::Failed(_) => outcome
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|msg| is_refused_tool_error(msg)),
+            _ => None,
+        },
+        Err(DriverError::Protocol(reason)) if is_refused_tool_error(reason) => Some(reason.trim()),
+        Err(_) => None,
+    }
+}
+
+fn refused_tool_retry_spec(spec: &TurnSpec, reason: &str) -> TurnSpec {
+    let refused_tools = reason
+        .trim()
+        .strip_prefix(REFUSED_TOOL_ERROR_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(reason.trim());
+    let mut retry = spec.clone();
+    let _ = write!(
+        retry.brief,
+        "\n\n## Corrective retry: refused tool call\n\
+         Your previous attempt aborted because a disallowed tool call was refused: \
+         `{refused_tools}`.\n\
+         Do NOT invoke shell commands, `bash`, or `run_command` (they are forbidden and \
+         immediately abort the turn).\n\
+         Inspect files and cross-file callers using only read-only tools (`read_file`/`Read`, \
+         `search_export`, `list_export_files`, `Glob`/`Grep`), and submit your verdict via \
+         `submit_blind_findings` or reply with the raw JSON object required by the reply \
+         contract.\n"
+    );
+    retry
 }
 
 /// The hub already accepted the agent's MCP submission: that submission is the turn's result
