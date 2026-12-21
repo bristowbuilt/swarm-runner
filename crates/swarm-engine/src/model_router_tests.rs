@@ -139,7 +139,7 @@ fn zero_config_synthesizes_one_model_per_installed_cli() -> Result<(), crate::En
 }
 
 #[test]
-fn zero_config_routes_neon_default_flash_verifier_and_opus_carbon_flash_council()
+fn zero_config_routes_neon_default_flash_verifier_and_opus_neon_flash_council()
 -> Result<(), crate::EngineError> {
     assert_default_lineup(&EffectiveConfig::default())
 }

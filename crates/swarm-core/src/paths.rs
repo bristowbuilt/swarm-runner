@@ -197,8 +197,24 @@ fn pattern_explicitly_grants_swarm(pattern: &str) -> bool {
     normalize_repo_path(pattern).is_some_and(|p| is_protected_swarm_config(&p))
 }
 
-/// Validates that every changed file falls inside `owned_paths` and protects `.swarm/**`
-/// and `.swarm.toml` unless explicitly named by an owned-path entry.
+/// Returns `true` when any path segment is `.gitattributes` (ASCII-case-insensitive so
+/// `.GitAttributes` cannot slip past on case-insensitive filesystems).
+pub fn is_protected_gitattributes(norm_path: &str) -> bool {
+    norm_path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".gitattributes"))
+}
+
+fn pattern_explicitly_grants_gitattributes(pattern: &str) -> bool {
+    normalize_repo_path(pattern).is_some_and(|p| {
+        p.split('/')
+            .next_back()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(".gitattributes"))
+    })
+}
+
+/// Validates that every changed file falls inside `owned_paths` and protects `.swarm/**`,
+/// `.swarm.toml`, and `.gitattributes` unless explicitly named by an owned-path entry.
 pub fn verify_owned_paths(
     changed_files: &[String],
     owned_paths: &[String],
@@ -235,6 +251,19 @@ pub fn verify_owned_paths(
                     reason:
                         ".swarm/** and .swarm.toml cannot be modified without explicit ownership"
                             .to_owned(),
+                });
+            }
+            continue;
+        }
+        if is_protected_gitattributes(&norm) {
+            let explicit_ok = owned_paths.iter().any(|pat| {
+                pattern_explicitly_grants_gitattributes(pat) && matches_owned_path(&norm, pat)
+            });
+            if !explicit_ok {
+                errors.push(CoreError::OwnedPathViolation {
+                    path: norm,
+                    reason: ".gitattributes cannot be modified without explicit ownership"
+                        .to_owned(),
                 });
             }
             continue;

@@ -45,7 +45,6 @@ pub(crate) struct TurnSpec {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
     pub blinded: bool,
-    pub fresh_session: bool,
     pub ticket_id: Option<TicketId>,
     pub workspace: PathBuf,
     pub brief: String,
@@ -71,7 +70,6 @@ impl TurnSpec {
             role,
             lens: None,
             blinded: false,
-            fresh_session: false,
             ticket_id: None,
             workspace,
             brief: String::new(),
@@ -80,11 +78,6 @@ impl TurnSpec {
             extra_avoid_families: Vec::new(),
             want_family: None,
         }
-    }
-
-    /// True when this turn must never resume or persist a driver session.
-    pub(crate) const fn is_stateless(&self) -> bool {
-        self.blinded || self.fresh_session
     }
 
     /// Only spec authors and builders may write their worktree.
@@ -312,8 +305,7 @@ impl RunCtx {
             current_turn_started_at: None,
             last_activity_at: None,
         });
-        if spec.is_stateless() || record.provider != choice.provider || record.model != choice.model
-        {
+        if spec.blinded || record.provider != choice.provider || record.model != choice.model {
             record.session_id = None;
         }
         record.role = spec.role;
@@ -333,7 +325,7 @@ impl RunCtx {
         choice: &ModelChoice,
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
-        if spec.is_stateless() {
+        if spec.blinded {
             record.session_id = None;
         }
         self.member_activity.apply_to_record(record);

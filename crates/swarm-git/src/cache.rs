@@ -184,7 +184,7 @@ pub fn sccache_env_for_sandbox(
     let preset = std::env::var_os("RUSTC_WRAPPER").is_some_and(|v| !v.is_empty());
     let daemon_reachable = !preset
         && sandbox_mode == swarm_core::types::SandboxMode::Enforced
-        && swarm_sandbox::sccache::sccache_server_is_reachable_host();
+        && swarm_sandbox::sccache::sccache_server_is_reachable_host_in_enforced_sandbox();
     sccache_env_in_path_with_probe(path_env, sandbox_mode, preset, daemon_reachable)
 }
 

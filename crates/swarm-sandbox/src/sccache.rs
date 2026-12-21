@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -127,14 +128,46 @@ pub fn probe_sccache_endpoint(endpoint: &SccacheEndpoint) -> bool {
     }
 }
 
+/// Returns `true` when `path` sits under `/tmp` on Linux (`bwrap` mounts a fresh `/tmp`
+/// inside the sandbox, hiding any host Unix socket placed there).
+pub fn is_sandbox_hidden_uds_path(path: &Path, is_linux_bwrap: bool) -> bool {
+    is_linux_bwrap && (path == Path::new("/tmp") || path.starts_with("/tmp"))
+}
+
+/// Like [`probe_sccache_endpoint`], treating `/tmp` Unix sockets on Linux (`bwrap`) as
+/// unreachable from inside an enforced sandbox.
+pub fn endpoint_reachable_in_enforced_sandbox(endpoint: &SccacheEndpoint) -> bool {
+    #[cfg(unix)]
+    if let SccacheEndpoint::UnixSocket(path) = endpoint
+        && is_sandbox_hidden_uds_path(path, cfg!(target_os = "linux"))
+    {
+        return false;
+    }
+    probe_sccache_endpoint(endpoint)
+}
+
 /// Returns `true` iff an `sccache` daemon is reachable using `env`'s endpoint variables.
 pub fn sccache_server_is_reachable(env: &BTreeMap<String, String>) -> bool {
     sccache_endpoint_from_env(env).is_some_and(|endpoint| probe_sccache_endpoint(&endpoint))
 }
 
+/// Returns `true` iff an `sccache` daemon is reachable from inside an enforced sandbox using
+/// `env`'s endpoint variables.
+pub fn sccache_server_is_reachable_in_enforced_sandbox(env: &BTreeMap<String, String>) -> bool {
+    sccache_endpoint_from_env(env)
+        .is_some_and(|endpoint| endpoint_reachable_in_enforced_sandbox(&endpoint))
+}
+
 /// Returns `true` iff an `sccache` daemon is reachable using the host process's endpoint vars.
 pub fn sccache_server_is_reachable_host() -> bool {
     sccache_endpoint_from_host_env().is_some_and(|endpoint| probe_sccache_endpoint(&endpoint))
+}
+
+/// Returns `true` iff an `sccache` daemon is reachable from inside an enforced sandbox using
+/// the host process's endpoint variables.
+pub fn sccache_server_is_reachable_host_in_enforced_sandbox() -> bool {
+    sccache_endpoint_from_host_env()
+        .is_some_and(|endpoint| endpoint_reachable_in_enforced_sandbox(&endpoint))
 }
 
 /// Pure, deterministic sanitizer for `RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC_WRAPPER` under
@@ -173,12 +206,31 @@ where
 }
 
 /// Production wrapper over [`sanitize_sandboxed_sccache_env_with`] using
-/// [`sccache_server_is_reachable`].
+/// [`sccache_server_is_reachable_in_enforced_sandbox`].
 pub fn sanitize_sandboxed_sccache_env(
     env: &mut BTreeMap<String, String>,
     sandbox_mode: SandboxMode,
 ) -> bool {
-    sanitize_sandboxed_sccache_env_with(env, sandbox_mode, sccache_server_is_reachable)
+    sanitize_sandboxed_sccache_env_with(
+        env,
+        sandbox_mode,
+        sccache_server_is_reachable_in_enforced_sandbox,
+    )
+}
+
+/// Builds the unsandboxed `<bin> --start-server` command, setting `SCCACHE_IDLE_TIMEOUT=0`
+/// unless already preset so the warmed daemon stays alive across quiet periods.
+pub fn start_server_command(bin: &Path, idle_timeout_preset: bool) -> std::process::Command {
+    let mut std_cmd = crate::platform::std_command_for(bin);
+    std_cmd
+        .arg("--start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if !idle_timeout_preset {
+        std_cmd.env("SCCACHE_IDLE_TIMEOUT", "0");
+    }
+    std_cmd
 }
 
 /// Best-effort unsandboxed warm-up called at Hub startup: if `sccache` is on `path_env` and
@@ -192,12 +244,8 @@ pub async fn ensure_unsandboxed_sccache_daemon(path_env: &str) -> bool {
     let Some(bin) = crate::platform::resolve_executable_in_path("sccache", path_env) else {
         return false;
     };
-    let mut std_cmd = crate::platform::std_command_for(&bin);
-    std_cmd
-        .arg("--start-server")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let idle_preset = std::env::var_os("SCCACHE_IDLE_TIMEOUT").is_some_and(|v| !v.is_empty());
+    let std_cmd = start_server_command(&bin, idle_preset);
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
     let _ = tokio::time::timeout(START_SERVER_TIMEOUT, cmd.status()).await;

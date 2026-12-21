@@ -223,3 +223,65 @@ fn unix_socket_probe_accepts_live_listener_and_rejects_missing_or_regular_file()
     )));
     Ok(())
 }
+
+#[test]
+fn start_server_command_sets_zero_idle_timeout_unless_preset() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use swarm_sandbox::sccache::start_server_command;
+
+    let bin = Path::new("/usr/local/bin/sccache");
+    let default_cmd = start_server_command(bin, false);
+    assert!(
+        default_cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("SCCACHE_IDLE_TIMEOUT") && v == Some(OsStr::new("0"))),
+        "expected SCCACHE_IDLE_TIMEOUT=0 when not preset"
+    );
+
+    let preset_cmd = start_server_command(bin, true);
+    assert!(
+        !preset_cmd
+            .get_envs()
+            .any(|(k, _)| k == OsStr::new("SCCACHE_IDLE_TIMEOUT")),
+        "expected SCCACHE_IDLE_TIMEOUT to remain unset when preset"
+    );
+}
+
+#[test]
+fn linux_bwrap_treats_tmp_uds_as_hidden_in_enforced_sandbox() {
+    use std::path::Path;
+    use swarm_sandbox::sccache::is_sandbox_hidden_uds_path;
+
+    for hidden in ["/tmp", "/tmp/sccache.sock", "/tmp/nested/s.sock"] {
+        assert!(
+            is_sandbox_hidden_uds_path(Path::new(hidden), true),
+            "expected {hidden} hidden under linux bwrap"
+        );
+        assert!(
+            !is_sandbox_hidden_uds_path(Path::new(hidden), false),
+            "expected {hidden} visible outside linux bwrap"
+        );
+    }
+    for visible in ["/tmp2/sccache.sock", "/run/user/1000/sccache.sock"] {
+        assert!(
+            !is_sandbox_hidden_uds_path(Path::new(visible), true),
+            "expected {visible} visible under linux bwrap"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_enforced_sandbox_rejects_live_tmp_uds_listener() -> R {
+    use std::os::unix::net::UnixListener;
+    use swarm_sandbox::sccache::{endpoint_reachable_in_enforced_sandbox, probe_sccache_endpoint};
+
+    let dir = tempfile::tempdir()?;
+    let sock_path = dir.path().join("sccache.sock");
+    let _listener = UnixListener::bind(&sock_path)?;
+    let ep = SccacheEndpoint::UnixSocket(sock_path);
+    assert!(probe_sccache_endpoint(&ep));
+    assert!(!endpoint_reachable_in_enforced_sandbox(&ep));
+    Ok(())
+}

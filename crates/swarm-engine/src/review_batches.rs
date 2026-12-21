@@ -152,9 +152,6 @@ where
     FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
     FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
 {
-    if turn.blinded {
-        turn.fresh_session = true;
-    }
     let mut state = ReviewLoopState {
         files: packet.review_paths(),
         generated: packet.generated_paths(),
@@ -317,7 +314,7 @@ where
     for (idx, batch) in batches.iter().enumerate() {
         if idx > 0 || has_prior_followup {
             update_step(&mut turn.step, state, ext, round);
-            if turn.is_stateless() {
+            if turn.blinded {
                 ctx.shared
                     .driver
                     .release_member(&ctx.run_id, &turn.member)

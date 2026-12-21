@@ -205,8 +205,8 @@ impl RunCtx {
             record.turns_used = record.turns_used.saturating_add(1);
         }
         record.state = MemberState::Waiting;
-        // Stateless turns run without session persistence, so never keep a session handle.
-        if spec.is_stateless() {
+        // Blind turns run stateless without session persistence, so never keep a session handle.
+        if spec.blinded {
             record.session_id = None;
         } else if let Ok(outcome) = result
             && outcome.session_id.is_some()

@@ -31,4 +31,4 @@ pub use hub_mcp::{
     MCP_PROTOCOL_VERSION, handle_hub_mcp_message, run_hub_mcp_stdio, serve_hub_mcp, tool_list,
 };
 pub use hub_target::HubMcpTarget;
-pub use service_facade::AppService;
+pub use service_facade::{AppService, warm_unsandboxed_sccache_daemon};

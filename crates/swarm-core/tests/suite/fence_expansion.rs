@@ -3,6 +3,7 @@
 use swarm_core::error::CoreError;
 use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use swarm_core::ids::DecisionCardId;
+use swarm_core::paths::verify_owned_paths;
 use swarm_core::scheduler::{
     MAX_FENCE_EXPANSION_PATHS_PER_CALL, MAX_TICKET_OWNED_PATHS, RunSnapshot, RunState,
     SchedulerAction, SchedulerEvent, StepRerun,
@@ -370,5 +371,31 @@ fn fence_expansion_rejects_wrong_run_stage_and_non_mutable_ticket_states() -> R 
         Err(CoreError::InvalidTransition { .. })
     ));
     let _ = RoleId::Coordinator;
+    Ok(())
+}
+
+#[test]
+fn plain_folder_fence_expansion_still_blocks_nested_gitattributes_edits() -> R {
+    let mut snap = running_t1()?;
+    expand(&mut snap, "t1", &["lib"], "module seam", &[], &[])?;
+    let owned = &snap.tickets[0].owned_paths;
+
+    let s = |p: &[&str]| p.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert!(verify_owned_paths(&s(&["lib/seam.rs"]), owned).is_ok());
+    for bad in [
+        "lib/.gitattributes",
+        "lib/sub/.gitattributes",
+        "lib/.GitAttributes",
+        ".gitattributes",
+    ] {
+        assert!(
+            verify_owned_paths(&s(&[bad]), owned).is_err(),
+            "expected '{bad}' to be rejected under plain folder ownership {owned:?}"
+        );
+    }
+
+    assert!(verify_owned_paths(&s(&[".gitattributes"]), &s(&[".gitattributes", "src/**"])).is_ok());
+    assert!(verify_owned_paths(&s(&[".GitAttributes"]), &s(&[".gitattributes"])).is_err());
+    assert!(verify_owned_paths(&s(&["src/.gitattributes"]), &s(&["src/**"])).is_err());
     Ok(())
 }
