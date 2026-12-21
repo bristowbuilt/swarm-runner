@@ -29,9 +29,10 @@ macro_rules! builtin {
 /// `(id, check script, prompt hints, emits_structured_report)` for every built-in jig, in
 /// detection order. Only jigs that emit an authenticated out-of-band report on failure are marked
 /// structured; jigs without one (`openapi`, `sql-migrations`) stay untrusted.
-const BUILTIN_JIGS: [(&str, &str, &str, bool); 6] = [
+const BUILTIN_JIGS: [(&str, &str, &str, bool); 7] = [
     builtin!("rust", true),
     builtin!("typescript", true),
+    builtin!("go", true),
     builtin!("python", true),
     builtin!("swift", true),
     builtin!("openapi", false),
@@ -242,12 +243,15 @@ pub fn detect_jigs(files: &[String]) -> Vec<String> {
     };
     let rust = root(&["Cargo.toml"]);
     let typescript = root(&["package.json", "tsconfig.json"]);
+    let go = root(&["go.mod"]);
     add(rust, "rust");
     add(typescript, "typescript");
-    // Bare `.py` files mean Python only when no other manifest matched (a Rust repo's helper
-    // scripts are not a Python project).
+    add(go, "go");
+    // Bare `.py` files mean Python only when no other manifest matched (a Rust, TypeScript, or Go
+    // repo's helper scripts are not a Python project).
     let py_source = !rust
         && !typescript
+        && !go
         && files.iter().any(|f| {
             Path::new(f)
                 .extension()

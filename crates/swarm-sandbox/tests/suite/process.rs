@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use swarm_core::types::SandboxMode;
-use swarm_sandbox::platform::{default_toolchain_cache_dirs, resolve_executable};
+use swarm_sandbox::platform::{default_toolchain_cache_dirs, resolve_executable, user_home_dir};
 use swarm_sandbox::{
     ResolvedSandboxBackend, SandboxError, build_sandboxed_command, detect_backend,
 };
@@ -22,14 +22,24 @@ fn resolve_executable_rejects_blank_nul_and_unknown_names() {
 fn cache_dirs_are_absolute_and_unique() {
     let dirs = default_toolchain_cache_dirs();
     assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
-    // Host toolchains and SwiftPM config/security must never be writable from inside the sandbox.
+    // Host toolchains, ~/go/bin, and SwiftPM config/security must never be writable from inside
+    // the sandbox.
     assert!(!dirs.iter().any(|d| d.ends_with(".rustup")), "{dirs:?}");
+    assert!(!dirs.iter().any(|d| d.ends_with("go/bin")), "{dirs:?}");
+    assert!(!dirs.iter().any(|d| d.ends_with("go")), "{dirs:?}");
     assert!(
         !dirs
             .iter()
             .any(|d| d.to_string_lossy().contains("org.swift.swiftpm")),
         "{dirs:?}"
     );
+    if let Some(home) = user_home_dir()
+        && home.is_absolute()
+    {
+        assert!(dirs.contains(&home.join("go/pkg/mod")), "{dirs:?}");
+        assert!(!dirs.contains(&home.join("go/bin")), "{dirs:?}");
+        assert!(!dirs.contains(&home.join("go")), "{dirs:?}");
+    }
     let mut sorted = dirs.clone();
     sorted.sort();
     sorted.dedup();

@@ -1,5 +1,5 @@
 //! Structured test-count parsing for `cargo test`, `swift test` (`XCTest` and Swift Testing),
-//! `JUnit` XML, `pytest` and TAP output.
+//! `JUnit` XML, `pytest`, TAP, and `go test` (`-v` and `-json`) output.
 
 /// Tests run and tests failed, as reported by a test runner's own summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -12,7 +12,8 @@ pub struct TestCounts {
 /// Parses the first recognized summary format, in order: `cargo test` (`test result:` lines,
 /// summed across binaries), `swift test` (`XCTest` `Executed …` plus Swift Testing `Test run with …`,
 /// summed), `JUnit` `<testsuite tests= failures= errors=>`, `pytest`
-/// (`1 failed, 2 passed in 0.1s`), TAP (`1..N` plus `not ok` lines).
+/// (`1 failed, 2 passed in 0.1s`), TAP (`1..N` plus `not ok` lines), and `go test` (`-json`
+/// test events or `-v` `--- PASS:` / `--- FAIL:` lines).
 ///
 /// `None` means no runner summary was found, i.e. the tests never ran (build/collection error).
 pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
@@ -21,20 +22,23 @@ pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
         .or_else(|| parse_junit(output))
         .or_else(|| parse_pytest(output))
         .or_else(|| parse_tap(output))
+        .or_else(|| parse_go(output))
 }
 
-/// `true` when `output` carries a compiler/collection error marker. Rust/Python/TS runs can
+/// `true` when `output` carries a compiler/collection error marker. Rust/Python/TS/Go runs can
 /// fail to compile one target after another target already printed a summary, whereas `swift test`
 /// builds the whole graph before running any test, so Swift compiler diagnostics are treated as a
 /// build failure only when no test summary was parsed (preventing diagnostic strings logged inside
 /// running tests from overriding real test counts).
 pub fn has_build_error(output: &str) -> bool {
-    const MARKERS: [&str; 5] = [
+    const MARKERS: [&str; 7] = [
         "error: could not compile",
         "error[E",
         "ERROR collecting",
         "error TS",
         "SyntaxError:",
+        "[build failed]",
+        "\"Action\":\"build-fail\"",
     ];
     const SWIFT_MARKERS: [&str; 3] = [
         "error: compile command failed",
@@ -274,4 +278,67 @@ fn parse_tap(output: &str) -> Option<TestCounts> {
         total,
         failed: u32::try_from(failed).unwrap_or(u32::MAX),
     })
+}
+
+#[derive(serde::Deserialize)]
+struct GoTestEvent {
+    #[serde(rename = "Action")]
+    action: Option<String>,
+    #[serde(rename = "Test")]
+    test: Option<String>,
+}
+
+/// Parses `go test -json` NDJSON output, counting test-level `"pass"` and `"fail"` events (those
+/// with a non-empty `"Test"` field) and ignoring package-level, `"skip"`, and `"output"` events.
+fn parse_go_json(output: &str) -> Option<TestCounts> {
+    let mut counts: Option<TestCounts> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<GoTestEvent>(trimmed) else {
+            continue;
+        };
+        if ev.test.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        let failed = match ev.action.as_deref() {
+            Some("pass") => false,
+            Some("fail") => true,
+            _ => continue,
+        };
+        let c = counts.get_or_insert_with(TestCounts::default);
+        c.total = c.total.saturating_add(1);
+        if failed {
+            c.failed = c.failed.saturating_add(1);
+        }
+    }
+    counts
+}
+
+/// Parses `go test -v` output, counting `--- PASS:` and `--- FAIL:` lines (including indented
+/// subtests across multiple packages) while excluding `--- SKIP:` lines.
+fn parse_go_verbose(output: &str) -> Option<TestCounts> {
+    let mut counts: Option<TestCounts> = None;
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        let failed = if trimmed.starts_with("--- PASS:") {
+            false
+        } else if trimmed.starts_with("--- FAIL:") {
+            true
+        } else {
+            continue;
+        };
+        let c = counts.get_or_insert_with(TestCounts::default);
+        c.total = c.total.saturating_add(1);
+        if failed {
+            c.failed = c.failed.saturating_add(1);
+        }
+    }
+    counts
+}
+
+fn parse_go(output: &str) -> Option<TestCounts> {
+    parse_go_json(output).or_else(|| parse_go_verbose(output))
 }
