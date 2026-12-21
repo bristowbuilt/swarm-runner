@@ -2,7 +2,10 @@
 
 use serde_json::json;
 use swarm_core::ports::{DriverKind, TurnStatus};
-use swarm_drivers::acp_wire::{apply_update, finish_prompt, permission_reply, tool_allowed};
+use swarm_drivers::acp_wire::{
+    REFUSED_TOOL_ERROR_PREFIX, apply_update, finish_prompt, is_refused_tool_error,
+    permission_reply, tool_allowed,
+};
 use swarm_drivers::{TurnAccumulator, claude_cli, codex_cli, pi_wire};
 
 use crate::support::{R, Scene};
@@ -272,6 +275,9 @@ fn acp_permissions_follow_the_turn() -> R {
         Some("fetch"),
         Some("https://example.com")
     ));
+    assert!(!tool_allowed(&req, Some("edit"), Some("src/lib.rs")));
+    assert!(!tool_allowed(&req, Some("delete"), Some("src/lib.rs")));
+    assert!(!tool_allowed(&req, Some("move"), Some("src/a.rs src/b.rs")));
     assert!(!tool_allowed(
         &req,
         Some("other"),
@@ -285,21 +291,55 @@ fn acp_permissions_follow_the_turn() -> R {
     assert!(tool_allowed(&req, Some("read"), Some("src/lib.rs")));
     assert!(tool_allowed(&req, Some("search"), Some("rg foo")));
     assert!(tool_allowed(&req, Some("think"), Some("reasoning")));
+    let ask = json!({"id":3,"params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});
+    assert_eq!(
+        permission_reply(&ask, false).pointer("/result/outcome/optionId"),
+        Some(&json!("n"))
+    );
+    assert_eq!(permission_reply(&ask, true).pointer("/id"), Some(&json!(3)));
+    Ok(())
+}
+
+#[test]
+fn acp_blind_allowlist_permits_export_tools_and_denies_shell_and_metachars() -> R {
+    let scene = Scene::new()?;
+    let mut req = scene.request(DriverKind::Acp, "agy", "x")?;
+    req.blinded = true;
     for allowed_mcp in [
         "MCP Tool swarm/post",
         "MCP Tool swarm/submit_blind_findings",
+        "MCP Tool swarm/search_export",
+        "MCP Tool swarm/list_export_files",
         "mcp tool submit_blind_findings",
         "mcp tool submit_blind_findings --arg ok",
+        "MCP Tool search_export query foo",
+        "MCP Tool list_export_files crates/swarm-drivers",
         "mcp__swarm__submit_blind_findings",
+        "mcp__swarm__search_export",
+        "mcp__swarm__list_export_files",
         "mcp__swarm__post_message",
         "mcp__submit_blind_findings",
+        "mcp__search_export",
+        "mcp__list_export_files",
         "mcp_swarm_submit_blind_findings",
+        "mcp_swarm_search_export",
+        "mcp_swarm_list_export_files",
         "submit_blind_findings",
+        "search_export",
+        "list_export_files",
         "swarm/submit_blind_findings",
+        "swarm/search_export",
+        "swarm/list_export_files",
         "Run mcp_swarm_submit_blind_findings",
+        "Run mcp_swarm_search_export",
+        "Run mcp_swarm_list_export_files",
         "Run MCP Tool swarm/submit_blind_findings",
+        "Run MCP Tool swarm/search_export",
+        "Run MCP Tool swarm/list_export_files",
         "Run mcp__swarm__submit_blind_findings",
         "Run submit_blind_findings",
+        "Run search_export",
+        "Run list_export_files",
     ] {
         for kind in ["other", "execute"] {
             assert!(
@@ -313,7 +353,10 @@ fn acp_permissions_follow_the_turn() -> R {
         "Run mcp__github__search",
         "Run git log",
         "Run mcp_swarm_submit_blind_findings; cat /etc/passwd",
+        "Run mcp_swarm_search_export | cat",
         "Run mcp tool submit_blind_findings $(id)",
+        "Run mcp tool search_export foo; rm -rf /",
+        "Run mcp tool list_export_files `id`",
         "Run mcp tool swarm/post; rm -rf /",
         "mcp_swarm_",
         "mcp__swarm__",
@@ -325,12 +368,6 @@ fn acp_permissions_follow_the_turn() -> R {
             );
         }
     }
-    let ask = json!({"id":3,"params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});
-    assert_eq!(
-        permission_reply(&ask, false).pointer("/result/outcome/optionId"),
-        Some(&json!("n"))
-    );
-    assert_eq!(permission_reply(&ask, true).pointer("/id"), Some(&json!(3)));
     Ok(())
 }
 
@@ -354,4 +391,57 @@ fn acp_finish_prompt_ignores_benign_quota_project_stderr() {
         "",
     );
     assert_eq!(err_quota.status, TurnStatus::QuotaExhausted);
+}
+
+#[test]
+fn acp_refused_tool_accumulator_aborts_empty_recovers_with_text_and_guards_quota() -> R {
+    // Empty output after a refused tool fails with REFUSED_TOOL_ERROR_PREFIX and strips newlines.
+    let mut aborted = TurnAccumulator::default();
+    aborted.record_refused_tool(Some("execute"), Some("rg -n foo\nsrc/"));
+    let long_title = "x".repeat(300);
+    aborted.record_refused_tool(Some("execute"), Some(&long_title));
+    assert_eq!(aborted.refused_tools.len(), 2);
+    assert!(!aborted.refused_tools[0].contains('\n'));
+    assert!(aborted.refused_tools[1].len() <= 160);
+    let out = aborted.finish(true, "");
+    let TurnStatus::Failed(reason) = &out.status else {
+        return Err(format!("expected Failed, got {:?}", out.status).into());
+    };
+    assert!(reason.starts_with(REFUSED_TOOL_ERROR_PREFIX), "{reason}");
+    assert!(is_refused_tool_error(reason));
+    assert!(reason.contains("rg -n foo src/"), "{reason}");
+
+    // Recovery after refusal: non-empty assistant text + clean exit still completes.
+    let mut recovered = TurnAccumulator::default();
+    recovered.record_refused_tool(Some("execute"), Some("rg -n foo src/"));
+    recovered.text.push_str("Completed using read-only tools.");
+    let ok = recovered.finish(true, "");
+    assert_eq!(ok.status, TurnStatus::Completed);
+
+    // Terminal failure or non-zero exit keeps its own failure reason rather than refused-tool prefix.
+    let mut failed = TurnAccumulator::default();
+    failed.record_refused_tool(Some("execute"), Some("rg -n foo src/"));
+    failed.record_failure("transport dropped");
+    assert_eq!(
+        failed.finish(true, "").status,
+        TurnStatus::Failed("transport dropped".into())
+    );
+
+    // Command title containing quota / 429 / rate limit must stay Failed, never QuotaExhausted.
+    let mut quota_title = TurnAccumulator::default();
+    quota_title.record_refused_tool(
+        Some("execute"),
+        Some(r#"rg -n "quota|429|rate limit" crates/"#),
+    );
+    let guarded = quota_title.finish(true, "");
+    let TurnStatus::Failed(reason) = &guarded.status else {
+        return Err(format!(
+            "expected Failed (not QuotaExhausted), got {:?}",
+            guarded.status
+        )
+        .into());
+    };
+    assert!(is_refused_tool_error(reason), "{reason}");
+    assert!(reason.contains("quota"), "{reason}");
+    Ok(())
 }

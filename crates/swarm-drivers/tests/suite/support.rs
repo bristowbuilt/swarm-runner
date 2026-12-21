@@ -226,10 +226,21 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       case "$line" in *slow*) pending=$id; continue ;; esac
       perm=none
-      case "$line" in *perm*)
-        printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"kind":"execute","title":"rm -rf /"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$sid"
-        IFS= read -r answer
-        perm=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p') ;;
+      case "$line" in
+        *refuse-quota-abort*)
+          printf '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"kind":"execute","title":"rg -n \\"quota 429 rate limit\\" crates/"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$sid"
+          IFS= read -r _answer
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":4,"outputTokens":0,"cachedReadTokens":0,"totalTokens":4}}}\n' "$id"
+          continue ;;
+        *refuse-abort*)
+          printf '{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"kind":"execute","title":"rg -n foo src/"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$sid"
+          IFS= read -r _answer
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":4,"outputTokens":0,"cachedReadTokens":0,"totalTokens":4}}}\n' "$id"
+          continue ;;
+        *perm*)
+          printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"kind":"execute","title":"rm -rf /"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$sid"
+          IFS= read -r answer
+          perm=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p') ;;
       esac
       turns=$((turns+1))
       case $turns in 1) cost=0.5 ;; 2) cost=1.25 ;; *) cost=2 ;; esac

@@ -6,6 +6,16 @@ use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use crate::mcp::McpServer;
 use crate::stream::TurnAccumulator;
 
+/// Canonical error prefix for an ACP turn that ended with empty output after one or more
+/// permission requests were refused.
+pub const REFUSED_TOOL_ERROR_PREFIX: &str =
+    "ACP turn produced no output after refused tool call(s): ";
+
+/// Returns `true` when `msg` is a refused-tool abort error produced by [`TurnAccumulator::finish`].
+pub fn is_refused_tool_error(msg: &str) -> bool {
+    msg.trim_start().starts_with(REFUSED_TOOL_ERROR_PREFIX)
+}
+
 /// A JSON-RPC request.
 pub fn request(id: u64, method: &str, params: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
@@ -126,39 +136,51 @@ fn has_shell_metachar(s: &str) -> bool {
     })
 }
 
-/// Whether a lowercased, trimmed tool title refers to a swarm / blind-findings MCP tool.
+const BLIND_MCP_TOOLS: [&str; 3] = [
+    "submit_blind_findings",
+    "search_export",
+    "list_export_files",
+];
+
+fn is_blind_tool_name(name: &str) -> bool {
+    BLIND_MCP_TOOLS.contains(&name)
+}
+
+/// Whether a lowercased, trimmed tool title refers to a swarm / blind-review MCP tool.
 fn is_blind_mcp_tool(title: &str) -> bool {
     let title = strip_run_prefix(title);
     if let Some(rest) = title.strip_prefix("mcp tool ") {
         let rest = rest.trim_start();
-        if let Some(args) = rest.strip_prefix("submit_blind_findings ") {
+        if let Some((tool, args)) = rest.split_once(' ')
+            && is_blind_tool_name(tool)
+        {
             return !has_shell_metachar(args);
         }
         return is_clean_tool_id(rest)
             && (rest.strip_prefix("swarm/").is_some_and(|s| !s.is_empty())
                 || rest.strip_prefix("swarm:").is_some_and(|s| !s.is_empty())
                 || rest.strip_prefix("swarm__").is_some_and(|s| !s.is_empty())
-                || rest == "submit_blind_findings");
+                || is_blind_tool_name(rest));
     }
     if !is_clean_tool_id(title) {
         return false;
     }
     if let Some(rest) = title.strip_prefix("mcp__") {
         return rest.strip_prefix("swarm__").is_some_and(|s| !s.is_empty())
-            || rest == "submit_blind_findings";
+            || is_blind_tool_name(rest);
     }
     title
         .strip_prefix("mcp_swarm_")
         .is_some_and(|s| !s.is_empty())
-        || title == "submit_blind_findings"
-        || title == "swarm/submit_blind_findings"
+        || is_blind_tool_name(title)
+        || title.strip_prefix("swarm/").is_some_and(is_blind_tool_name)
 }
 
 /// Whether a turn may run a tool the agent asks permission for. Blind turns may only run
-/// `read`, `search`, `think`, and `swarm`/`submit_blind_findings` MCP tools (never `fetch`,
-/// shell, edits, or unrelated MCP tools). Non-blind turns keep `read`, `search`, `think`,
-/// `fetch`, and all MCP tools; a read-only turn keeps its shell but no edits (the OS sandbox
-/// still blocks writes).
+/// `read`, `search`, `think`, and `swarm`/`submit_blind_findings`/`search_export`/`list_export_files`
+/// MCP tools (never `fetch`, shell, edits, or unrelated MCP tools). Non-blind turns keep `read`,
+/// `search`, `think`, `fetch`, and all MCP tools; a read-only turn keeps its shell but no edits
+/// (the OS sandbox still blocks writes).
 pub fn tool_allowed(req: &TurnRequest, kind: Option<&str>, title: Option<&str>) -> bool {
     let kind = kind.unwrap_or("").trim().to_ascii_lowercase();
     let title = title.unwrap_or("").trim().to_ascii_lowercase();

@@ -75,6 +75,9 @@ async fn read_until(
                 let allow = req.is_some_and(|r| tool_allowed(r, kind, title));
                 if !allow {
                     tracing::warn!(?kind, ?title, "refused an ACP tool call");
+                    if let Some(acc) = acc.as_deref_mut() {
+                        acc.record_refused_tool(kind, title);
+                    }
                 }
                 io.send(&permission_reply(&message, allow)).await?;
             }
