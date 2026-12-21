@@ -129,10 +129,42 @@ fn classify_text(reason: &str) -> FailureClass {
     }
 }
 
+/// True when `lower` contains `"quota"` as a standalone word or underscore/hyphen-delimited
+/// token, excluding camelCase or field-name identifiers like `quotaProject=`, `quota_project=`,
+/// `quota-project`, `quotaUser=`, `quota_user`, or `quota-user`.
+fn has_quota_token(lower: &str) -> bool {
+    const NEEDLE: &str = "quota";
+    let bytes = lower.as_bytes();
+    for (start, _) in lower.match_indices(NEEDLE) {
+        let end = start + NEEDLE.len();
+        if start
+            .checked_sub(1)
+            .and_then(|i| bytes.get(i))
+            .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            continue;
+        }
+        let after = bytes.get(end);
+        if after.is_some_and(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        if matches!(after, Some(b'_' | b'-')) {
+            let suffix = bytes
+                .get(end + 1..)
+                .and_then(|rest| rest.split(|b| !b.is_ascii_alphanumeric()).next());
+            if matches!(suffix, Some(b"project" | b"user")) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// True when provider text reports an exhausted quota, credit balance or usage limit.
 pub fn looks_like_quota_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("quota") || lower.contains("credit balance") || lower.contains("usage limit")
+    has_quota_token(&lower) || lower.contains("credit balance") || lower.contains("usage limit")
 }
 
 /// Longest reply that can be "nothing but" a provider's quota notice.

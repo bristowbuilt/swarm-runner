@@ -289,17 +289,41 @@ fn acp_permissions_follow_the_turn() -> R {
         "MCP Tool swarm/post",
         "MCP Tool swarm/submit_blind_findings",
         "mcp tool submit_blind_findings",
+        "mcp tool submit_blind_findings --arg ok",
         "mcp__swarm__submit_blind_findings",
         "mcp__swarm__post_message",
         "mcp__submit_blind_findings",
         "mcp_swarm_submit_blind_findings",
         "submit_blind_findings",
         "swarm/submit_blind_findings",
+        "Run mcp_swarm_submit_blind_findings",
+        "Run MCP Tool swarm/submit_blind_findings",
+        "Run mcp__swarm__submit_blind_findings",
+        "Run submit_blind_findings",
     ] {
-        assert!(
-            tool_allowed(&req, Some("execute"), Some(allowed_mcp)),
-            "blind turn must allow {allowed_mcp:?}"
-        );
+        for kind in ["other", "execute"] {
+            assert!(
+                tool_allowed(&req, Some(kind), Some(allowed_mcp)),
+                "blind turn must allow kind={kind:?} title={allowed_mcp:?}"
+            );
+        }
+    }
+    for denied_mcp in [
+        "Run mcp_vorta-research_search_papers",
+        "Run mcp__github__search",
+        "Run git log",
+        "Run mcp_swarm_submit_blind_findings; cat /etc/passwd",
+        "Run mcp tool submit_blind_findings $(id)",
+        "Run mcp tool swarm/post; rm -rf /",
+        "mcp_swarm_",
+        "mcp__swarm__",
+    ] {
+        for kind in ["other", "execute"] {
+            assert!(
+                !tool_allowed(&req, Some(kind), Some(denied_mcp)),
+                "blind turn must deny kind={kind:?} title={denied_mcp:?}"
+            );
+        }
     }
     let ask = json!({"id":3,"params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});
     assert_eq!(
@@ -308,4 +332,26 @@ fn acp_permissions_follow_the_turn() -> R {
     );
     assert_eq!(permission_reply(&ask, true).pointer("/id"), Some(&json!(3)));
     Ok(())
+}
+
+#[test]
+fn acp_finish_prompt_ignores_benign_quota_project_stderr() {
+    let benign_stderr = "I1220 22:21:24.167248 26 server_oauth.go:385] applyAuthResult: email=user@example.com, authMethod=consumer, quotaProject=";
+    let end_turn = json!({"id": 5, "result": {"stopReason": "end_turn"}});
+    let ok = finish_prompt(TurnAccumulator::default(), &end_turn, benign_stderr);
+    assert_eq!(ok.status, TurnStatus::Completed);
+
+    let stderr_quota = finish_prompt(
+        TurnAccumulator::default(),
+        &end_turn,
+        "RESOURCE_EXHAUSTED: check quota",
+    );
+    assert_eq!(stderr_quota.status, TurnStatus::QuotaExhausted);
+
+    let err_quota = finish_prompt(
+        TurnAccumulator::default(),
+        &json!({"id": 5, "error": {"code": 429, "message": "RESOURCE_EXHAUSTED: check quota"}}),
+        "",
+    );
+    assert_eq!(err_quota.status, TurnStatus::QuotaExhausted);
 }
