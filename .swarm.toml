@@ -10,7 +10,6 @@ mode = "enforced"
 [budget]
 max_turns_per_worker = 40
 max_concurrent_agent_turns = 8
-max_concurrent_build_jobs = 4
 
 [ratchet]
 exclude_dirs = ["target", "desktop/target", "desktop/gen", ".git", "packs"]

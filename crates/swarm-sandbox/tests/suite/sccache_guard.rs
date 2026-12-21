@@ -238,6 +238,26 @@ fn start_server_command_sets_zero_idle_timeout_unless_preset() {
             .any(|(k, v)| k == OsStr::new("SCCACHE_IDLE_TIMEOUT") && v == Some(OsStr::new("0"))),
         "expected SCCACHE_IDLE_TIMEOUT=0 when not preset"
     );
+    #[cfg(unix)]
+    {
+        let tmpdir = default_cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == OsStr::new("TMPDIR")).then_some(v))
+            .flatten()
+            .and_then(OsStr::to_str);
+        assert!(
+            tmpdir.is_some_and(|p| !swarm_sandbox::platform::is_transient_temp_dir(p)),
+            "expected durable TMPDIR on start_server_command, got {tmpdir:?}"
+        );
+        for removed in ["TEMP", "TMP"] {
+            assert!(
+                default_cmd
+                    .get_envs()
+                    .any(|(k, v)| k == OsStr::new(removed) && v.is_none()),
+                "expected {removed} to be cleared on start_server_command"
+            );
+        }
+    }
 
     let preset_cmd = start_server_command(bin, true);
     assert!(

@@ -305,6 +305,8 @@ impl RunWorkspaces {
     /// (`<worktree>.target`), so concurrent or sequential checks never share Cargo build output.
     pub async fn prepare_check_target_dir(&self, worktree: &Path) -> Result<PathBuf, GitError> {
         let target_dir = target_dir_for_check_worktree(worktree);
+        let seed = self.run_dir.join(CHECK_DEP_SEED_DIR);
+        let _ = crate::cache::warm_check_target_dir(&self.repo_path, &target_dir, &seed).await;
         tokio::fs::create_dir_all(&target_dir).await?;
         Ok(target_dir)
     }
@@ -343,6 +345,7 @@ impl RunWorkspaces {
             path,
             target_dir,
             swift_scratch_dir,
+            seed_dir: self.run_dir.join(CHECK_DEP_SEED_DIR),
             armed: true,
         })
     }
@@ -352,6 +355,7 @@ impl RunWorkspaces {
     /// no check task of this run is still running.
     pub async fn cleanup_check_worktrees(&self) -> Result<(), GitError> {
         remove_path(&self.run_dir.join("checks")).await?;
+        remove_path(&self.run_dir.join(CHECK_DEP_SEED_DIR)).await?;
         remove_path(&target_dir_for_check_worktree(
             &self.run_dir.join(MERGE_TMP_DIR),
         ))
@@ -380,6 +384,8 @@ impl RunWorkspaces {
     }
 }
 
+const CHECK_DEP_SEED_DIR: &str = "check-dep-seed";
+
 /// Sibling `CARGO_TARGET_DIR` path for one isolated check worktree (`<worktree>.target`).
 pub fn target_dir_for_check_worktree(worktree: &Path) -> PathBuf {
     let mut os = worktree.as_os_str().to_os_string();
@@ -396,6 +402,7 @@ pub struct CheckWorktree {
     path: PathBuf,
     target_dir: PathBuf,
     swift_scratch_dir: PathBuf,
+    seed_dir: PathBuf,
     armed: bool,
 }
 
@@ -415,7 +422,13 @@ impl CheckWorktree {
     /// Removes the isolated target and `SwiftPM` scratch directories, the worktree directory, and its git registration.
     pub async fn cleanup(mut self) -> Result<(), GitError> {
         self.armed = false;
-        remove_path(&self.target_dir).await?;
+        let promoted =
+            crate::cache::promote_check_dep_seed(&self.repo_path, &self.target_dir, &self.seed_dir)
+                .await
+                .unwrap_or(false);
+        if !promoted {
+            remove_path(&self.target_dir).await?;
+        }
         remove_path(&self.swift_scratch_dir).await?;
         remove_worktree(&self.repo_path, &self.path).await
     }

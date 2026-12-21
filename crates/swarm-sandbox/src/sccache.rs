@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -24,6 +22,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Bound for best-effort `sccache --start-server` warm-up on Hub startup.
 const START_SERVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bound for `sccache --stop-server` when recycling an unhealthy daemon.
+const STOP_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long to wait for a stopped `sccache` daemon to release its listening socket.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+const STOP_WAIT_POLL: Duration = Duration::from_millis(50);
 
 /// Wrapper environment variables Cargo consults for rustc compiler wrappers.
 const WRAPPER_VARS: [&str; 2] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
@@ -218,10 +223,24 @@ pub fn sanitize_sandboxed_sccache_env(
     )
 }
 
+#[cfg(unix)]
+fn with_durable_temp_env(mut cmd: std::process::Command) -> std::process::Command {
+    cmd.env("TMPDIR", crate::platform::durable_temp_dir())
+        .env_remove("TEMP")
+        .env_remove("TMP");
+    cmd
+}
+
+#[cfg(not(unix))]
+const fn with_durable_temp_env(cmd: std::process::Command) -> std::process::Command {
+    cmd
+}
+
 /// Builds the unsandboxed `<bin> --start-server` command, setting `SCCACHE_IDLE_TIMEOUT=0`
-/// unless already preset so the warmed daemon stays alive across quiet periods.
+/// unless already preset so the warmed daemon stays alive across quiet periods, and pinning
+/// `TMPDIR` to a durable directory on Unix so the daemon never binds to a transient temp dir.
 pub fn start_server_command(bin: &Path, idle_timeout_preset: bool) -> std::process::Command {
-    let mut std_cmd = crate::platform::std_command_for(bin);
+    let mut std_cmd = with_durable_temp_env(crate::platform::std_command_for(bin));
     std_cmd
         .arg("--start-server")
         .stdin(Stdio::null())
@@ -233,17 +252,99 @@ pub fn start_server_command(bin: &Path, idle_timeout_preset: bool) -> std::proce
     std_cmd
 }
 
-/// Best-effort unsandboxed warm-up called at Hub startup: if `sccache` is on `path_env` and
-/// no daemon is listening yet, runs `<sccache> --start-server` unsandboxed (bounded by 3s)
-/// so subsequent sandboxed turns can reuse the unsandboxed daemon safely. Returns `true` if
-/// an unsandboxed daemon is reachable afterward. Never fails the caller.
-pub async fn ensure_unsandboxed_sccache_daemon(path_env: &str) -> bool {
-    if sccache_server_is_reachable_host() {
-        return true;
+/// Builds the unsandboxed `<bin> --stop-server` command with null stdio and durable temp env.
+pub fn stop_server_command(bin: &Path) -> std::process::Command {
+    let mut std_cmd = with_durable_temp_env(crate::platform::std_command_for(bin));
+    std_cmd
+        .arg("--stop-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    std_cmd
+}
+
+struct ProbeDirGuard(PathBuf);
+
+impl Drop for ProbeDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    let Some(bin) = crate::platform::resolve_executable_in_path("sccache", path_env) else {
+}
+
+async fn run_probe_cmd(std_cmd: std::process::Command, timeout: Duration) -> bool {
+    let mut std_cmd = with_durable_temp_env(std_cmd);
+    std_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(timeout, cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn probe_sccache_daemon_healthy(bin: &Path, path_env: &str) -> bool {
+    let mut stats_cmd = crate::platform::std_command_for(bin);
+    stats_cmd.arg("--show-stats");
+    if !run_probe_cmd(stats_cmd, START_SERVER_TIMEOUT).await {
+        return false;
+    }
+    let Some(rustc) = crate::platform::resolve_executable_in_path("rustc", path_env) else {
+        return true;
+    };
+    let Ok(dir) =
+        crate::platform::create_private_dir(&crate::platform::durable_temp_dir(), "sccache-probe")
+    else {
         return false;
     };
+    let _guard = ProbeDirGuard(dir.clone());
+    let src = dir.join("probe.rs");
+    let out = dir.join("libprobe.rmeta");
+    if std::fs::write(&src, "pub fn _p() {}\n").is_err() {
+        return false;
+    }
+    let mut compile_cmd = crate::platform::std_command_for(bin);
+    compile_cmd
+        .arg(&rustc)
+        .args([
+            "--crate-name",
+            "sccache_probe",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata",
+            "-o",
+        ])
+        .arg(&out)
+        .arg(&src);
+    run_probe_cmd(compile_cmd, START_SERVER_TIMEOUT).await
+}
+
+/// Best-effort unsandboxed warm-up called at Hub startup: verifies any already-listening
+/// `sccache` daemon is actually healthy (restarting it if it fails stats or a tiny rustc probe,
+/// e.g. from a dead `TMPDIR` or sandboxed daemon), and otherwise runs `<sccache> --start-server`
+/// unsandboxed (bounded by 3s) so subsequent sandboxed turns can reuse the unsandboxed daemon
+/// safely. Returns `true` if an unsandboxed daemon is reachable afterward. Never fails the caller.
+pub async fn ensure_unsandboxed_sccache_daemon(path_env: &str) -> bool {
+    let Some(bin) = crate::platform::resolve_executable_in_path("sccache", path_env) else {
+        return sccache_server_is_reachable_host();
+    };
+    if sccache_server_is_reachable_host() {
+        if probe_sccache_daemon_healthy(&bin, path_env).await {
+            return true;
+        }
+        tracing::warn!(
+            "existing sccache daemon failed health probe; restarting unsandboxed daemon"
+        );
+        let mut stop_cmd = tokio::process::Command::from(stop_server_command(&bin));
+        stop_cmd.kill_on_drop(true);
+        let _ = tokio::time::timeout(STOP_SERVER_TIMEOUT, stop_cmd.status()).await;
+        let deadline = tokio::time::Instant::now() + STOP_WAIT_TIMEOUT;
+        while sccache_server_is_reachable_host() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(STOP_WAIT_POLL).await;
+        }
+    }
     let idle_preset = std::env::var_os("SCCACHE_IDLE_TIMEOUT").is_some_and(|v| !v.is_empty());
     let std_cmd = start_server_command(&bin, idle_preset);
     let mut cmd = tokio::process::Command::from(std_cmd);

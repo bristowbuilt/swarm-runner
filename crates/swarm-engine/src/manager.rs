@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_checks::{BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_max_build_jobs};
+use swarm_checks::{
+    BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_max_build_jobs,
+    load_global_config_layer,
+};
 use swarm_core::controls::{Actor, ModelReassignmentInput};
 use swarm_core::ids::{MemberName, RepoId, RunId};
 use swarm_core::scheduler::{RunState, SchedulerEvent};
@@ -84,13 +87,32 @@ impl EngineManager {
             driver,
             Arc::clone(&run_envs),
         ));
+        let global_path = opts
+            .global_config_path
+            .clone()
+            .unwrap_or_else(|| opts.hub_home.join("config.toml"));
+        let max_build_jobs = match load_global_config_layer(Some(&global_path)) {
+            Ok(layer) => layer
+                .budget
+                .max_concurrent_build_jobs
+                .filter(|&n| n > 0)
+                .unwrap_or_else(default_max_build_jobs),
+            Err(err) => {
+                tracing::warn!(
+                    path = %global_path.display(),
+                    %err,
+                    "cannot read global config for build-job limit; using default"
+                );
+                default_max_build_jobs()
+            }
+        };
         let shared = Arc::new(Shared {
             hub,
             opts,
             driver,
             run_envs,
             project_checks: Arc::new(project_checks),
-            build_jobs: BuildJobLimiter::new(default_max_build_jobs())?,
+            build_jobs: BuildJobLimiter::new(max_build_jobs)?,
             check_cache: Arc::new(CheckCache::new()),
             events: broadcast::channel(EVENT_CAPACITY).0,
         });

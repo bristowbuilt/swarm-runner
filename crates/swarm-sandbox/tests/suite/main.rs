@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 mod bwrap_args;
+mod env_sanitization;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod live_sandbox;
 mod process;

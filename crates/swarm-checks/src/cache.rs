@@ -1,6 +1,6 @@
 //! Host-wide build-job limiting and the tree-OID keyed, singleflight check cache.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use swarm_core::gates::ProofKind;
@@ -10,11 +10,12 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::CheckError;
 
-/// `(available CPUs / 2).clamp(1, 4)`: build jobs are themselves parallel, so half the cores
-/// keeps a few concurrent `cargo`/`tsc` runs from thrashing the host.
+/// `(available CPUs / 4).clamp(1, 4)`: each Cargo/nextest build job is itself parallel, so
+/// quartering the cores keeps concurrent checks from oversubscribing RAM and CPU (e.g. `2` on
+/// 8 cores, `3` on 12 cores, `4` on 16+ cores).
 pub fn default_max_build_jobs() -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    (cpus / 2).clamp(1, 4)
+    (cpus / 4).clamp(1, 4)
 }
 
 /// Caps concurrent build/test jobs host-wide (`budget.max_concurrent_build_jobs`).
@@ -52,6 +53,30 @@ impl BuildJobLimiter {
 
     pub fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
+    }
+
+    /// Pure per-job thread cap: divides `cpus` across `max_build_jobs`, clamped to `1..=4`.
+    pub fn per_job_parallelism_for(cpus: usize, max_build_jobs: usize) -> usize {
+        (cpus.max(1) / max_build_jobs.max(1)).clamp(1, 4)
+    }
+
+    /// Per-job thread cap computed from this host's available parallelism and `self.max`.
+    pub fn per_job_parallelism(&self) -> usize {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self::per_job_parallelism_for(cpus, self.max)
+    }
+
+    /// Populates `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and `RUST_TEST_THREADS` unless
+    /// already explicitly set in `env`.
+    pub fn apply_parallelism_env(&self, env: &mut BTreeMap<String, String>) {
+        let threads = self.per_job_parallelism().to_string();
+        for key in [
+            "CARGO_BUILD_JOBS",
+            "NEXTEST_TEST_THREADS",
+            "RUST_TEST_THREADS",
+        ] {
+            env.entry(key.to_owned()).or_insert_with(|| threads.clone());
+        }
     }
 }
 

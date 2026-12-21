@@ -433,7 +433,11 @@ impl ScratchDir {
     /// A private dir in the system temp dir for a check's own output; grant it with
     /// [`Self::grant`] so a sandboxed check (and Linux `bwrap`, which hides `/tmp`) can write it.
     pub(crate) fn writable(tag: &str) -> std::io::Result<Self> {
-        create_private_dir(&std::env::temp_dir(), &format!("swarm-checks-{tag}")).map(Self)
+        create_private_dir(
+            &swarm_sandbox::platform::durable_temp_dir(),
+            &format!("swarm-checks-{tag}"),
+        )
+        .map(Self)
     }
 
     /// `policy` plus this directory as an extra writable cache.

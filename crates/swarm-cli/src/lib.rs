@@ -179,6 +179,9 @@ impl Conn {
         let mut opts = engine_options(g)?;
         opts.resume_runs = resume_runs;
         opts.verify_sandbox_override = verify_sandbox_override;
+        if resume_runs {
+            let _ = swarm_app::warm_unsandboxed_sccache_daemon().await;
+        }
         let service = Arc::new(AppService::open_live(opts).await?);
         Ok(Self {
             target: HubMcpTarget::Local(Arc::clone(&service)),
