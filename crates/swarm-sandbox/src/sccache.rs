@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -225,26 +223,29 @@ pub fn sanitize_sandboxed_sccache_env(
     )
 }
 
-fn apply_durable_temp_env(cmd: &mut std::process::Command) {
-    #[cfg(unix)]
+#[cfg(unix)]
+fn with_durable_temp_env(mut cmd: std::process::Command) -> std::process::Command {
     cmd.env("TMPDIR", crate::platform::durable_temp_dir())
         .env_remove("TEMP")
         .env_remove("TMP");
-    #[cfg(not(unix))]
-    let _ = cmd;
+    cmd
+}
+
+#[cfg(not(unix))]
+const fn with_durable_temp_env(cmd: std::process::Command) -> std::process::Command {
+    cmd
 }
 
 /// Builds the unsandboxed `<bin> --start-server` command, setting `SCCACHE_IDLE_TIMEOUT=0`
 /// unless already preset so the warmed daemon stays alive across quiet periods, and pinning
 /// `TMPDIR` to a durable directory on Unix so the daemon never binds to a transient temp dir.
 pub fn start_server_command(bin: &Path, idle_timeout_preset: bool) -> std::process::Command {
-    let mut std_cmd = crate::platform::std_command_for(bin);
+    let mut std_cmd = with_durable_temp_env(crate::platform::std_command_for(bin));
     std_cmd
         .arg("--start-server")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    apply_durable_temp_env(&mut std_cmd);
     if !idle_timeout_preset {
         std_cmd.env("SCCACHE_IDLE_TIMEOUT", "0");
     }
@@ -253,13 +254,12 @@ pub fn start_server_command(bin: &Path, idle_timeout_preset: bool) -> std::proce
 
 /// Builds the unsandboxed `<bin> --stop-server` command with null stdio and durable temp env.
 pub fn stop_server_command(bin: &Path) -> std::process::Command {
-    let mut std_cmd = crate::platform::std_command_for(bin);
+    let mut std_cmd = with_durable_temp_env(crate::platform::std_command_for(bin));
     std_cmd
         .arg("--stop-server")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    apply_durable_temp_env(&mut std_cmd);
     std_cmd
 }
 
@@ -271,12 +271,12 @@ impl Drop for ProbeDirGuard {
     }
 }
 
-async fn run_probe_cmd(mut std_cmd: std::process::Command, timeout: Duration) -> bool {
+async fn run_probe_cmd(std_cmd: std::process::Command, timeout: Duration) -> bool {
+    let mut std_cmd = with_durable_temp_env(std_cmd);
     std_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    apply_durable_temp_env(&mut std_cmd);
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
     matches!(

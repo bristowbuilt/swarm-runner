@@ -204,10 +204,13 @@ pub fn declared_env(
     extra_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let base_path = declared_path(&cfg.path);
-    #[cfg_attr(windows, allow(unused_mut))]
-    let mut out = declared_env_from(kind, cfg, extra_env, |k| std::env::var(k).ok(), &base_path);
+    let out = declared_env_from(kind, cfg, extra_env, |k| std::env::var(k).ok(), &base_path);
     #[cfg(not(windows))]
-    sanitize_missing_temp_dirs(&mut out, extra_env);
+    let out = {
+        let mut out = out;
+        sanitize_missing_temp_dirs(&mut out, extra_env);
+        out
+    };
     out
 }
 

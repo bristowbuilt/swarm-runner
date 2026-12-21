@@ -205,11 +205,10 @@ async fn engine_manager_honors_global_max_concurrent_build_jobs() -> Res<()> {
     let mut opts = swarm_engine::EngineOptions::new(&home);
     opts.global_config_path = Some(cfg);
     opts.resume_runs = false;
-    let driver: Arc<dyn swarm_drivers::DriverExecutor> = Arc::new(
-        swarm_drivers::mock::MockDriverExecutor::with_handler(|_| {
-            Err(swarm_drivers::DriverError::Protocol("unused".to_owned()))
-        }),
-    );
+    let driver: Arc<dyn swarm_drivers::DriverExecutor> =
+        Arc::new(swarm_drivers::mock::MockDriverExecutor::with_handler(
+            |_| Err(swarm_drivers::DriverError::Protocol("unused".to_owned())),
+        ));
     let engine =
         swarm_engine::EngineManager::open(opts, driver, ProjectCheckRegistry::new()).await?;
     assert_eq!(engine.build_jobs().max_permits(), 2);
