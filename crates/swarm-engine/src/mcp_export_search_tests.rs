@@ -478,3 +478,16 @@ fn bounded_output_caps_and_truncation_notes() -> Res<()> {
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn in_root_dir_symlink_resolves_deterministically_to_real_dir() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let export = tmp.path().join("export");
+    write_file(&export, "real_dir/item.rs", b"pub fn alpha() {}\n")?;
+    std::os::unix::fs::symlink(export.join("real_dir"), export.join("aaa_alias"))?;
+    let root = export.to_string_lossy().into_owned();
+    let listed = list_export_files(Some(&root), &json!({})).map_err(|(_, m)| m)?;
+    assert_eq!(listed, "real_dir/item.rs");
+    Ok(())
+}

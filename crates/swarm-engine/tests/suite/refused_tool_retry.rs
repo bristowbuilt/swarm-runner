@@ -79,15 +79,21 @@ fn post_mcp_submit_blind_findings(
          {body}",
         body.len()
     );
-    let mut stream = TcpStream::connect(host_port)
-        .map_err(|e| DriverError::Protocol(format!("connect mcp {host_port}: {e}")))?;
-    stream
-        .write_all(http_req.as_bytes())
-        .map_err(|e| DriverError::Protocol(format!("write mcp req: {e}")))?;
-    let mut http_reply = String::new();
-    stream
-        .read_to_string(&mut http_reply)
-        .map_err(|e| DriverError::Protocol(format!("read mcp resp: {e}")))?;
+    let http_reply = tokio::task::block_in_place(|| {
+        let mut s = TcpStream::connect(host_port)
+            .map_err(|e| DriverError::Protocol(format!("connect mcp {host_port}: {e}")))?;
+        let timeout = Some(std::time::Duration::from_secs(5));
+        s.set_read_timeout(timeout)
+            .map_err(|e| DriverError::Protocol(format!("set mcp read timeout: {e}")))?;
+        s.set_write_timeout(timeout)
+            .map_err(|e| DriverError::Protocol(format!("set mcp write timeout: {e}")))?;
+        s.write_all(http_req.as_bytes())
+            .map_err(|e| DriverError::Protocol(format!("write mcp req: {e}")))?;
+        let mut reply = String::new();
+        s.read_to_string(&mut reply)
+            .map_err(|e| DriverError::Protocol(format!("read mcp resp: {e}")))?;
+        Ok::<_, DriverError>(reply)
+    })?;
     if !http_reply.starts_with("HTTP/1.1 200") {
         return Err(DriverError::Protocol(format!("mcp non-200: {http_reply}")));
     }
@@ -368,6 +374,82 @@ async fn accepted_mcp_submission_rescues_turn_before_refused_tool_retry() -> Res
         .collect();
     assert_eq!(judge_turns.len(), 1);
     assert_eq!(judge_turns[0].outcome, TurnStatus::Completed);
+
+    h.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_blind_refused_tool_retry_omits_blind_only_tool_hints() -> Res<()> {
+    let review_attempts = Arc::new(AtomicUsize::new(0));
+    let seen_retry_prompt = Arc::new(Mutex::new(None::<String>));
+    let attempts_cl = Arc::clone(&review_attempts);
+    let prompt_cl = Arc::clone(&seen_retry_prompt);
+    let script = Script::default();
+
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| {
+            if req.lens == Some(VerifierLens::PlanReview) {
+                let n = attempts_cl.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Ok(refused_tool_outcome("edit: write_file src/lib.rs"));
+                }
+                *prompt_cl
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(req.prompt.clone());
+            }
+            respond(req, &script)
+        },
+        |_| {},
+    )
+    .await?;
+
+    let run = h
+        .engine
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "non-blind-refused-retry",
+                "tickets: rr4",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    assert_eq!(review_attempts.load(Ordering::SeqCst), 2);
+
+    let retry_prompt = seen_retry_prompt
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or("expected non-blind corrective retry prompt")?;
+    let (_, retry_section) = retry_prompt
+        .split_once("## Corrective retry: refused tool call")
+        .ok_or("missing corrective retry section")?;
+    let retry_section = retry_section
+        .split_once("\n# Reply\n")
+        .map_or(retry_section, |(body, _)| body);
+    assert!(
+        retry_section.contains("edit: write_file src/lib.rs"),
+        "{retry_section}"
+    );
+    for blind_only in [
+        "search_export",
+        "list_export_files",
+        "submit_blind_findings",
+    ] {
+        assert!(
+            !retry_section.contains(blind_only),
+            "non-blind retry must not reference blind-only tool `{blind_only}`:\n{retry_section}"
+        );
+    }
 
     h.engine.shutdown().await;
     Ok(())

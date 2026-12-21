@@ -436,18 +436,31 @@ fn refused_tool_retry_spec(spec: &TurnSpec, reason: &str) -> TurnSpec {
         .filter(|s| !s.is_empty())
         .unwrap_or(reason.trim());
     let mut retry = spec.clone();
-    let _ = write!(
-        retry.brief,
-        "\n\n## Corrective retry: refused tool call\n\
-         Your previous attempt aborted because a disallowed tool call was refused: \
-         `{refused_tools}`.\n\
-         Do NOT invoke shell commands, `bash`, or `run_command` (they are forbidden and \
-         immediately abort the turn).\n\
-         Inspect files and cross-file callers using only read-only tools (`read_file`/`Read`, \
-         `search_export`, `list_export_files`, `Glob`/`Grep`), and submit your verdict via \
-         `submit_blind_findings` or reply with the raw JSON object required by the reply \
-         contract.\n"
-    );
+    let is_blind = spec.blinded || spec.lens == Some(VerifierLens::BlindJudge);
+    if is_blind {
+        let _ = write!(
+            retry.brief,
+            "\n\n## Corrective retry: refused tool call\n\
+             Your previous attempt aborted because a disallowed tool call was refused: \
+             `{refused_tools}`.\n\
+             Do NOT invoke shell commands, `bash`, or `run_command` (they are forbidden and \
+             immediately abort the turn).\n\
+             Inspect files and cross-file callers using only read-only tools (`read_file`/`Read`, \
+             `search_export`, `list_export_files`, `Glob`/`Grep`), and submit your verdict via \
+             `submit_blind_findings` or reply with the raw JSON object required by the reply \
+             contract.\n"
+        );
+    } else {
+        let _ = write!(
+            retry.brief,
+            "\n\n## Corrective retry: refused tool call\n\
+             Your previous attempt aborted because a disallowed tool call was refused: \
+             `{refused_tools}`.\n\
+             Do NOT invoke disallowed tools (such as file edit/delete/move tools on a read-only \
+             turn); use only tools permitted for your role and submit the required reply \
+             contract.\n"
+        );
+    }
     retry
 }
 

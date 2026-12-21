@@ -277,6 +277,7 @@ fn walk_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut sorted: Vec<(bool, String, PathBuf, fs::FileType)> = Vec::new();
     for entry in entries.flatten() {
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else {
@@ -285,14 +286,19 @@ fn walk_dir(
         if is_skipped_name(name) {
             continue;
         }
-        let rel = if rel_prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        let entry_path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
+        };
+        sorted.push((ft.is_symlink(), name.to_owned(), entry.path(), ft));
+    }
+    // Walk real entries before symlinks and in sorted name order so duplicate canonical dirs
+    // resolve deterministically to the real directory path across filesystems.
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, name, entry_path, ft) in sorted {
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
         };
         if ft.is_symlink() {
             let Ok(canon) = fs::canonicalize(&entry_path) else {
