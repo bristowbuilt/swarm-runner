@@ -239,22 +239,35 @@ mod tests {
         let expected = bin.to_string_lossy().into_owned();
 
         let cases = [
-            (SandboxMode::Off, false, false, Some(expected.as_str())),
-            (SandboxMode::Off, false, true, Some(expected.as_str())),
-            (SandboxMode::Off, true, false, None),
-            (SandboxMode::Off, true, true, None),
-            (SandboxMode::Enforced, false, false, None),
-            (SandboxMode::Enforced, false, true, Some(expected.as_str())),
-            (SandboxMode::Enforced, true, false, None),
-            (SandboxMode::Enforced, true, true, None),
+            (SandboxMode::Off, false, false, true),
+            (SandboxMode::Off, false, true, true),
+            (SandboxMode::Off, true, false, false),
+            (SandboxMode::Off, true, true, false),
+            (SandboxMode::Enforced, false, false, false),
+            (SandboxMode::Enforced, false, true, true),
+            (SandboxMode::Enforced, true, false, false),
+            (SandboxMode::Enforced, true, true, false),
         ];
-        for (mode, preset, reachable, want) in cases {
+        for (mode, preset, reachable, want_present) in cases {
             let env = sccache_env_in_path_with_probe(&path_env, mode, preset, reachable);
-            assert_eq!(
-                env.get("RUSTC_WRAPPER").map(String::as_str),
-                want,
-                "mode={mode:?} preset={preset} reachable={reachable}"
-            );
+            let actual = env.get("RUSTC_WRAPPER").map(String::as_str);
+            if want_present {
+                assert!(
+                    actual.is_some_and(|got| {
+                        if cfg!(windows) {
+                            got.eq_ignore_ascii_case(&expected)
+                        } else {
+                            got == expected
+                        }
+                    }),
+                    "mode={mode:?} preset={preset} reachable={reachable} expected={expected} actual={actual:?}"
+                );
+            } else {
+                assert_eq!(
+                    actual, None,
+                    "mode={mode:?} preset={preset} reachable={reachable}"
+                );
+            }
         }
         Ok(())
     }
