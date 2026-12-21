@@ -106,20 +106,50 @@ pub fn finish_prompt(mut acc: TurnAccumulator, response: &Value, stderr: &str) -
     }
 }
 
+fn strip_run_prefix(title: &str) -> &str {
+    title.strip_prefix("run ").map_or(title, str::trim_start)
+}
+
+fn is_clean_tool_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b':'))
+}
+
+fn has_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\'
+            )
+    })
+}
+
 /// Whether a lowercased, trimmed tool title refers to a swarm / blind-findings MCP tool.
 fn is_blind_mcp_tool(title: &str) -> bool {
+    let title = strip_run_prefix(title);
     if let Some(rest) = title.strip_prefix("mcp tool ") {
         let rest = rest.trim_start();
-        return rest.starts_with("swarm/")
-            || rest.starts_with("swarm:")
-            || rest.starts_with("swarm__")
-            || rest == "submit_blind_findings"
-            || rest.starts_with("submit_blind_findings ");
+        if let Some(args) = rest.strip_prefix("submit_blind_findings ") {
+            return !has_shell_metachar(args);
+        }
+        return is_clean_tool_id(rest)
+            && (rest.strip_prefix("swarm/").is_some_and(|s| !s.is_empty())
+                || rest.strip_prefix("swarm:").is_some_and(|s| !s.is_empty())
+                || rest.strip_prefix("swarm__").is_some_and(|s| !s.is_empty())
+                || rest == "submit_blind_findings");
+    }
+    if !is_clean_tool_id(title) {
+        return false;
     }
     if let Some(rest) = title.strip_prefix("mcp__") {
-        return rest.starts_with("swarm__") || rest == "submit_blind_findings";
+        return rest.strip_prefix("swarm__").is_some_and(|s| !s.is_empty())
+            || rest == "submit_blind_findings";
     }
-    title.starts_with("mcp_swarm_")
+    title
+        .strip_prefix("mcp_swarm_")
+        .is_some_and(|s| !s.is_empty())
         || title == "submit_blind_findings"
         || title == "swarm/submit_blind_findings"
 }
@@ -135,9 +165,10 @@ pub fn tool_allowed(req: &TurnRequest, kind: Option<&str>, title: Option<&str>) 
     if req.blinded {
         return matches!(kind.as_str(), "read" | "search" | "think") || is_blind_mcp_tool(&title);
     }
+    let mcp_title = strip_run_prefix(&title);
     if matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
-        || title.starts_with("mcp tool ")
-        || title.starts_with("mcp__")
+        || mcp_title.starts_with("mcp tool ")
+        || mcp_title.starts_with("mcp__")
     {
         return true;
     }

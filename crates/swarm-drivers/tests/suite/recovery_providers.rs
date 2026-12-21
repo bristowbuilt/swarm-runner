@@ -120,6 +120,35 @@ fn throttle_heuristics_ignore_incidental_numbers() {
     ));
 }
 
+#[test]
+fn quota_error_ignores_field_names_and_matches_real_errors() {
+    for benign in [
+        "I1220 22:21:24.167248 26 server_oauth.go:385] applyAuthResult: email=user@example.com, authMethod=consumer, quotaProject=",
+        "quotaProject=my-project",
+        "quota_project=my-project",
+        "quota-project=my-project",
+        "quotaUser=alice",
+        "quota_user=alice",
+        "quota-user=alice",
+    ] {
+        assert!(!looks_like_quota_error(benign), "should ignore {benign:?}");
+    }
+    for quota in [
+        "RESOURCE_EXHAUSTED: check quota",
+        "429 RESOURCE_EXHAUSTED (check quota)",
+        "insufficient_quota",
+        "quota_exceeded",
+        "out of quota",
+        "Your credit balance is too low",
+        "You exceeded your current quota",
+        "Individual quota reached. Please upgrade.",
+        "diff followup quota 429",
+        "Claude AI usage limit reached",
+    ] {
+        assert!(looks_like_quota_error(quota), "should match {quota:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn provider_probe_reports_version_and_failures() -> R {
