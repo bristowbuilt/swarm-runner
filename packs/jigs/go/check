@@ -1,0 +1,403 @@
+#!/bin/sh
+# Go jig check [--mode fast|full] [--base <sha>] <dir>
+# Exit codes: 0 = pass, 1 = code/test/lint failure, 2 = missing tool or invalid args.
+set -u
+
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+unset SWARM_CHECK_REPORT_DIR
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+usage: check [--mode fast|full] [--base <sha>] <dir>
+
+Go jig commands (run in <dir>, requires go.mod):
+  fast: gofmt -l (all non-vendor, non-hidden .go files)
+        go build ./...
+        go vet ./...
+  fast --base <sha>: gofmt -l on .go files changed since <sha> (skips gofmt if only
+        manifests changed; skips entire run if no .go file or Go manifest/config changed),
+        then go build ./... and go vet ./...
+  full: gofmt -l (all non-vendor, non-hidden .go files)
+        go vet ./...
+        golangci-lint run ./... (only when .golangci.yml or .golangci.yaml exists; exit 2 if missing)
+        go test -count=1 -json ./...
+EOF
+      exit 0 ;;
+    --base)
+      if [ "$#" -lt 2 ]; then echo "usage: check [--mode fast|full] [--base <sha>] <dir>"; exit 2; fi
+      base="$2"; shift 2 ;;
+    --base=*) base="${1#--base=}"; shift ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then echo "usage: check [--mode fast|full] [--base <sha>] <dir>"; exit 2; fi
+      mode="$2"; shift 2 ;;
+    --mode=*) mode="${1#--mode=}"; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "go jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+if [ ! -d "$dir" ]; then
+  echo "go jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir_abs=$(cd "$dir" 2>/dev/null && pwd -P || printf '%s' "$dir")
+
+if [ ! -f "$dir/go.mod" ]; then
+  echo "go jig: missing go.mod in '$dir'"
+  exit 2
+fi
+
+missing=""
+for tool in go gofmt; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    missing="$missing $tool"
+  fi
+done
+if [ -n "$missing" ]; then
+  echo "go jig: missing required tool(s):$missing"
+  exit 2
+fi
+
+has_golangci_cfg=""
+if [ -f "$dir/.golangci.yml" ] || [ -f "$dir/.golangci.yaml" ]; then
+  has_golangci_cfg=1
+  if [ "$mode" = "full" ] && ! command -v golangci-lint >/dev/null 2>&1; then
+    echo "go jig: .golangci.yml/.golangci.yaml present but golangci-lint is not installed"
+    exit 2
+  fi
+fi
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "go jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+failed=""
+report=""
+report_nl="
+"
+
+append_report() {
+  if [ -n "$1" ]; then
+    report="${report}${1}${report_nl}"
+  fi
+}
+
+write_report() {
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
+  fi
+}
+
+record_stage_details() {
+  stage="$1"
+  body="$2"
+  append_report "stage:${stage}"
+  parsed=$(printf '%s\n' "$body" | awk -v root="$dir_abs/" '
+    { sub(/\r$/, "") }
+    {
+      l = $0
+      if (root != "/") {
+        while ((pos = index(l, root)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+        }
+      }
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l == "") next
+      if (!seen[l]++) {
+        if (n < 200) { print "detail:" l; n++ }
+        else trunc = 1
+      }
+    }
+    END { if (trunc) print "truncated:1" }
+  ')
+  append_report "$parsed"
+}
+
+print_go_test_summary() {
+  summary=$(printf '%s\n' "$1" | awk '
+    function json_str(line, key,    pat, p, i, ch, out, esc) {
+      pat = "\"" key "\":\""
+      p = index(line, pat)
+      if (p == 0) return ""
+      i = p + length(pat)
+      out = ""
+      esc = 0
+      while (i <= length(line)) {
+        ch = substr(line, i, 1)
+        if (esc) {
+          if (ch == "n") out = out "\n"
+          else if (ch == "r") out = out "\r"
+          else if (ch == "t") out = out "\t"
+          else out = out ch
+          esc = 0
+        } else if (ch == "\\") {
+          esc = 1
+        } else if (ch == "\"") {
+          return out
+        } else {
+          out = out ch
+        }
+        i++
+      }
+      return ""
+    }
+    { sub(/\r$/, "") }
+    /^\{.*\}$/ {
+      action = json_str($0, "Action")
+      if (action == "output" || action == "build-output") {
+        txt = json_str($0, "Output")
+        sub(/\n$/, "", txt)
+        if (txt != "" && !(txt ~ /^(=== RUN|--- PASS|\?[[:space:]])/)) print txt
+      }
+      next
+    }
+    $0 != "" { print }
+  ' | head -n 40)
+  if [ -n "$summary" ]; then
+    printf '%s\n' "$summary"
+  else
+    printf '%s\n' "$1" | tail -n 40
+  fi
+}
+
+record_go_test() {
+  parsed=$(printf '%s\n' "$1" | awk -v root="$dir_abs/" '
+    function json_str(line, key,    pat, p, i, ch, out, esc) {
+      pat = "\"" key "\":\""
+      p = index(line, pat)
+      if (p == 0) return ""
+      i = p + length(pat)
+      out = ""
+      esc = 0
+      while (i <= length(line)) {
+        ch = substr(line, i, 1)
+        if (esc) {
+          if (ch == "n") out = out "\n"
+          else if (ch == "r") out = out "\r"
+          else if (ch == "t") out = out "\t"
+          else out = out ch
+          esc = 0
+        } else if (ch == "\\") {
+          esc = 1
+        } else if (ch == "\"") {
+          return out
+        } else {
+          out = out ch
+        }
+        i++
+      }
+      return ""
+    }
+    function add_detail(raw,    nparts, j, l, pos) {
+      nparts = split(raw, dlines, "\n")
+      for (j = 1; j <= nparts; j++) {
+        l = dlines[j]
+        sub(/\r$/, "", l)
+        if (root != "/") {
+          while ((pos = index(l, root)) > 0) {
+            l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+          }
+        }
+        sub(/^[[:space:]]+/, "", l)
+        sub(/[[:space:]]+$/, "", l)
+        if (l != "" && !seen_d[l]++) {
+          if (d_n < 200) details[++d_n] = l
+          else d_trunc = 1
+        }
+      }
+    }
+    { sub(/\r$/, "") }
+    /^\{.*\}$/ {
+      action = json_str($0, "Action")
+      if (action == "build-fail") {
+        has_compile = 1
+        next
+      }
+      if (action == "build-output") {
+        add_detail(json_str($0, "Output"))
+        next
+      }
+      if (action == "output") {
+        out_txt = json_str($0, "Output")
+        if (out_txt ~ /\[build failed\]/ || out_txt ~ /\[setup failed\]/) {
+          has_compile = 1
+          add_detail(out_txt)
+        }
+        next
+      }
+      if (action == "fail") {
+        pkg = json_str($0, "Package")
+        tst = json_str($0, "Test")
+        fb = json_str($0, "FailedBuild")
+        if (fb != "") {
+          has_compile = 1
+          next
+        }
+        if (pkg == "") {
+          has_other = 1
+          next
+        }
+        if (tst != "") {
+          key = pkg "::" tst
+          if (seen_test[key]++) dup_test = 1
+          else {
+            tests[++test_n] = key
+            pkg_test_fails[pkg]++
+          }
+        } else {
+          if (!seen_fp[pkg]++) failed_pkgs[++fp_n] = pkg
+        }
+        next
+      }
+      next
+    }
+    {
+      if ($0 != "") {
+        if ($0 ~ /\[build failed\]/ || $0 ~ /\[setup failed\]/ || $0 ~ /^# /) {
+          has_compile = 1
+        }
+        add_detail($0)
+      }
+    }
+    END {
+      for (i = 1; i <= fp_n; i++) {
+        if (pkg_test_fails[failed_pkgs[i]] + 0 == 0) has_other = 1
+      }
+      if (has_compile == 0 && has_other == 0 && dup_test == 0 && test_n > 0 && fp_n > 0) {
+        print "stage:go:test"
+        for (i = 1; i <= test_n; i++) print "test:" tests[i]
+      } else if (has_compile) {
+        print "stage:go:test_compile"
+        for (i = 1; i <= d_n; i++) print "detail:" details[i]
+        if (d_trunc) print "truncated:1"
+      } else {
+        print "stage:go:test_unparsed"
+        print "unparsed:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
+
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+run_gofmt() {
+  label="$1"
+  shift
+  out=$(cd "$dir" && "$@" 2>&1 </dev/null)
+  rc=$?
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    echo "${label} failed:"
+    printf '%s\n' "$out" | head -n 30
+    record_stage_details "go:fmt" "$out"
+    failed=1
+  fi
+}
+
+if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+  manifest_changed=""
+  set --
+  while IFS= read -r f; do
+    case "$f" in
+      go.mod|*/go.mod|go.sum|*/go.sum|go.work|*/go.work|.golangci.yml|*/.golangci.yml|.golangci.yaml|*/.golangci.yaml)
+        manifest_changed=1 ;;
+      *.go)
+        case "$f" in
+          vendor/*|*/vendor/*|.*|*/.*) manifest_changed=1 ;;
+          *)
+            if [ -f "$dir/$f" ]; then
+              set -- "$@" "$f"
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done <<EOF
+$(changed_since_base)
+EOF
+  if [ "$#" -eq 0 ] && [ -z "$manifest_changed" ]; then
+    echo "go jig: no .go file or Go manifest changed since $base; skipping"
+    exit 0
+  fi
+  if [ "$#" -gt 0 ]; then
+    echo "+ gofmt -l ($# changed file(s))"
+    run_gofmt "gofmt -l" gofmt -l -- "$@"
+  fi
+else
+  echo "+ gofmt -l (all non-vendor .go files)"
+  run_gofmt "gofmt -l" find . \( -name '.*' ! -name '.' -o -name 'vendor' \) -prune -o -type f -name '*.go' -exec gofmt -l {} +
+fi
+
+if [ "$mode" = "fast" ]; then
+  echo "+ go build ./..."
+  if ! out=$(cd "$dir" && go build ./... 2>&1 </dev/null); then
+    echo "go build failed:"
+    printf '%s\n' "$out" | head -n 40
+    record_stage_details "go:build" "$out"
+    failed=1
+  fi
+
+  echo "+ go vet ./..."
+  if ! out=$(cd "$dir" && go vet ./... 2>&1 </dev/null); then
+    echo "go vet failed:"
+    printf '%s\n' "$out" | head -n 40
+    record_stage_details "go:vet" "$out"
+    failed=1
+  fi
+else
+  echo "+ go vet ./..."
+  if ! out=$(cd "$dir" && go vet ./... 2>&1 </dev/null); then
+    echo "go vet failed:"
+    printf '%s\n' "$out" | head -n 40
+    record_stage_details "go:vet" "$out"
+    failed=1
+  fi
+
+  if [ -n "$has_golangci_cfg" ]; then
+    echo "+ golangci-lint run ./..."
+    if ! out=$(cd "$dir" && golangci-lint run ./... 2>&1 </dev/null); then
+      echo "golangci-lint failed:"
+      printf '%s\n' "$out" | head -n 40
+      record_stage_details "go:golangci-lint" "$out"
+      failed=1
+    fi
+  fi
+
+  echo "+ go test -count=1 -json ./..."
+  if ! out=$(cd "$dir" && go test -count=1 -json ./... 2>&1 </dev/null); then
+    echo "go test failed:"
+    print_go_test_summary "$out"
+    record_go_test "$out"
+    failed=1
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  write_report
+  exit 1
+fi
+exit 0

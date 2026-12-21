@@ -128,6 +128,7 @@ const TOOLCHAIN_VARS: &[&str] = &[
     "PYENV_ROOT",
     "GOPATH",
     "GOMODCACHE",
+    "GOCACHE",
     "JAVA_HOME",
     "TLA2TOOLS_JAR",
     "PKG_CONFIG_PATH",

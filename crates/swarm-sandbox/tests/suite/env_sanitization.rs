@@ -117,3 +117,47 @@ fn declared_env_sanitizes_transient_t3_tmpdir_and_allows_cargo_parallelism_vars(
     assert_eq!(kept.get("TEMP").map(String::as_str), Some(durable));
     assert_eq!(kept.get("TMP").map(String::as_str), Some(durable));
 }
+
+#[test]
+fn declared_env_forwards_go_toolchain_vars_and_drops_unlisted() {
+    let host = BTreeMap::from([
+        (
+            "GOCACHE".to_owned(),
+            "/Users/dev/Library/Caches/go-build".to_owned(),
+        ),
+        ("GOPATH".to_owned(), "/Users/dev/go".to_owned()),
+        ("GOMODCACHE".to_owned(), "/Users/dev/go/pkg/mod".to_owned()),
+        ("UNLISTED_HOST_SECRET".to_owned(), "do-not-leak".to_owned()),
+        ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-test".to_owned()),
+    ]);
+    let cfg = EnvConfig::default();
+    let lookup = |k: &str| host.get(k).cloned();
+
+    for kind in [ChildEnvKind::Check, ChildEnvKind::Agent] {
+        let out = declared_env_from(kind, &cfg, &BTreeMap::new(), lookup, "/usr/bin");
+        assert_eq!(
+            out.get("GOCACHE").map(String::as_str),
+            Some("/Users/dev/Library/Caches/go-build"),
+            "{kind:?}"
+        );
+        assert_eq!(
+            out.get("GOPATH").map(String::as_str),
+            Some("/Users/dev/go"),
+            "{kind:?}"
+        );
+        assert_eq!(
+            out.get("GOMODCACHE").map(String::as_str),
+            Some("/Users/dev/go/pkg/mod"),
+            "{kind:?}"
+        );
+        assert!(
+            !out.contains_key("UNLISTED_HOST_SECRET"),
+            "{kind:?} must drop unlisted host variables"
+        );
+        assert_eq!(
+            out.contains_key("ANTHROPIC_API_KEY"),
+            kind == ChildEnvKind::Agent,
+            "{kind:?} agent auth isolation"
+        );
+    }
+}

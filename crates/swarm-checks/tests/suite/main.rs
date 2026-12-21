@@ -1,6 +1,8 @@
 //! Real temp-repo, temp-script integration tests for `swarm-checks`.
 
 #[cfg(unix)]
+mod baseline_go_jig;
+#[cfg(unix)]
 mod baseline_jigs;
 mod cache;
 mod common;

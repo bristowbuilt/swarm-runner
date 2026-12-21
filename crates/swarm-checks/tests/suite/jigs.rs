@@ -13,21 +13,25 @@ use crate::common::{Repo, TestResult};
 #[test]
 fn all_builtin_jigs_and_visual_runner_are_embedded() -> TestResult {
     let ids = JigRegistry::builtin_ids();
-    assert_eq!(
-        ids,
-        [
-            "rust",
-            "typescript",
-            "python",
-            "swift",
-            "openapi",
-            "sql-migrations"
-        ]
-    );
+    let want = [
+        "rust",
+        "typescript",
+        "go",
+        "python",
+        "swift",
+        "openapi",
+        "sql-migrations",
+    ];
+    assert_eq!(ids, want);
     for id in ids {
         let jig = JigRegistry::builtin(id).ok_or("missing builtin")?;
         assert_eq!(jig.source, JigSource::BuiltIn);
         assert!(jig.check_script.starts_with("#!/bin/sh"), "{id}");
+        assert_eq!(
+            jig.emits_structured_report(),
+            !matches!(id, "openapi" | "sql-migrations"),
+            "{id}"
+        );
         assert!(
             jig.prompt_hints.is_some_and(|h| !h.trim().is_empty()),
             "{id}"
@@ -40,35 +44,34 @@ fn all_builtin_jigs_and_visual_runner_are_embedded() -> TestResult {
 
 #[test]
 fn markers_select_jigs() {
-    let files: Vec<String> = [
-        "Cargo.toml",
-        "web/package.json",
-        "pyproject.toml",
-        "Package.swift",
-        "openapi.yaml",
-        "migrations/001_init.sql",
-    ]
-    .map(str::to_owned)
-    .to_vec();
+    let d = |xs: &[&str]| detect_jigs(&xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
     assert_eq!(
-        detect_jigs(&files),
+        d(&[
+            "Cargo.toml",
+            "web/package.json",
+            "pyproject.toml",
+            "Package.swift",
+            "openapi.yaml",
+            "migrations/001_init.sql",
+        ]),
         ["rust", "python", "swift", "openapi", "sql-migrations"]
     );
-    assert_eq!(detect_jigs(&["README.md".to_owned()]).len(), 0);
-    // A bare `.py` tree (no packaging marker) is still Python.
-    let bare = ["README.md", "src/buggy_counter.py"].map(str::to_owned);
-    assert_eq!(detect_jigs(&bare), ["python"]);
-    // Python helper scripts in a Rust repo do not add the Python jig.
-    let rust = ["Cargo.toml", "scripts/check_v2_limits.py"].map(str::to_owned);
-    assert_eq!(detect_jigs(&rust), ["rust"]);
-    // Swift jig auto-detects only when Package.swift or ios/Package.swift is present.
-    assert_eq!(detect_jigs(&["Package.swift".to_owned()]), ["swift"]);
-    let multilang_pkg = ["Cargo.toml", "ios/Package.swift"].map(str::to_owned);
-    assert_eq!(detect_jigs(&multilang_pkg), ["rust", "swift"]);
-    let rust_xcode = ["Cargo.toml", "ios/SmokeApp.xcodeproj/project.pbxproj"].map(str::to_owned);
-    assert_eq!(detect_jigs(&rust_xcode), ["rust"]);
-    let ts_xcode = ["package.json", "ios/App.xcodeproj/project.pbxproj"].map(str::to_owned);
-    assert_eq!(detect_jigs(&ts_xcode), ["typescript"]);
+    assert_eq!(d(&["README.md"]).len(), 0);
+    assert_eq!(d(&["README.md", "src/buggy_counter.py"]), ["python"]);
+    assert_eq!(d(&["Cargo.toml", "scripts/check_v2_limits.py"]), ["rust"]);
+    assert_eq!(d(&["Package.swift"]), ["swift"]);
+    assert_eq!(d(&["Cargo.toml", "ios/Package.swift"]), ["rust", "swift"]);
+    assert_eq!(
+        d(&["Cargo.toml", "ios/SmokeApp.xcodeproj/project.pbxproj"]),
+        ["rust"]
+    );
+    assert_eq!(
+        d(&["package.json", "ios/App.xcodeproj/project.pbxproj"]),
+        ["typescript"]
+    );
+    assert_eq!(d(&["go.mod"]), ["go"]);
+    assert_eq!(d(&["go.mod", "scripts/helper.py"]), ["go"]);
+    assert_eq!(d(&["go.mod", "pyproject.toml"]), ["go", "python"]);
 }
 
 #[tokio::test]
@@ -349,66 +352,52 @@ fn path_without(
 #[cfg(unix)]
 #[tokio::test]
 async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
-    for (id, want) in [
-        ("openapi", false),
-        ("sql-migrations", false),
-        ("rust", true),
-    ] {
-        assert_eq!(
-            JigRegistry::builtin(id)
-                .ok_or(id)?
-                .emits_structured_report(),
-            want
-        );
-    }
-
-    let (miss, pass) = (CheckStatus::MissingTool, CheckStatus::Passed);
-    for (jig_id, files, excluded, want) in [
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, CheckStatus);
+    let (miss, pass, gl) = (
+        CheckStatus::MissingTool,
+        CheckStatus::Passed,
+        "golangci-lint",
+    );
+    let gm = ("go.mod", "module ex\n\ngo 1.22\n");
+    let pa = ("a.py", "X = 1\n");
+    let ut = (
+        "tests/test_u.py",
+        "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+    );
+    let sw_pkg = (
+        "Package.swift",
+        "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"S\", targets: [.target(name: \"S\")])\n",
+    );
+    let sw_src = ("Sources/S/S.swift", "public let x = 1\n");
+    let cases: [Case<'_>; 11] = [
         (
             "python",
-            vec![
-                ("pyproject.toml", "[tool.pytest.ini_options]\n"),
-                ("a.py", "X = 1\n"),
-            ],
+            &[("pyproject.toml", "[tool.pytest.ini_options]\n"), pa],
             "pytest",
             miss,
         ),
         (
             "python",
-            vec![("tests/test_a.py", "def test_x(): assert 1 == 2\n")],
+            &[("tests/test_a.py", "def test_x(): assert 1 == 2\n")],
             "pytest",
             miss,
         ),
         (
             "python",
-            vec![
-                (
-                    "tests/test_u.py",
-                    "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
-                ),
-                ("tests/test_p.py", "import pytest\n"),
-            ],
+            &[ut, ("tests/test_p.py", "import pytest\n")],
             "pytest",
             miss,
         ),
+        ("python", &[ut], "pytest", pass),
         (
             "python",
-            vec![(
-                "tests/test_u.py",
-                "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
-            )],
-            "pytest",
-            pass,
-        ),
-        (
-            "python",
-            vec![("pyproject.toml", "[tool.ruff]\n"), ("a.py", "X = 1\n")],
+            &[("pyproject.toml", "[tool.ruff]\n"), pa],
             "ruff",
             miss,
         ),
         (
             "typescript",
-            vec![
+            &[
                 ("package.json", r#"{"name":"x"}"#),
                 ("tsconfig.json", "{}"),
                 ("a.ts", "export const x = 1;\n"),
@@ -418,18 +407,16 @@ async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
         ),
         (
             "swift",
-            vec![
-                (
-                    "Package.swift",
-                    "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"S\", targets: [.target(name: \"S\")])\n",
-                ),
-                ("Sources/S/S.swift", "public let x = 1\n"),
-                (".swiftlint.yml", "disabled_rules: []\n"),
-            ],
+            &[sw_pkg, sw_src, (".swiftlint.yml", "disabled_rules: []\n")],
             "swiftlint",
             miss,
         ),
-    ] {
+        ("go", &[gm], "go", miss),
+        ("go", &[("README.md", "hi\n")], gl, miss),
+        ("go", &[gm, (".golangci.yml", "")], gl, miss),
+        ("go", &[gm, (".golangci.yaml", "")], gl, miss),
+    ];
+    for (jig_id, files, excluded, want) in cases {
         let r = Repo::new()?;
         for (p, c) in files {
             r.write(p, c)?;
@@ -441,6 +428,72 @@ async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
             .run(JigMode::Full, &r.ctx(&base, &base).await?, None, &env)
             .await?;
         assert_eq!(out.status, want, "{jig_id}/{excluded}: {out:?}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn go_jig_script_modes_and_report_parsing() -> TestResult {
+    let r = Repo::new()?;
+    r.write("go.mod", "module example.com/m\n\ngo 1.22\n")?;
+    r.write("m.go", "package m\n")?;
+    let base = r.commit("go base")?;
+    let jigs = JigRegistry::load_at_base(&r.path, &base, &["go".to_owned()]).await?;
+    let sc = r.scratch();
+    let fm = "[ \"${STUB_MODE:-}\" = fmt ] && echo m.go; exit 0";
+    let gs = "[ -n \"${SWARM_CHECK_REPORT_DIR:-}\" ] && exit 9; [ \"$1\" != test ] && exit 0\n\
+        case \"${STUB_MODE:-}\" in\n\
+        notest) echo '{\"Action\":\"skip\",\"Package\":\"example.com/m\"}'; exit 0 ;;\n\
+        fail) printf '%s\\n' '{\"Action\":\"fail\",\"Package\":\"example.com/m\",\"Test\":\"TestFail\"}' '{\"Action\":\"fail\",\"Package\":\"example.com/m\"}'; exit 1 ;;\n\
+        compile) printf '%s\\n' '# example.com/m [example.com/m.test]' 'm_test.go:3: undefined: x' '{\"Action\":\"fail\",\"Package\":\"example.com/m\"}'; exit 1 ;;\n\
+        panic) echo '{\"Action\":\"fail\",\"Package\":\"example.com/m\"}'; exit 1 ;;\n\
+        esac; exit 0";
+    crate::common::script(sc, "bin/gofmt", fm)?;
+    crate::common::script(sc, "bin/go", gs)?;
+    let pt = format!(
+        "{}:{}",
+        sc.join("bin").display(),
+        swarm_sandbox::platform::login_shell_path()
+    );
+    let (rp, bs, jg, pt) = (&r, &base, &jigs, &pt);
+    let go = |md, hd: swarm_core::ids::CommitSha, tag: &str| {
+        let en = BTreeMap::from([
+            ("PATH".into(), pt.clone()),
+            ("STUB_MODE".into(), tag.into()),
+        ]);
+        async move { crate::common::Res::Ok(jg.run(md, &rp.ctx(bs, &hd).await?, Some(bs), &en).await?) }
+    };
+    assert_eq!(
+        go(JigMode::Full, bs.clone(), "notest").await?.status,
+        CheckStatus::Passed
+    );
+    r.write("README.md", "docs\n")?;
+    let out = go(JigMode::Fast, r.commit("doc")?, "notest").await?;
+    assert_eq!(out.status, CheckStatus::Passed);
+    assert!(
+        out.output_excerpt
+            .as_deref()
+            .is_some_and(|x| x.contains("skipping"))
+    );
+    r.write("m.go", "package m\n// edit\n")?;
+    let sig = go(JigMode::Fast, r.commit("fmt")?, "fmt")
+        .await?
+        .failure_signature
+        .ok_or("fmt")?;
+    assert_eq!(sig.failed_stages, ["go:fmt"]);
+    for (tag, stage, tests, unparsed) in [
+        ("fail", "go:test", &["example.com/m::TestFail"][..], false),
+        ("compile", "go:test_compile", &[][..], false),
+        ("panic", "go:test_unparsed", &[][..], true),
+    ] {
+        let sig = go(JigMode::Full, bs.clone(), tag)
+            .await?
+            .failure_signature
+            .ok_or(stage)?;
+        assert_eq!(sig.failed_stages, [stage], "{sig:?}");
+        assert_eq!(sig.failed_tests, tests, "{sig:?}");
+        assert_eq!(sig.unparsed, unparsed, "{sig:?}");
     }
     Ok(())
 }

@@ -288,7 +288,7 @@ swarm-runner run --repo . --goal "..." --rigour standard \
   --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
 ```
 
-Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
+Built-in jigs (`rust`, `typescript`, `go`, `python`, `swift`, `openapi`, `sql-migrations`) live in
 [`packs/jigs/`](packs/jigs) and are compiled into the binary. A repo can add or override jigs
 in `.swarm/jigs/<id>/check`. Repo jigs (`.swarm/jigs/`), `.swarm/rules/*.md` and `.swarm.toml`
 are always read from `<base_sha>`, script files directly referenced in `[checks]` argv at

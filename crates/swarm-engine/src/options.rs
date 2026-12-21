@@ -103,6 +103,7 @@ const PYTHON_TESTS: &str = "if python3 -c \"import pytest\" 2>/dev/null; then ex
 
 const RUST_TESTS: [&str; 5] = ["cargo", "test", "--quiet", "--color", "never"];
 const NPM_TESTS: [&str; 3] = ["npm", "test", "--silent"];
+const GO_TESTS: [&str; 5] = ["go", "test", "-count=1", "-v", "./..."];
 
 fn argv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
@@ -143,13 +144,14 @@ pub(crate) fn default_test_command(jig_ids: &[String], worktree: &Path) -> Optio
         "python" => Some(argv(&["sh", "-c", PYTHON_TESTS])),
         "typescript" => Some(argv(&NPM_TESTS)),
         "swift" => Some(swift_test_command(worktree)),
+        "go" => Some(argv(&GO_TESTS)),
         _ => None,
     })
 }
 
 /// The spec test commands for `paths` (one per language, in first-seen order): `.rs` cargo,
-/// `.swift` `swift test`, `.py` pytest/unittest, `.ts`/`.tsx`/`.js`/`.jsx` npm. An
-/// `explicit_override` (the owner's `spec_test_command`) always wins; paths in no known
+/// `.swift` `swift test`, `.py` pytest/unittest, `.ts`/`.tsx`/`.js`/`.jsx` npm, `.go` `go test`.
+/// An `explicit_override` (the owner's `spec_test_command`) always wins; paths in no known
 /// language fall back to `fallback` (the jig-implied command).
 pub(crate) fn spec_test_commands_for_paths(
     worktree: &Path,
@@ -166,6 +168,7 @@ pub(crate) fn spec_test_commands_for_paths(
                 "swift" => swift_test_command(worktree),
                 "py" => argv(&["sh", "-c", PYTHON_TESTS]),
                 "ts" | "tsx" | "js" | "jsx" => argv(&NPM_TESTS),
+                "go" => argv(&GO_TESTS),
                 _ => continue,
             };
             if !cmds.contains(&cmd) {
@@ -245,6 +248,79 @@ mod tests {
         assert_eq!(forced, vec![explicit]);
         assert!(spec_test_commands_for_paths(root, &paths, Some(&[]), None).is_err());
         assert!(spec_test_commands_for_paths(root, &[], None, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn default_test_command_routes_go_jig() -> Result<(), EngineError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let go_cmd = v(&["go", "test", "-count=1", "-v", "./..."]);
+
+        assert_eq!(
+            default_test_command(&v(&["go"]), root),
+            Some(go_cmd.clone())
+        );
+        assert_eq!(
+            default_test_command(&v(&["unknown", "go"]), root),
+            Some(go_cmd)
+        );
+        assert_eq!(default_test_command(&v(&["unknown"]), root), None);
+        Ok(())
+    }
+
+    #[test]
+    fn spec_test_commands_for_paths_routes_go_files() -> Result<(), EngineError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cargo = v(&["cargo", "test", "--quiet", "--color", "never"]);
+        let go_cmd = v(&["go", "test", "-count=1", "-v", "./..."]);
+        let fallback = v(&["make", "test"]);
+
+        // Single and repeated `.go` paths map to `go test` and deduplicate.
+        let single =
+            spec_test_commands_for_paths(root, &v(&["pkg/foo_test.go"]), None, Some(&fallback))?;
+        assert_eq!(single, vec![go_cmd.clone()]);
+
+        let deduped = spec_test_commands_for_paths(
+            root,
+            &v(&["pkg/a_test.go", "cmd/b_test.go", "internal/c.go"]),
+            None,
+            Some(&fallback),
+        )?;
+        assert_eq!(deduped, vec![go_cmd.clone()]);
+
+        // Preserves first-seen multi-language order (e.g. `.rs` + `.go` and `.go` + `.rs`).
+        let rs_then_go = spec_test_commands_for_paths(
+            root,
+            &v(&["tests/a.rs", "pkg/a_test.go", "tests/b.rs", "pkg/b_test.go"]),
+            None,
+            Some(&fallback),
+        )?;
+        assert_eq!(rs_then_go, vec![cargo.clone(), go_cmd.clone()]);
+
+        let go_then_rs = spec_test_commands_for_paths(
+            root,
+            &v(&["pkg/a_test.go", "tests/a.rs"]),
+            None,
+            Some(&fallback),
+        )?;
+        assert_eq!(go_then_rs, vec![go_cmd.clone(), cargo]);
+
+        // Explicit override always wins over `.go` paths and fallback.
+        let explicit = v(&["go", "test", "./pkg/..."]);
+        let forced = spec_test_commands_for_paths(
+            root,
+            &v(&["pkg/a_test.go"]),
+            Some(&explicit),
+            Some(&fallback),
+        )?;
+        assert_eq!(forced, vec![explicit]);
+
+        // Empty explicit override without fallback fails cleanly.
+        assert!(
+            spec_test_commands_for_paths(root, &v(&["pkg/a_test.go"]), Some(&[]), None).is_err()
+        );
         Ok(())
     }
 }

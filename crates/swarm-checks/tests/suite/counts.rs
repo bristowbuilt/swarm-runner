@@ -117,3 +117,82 @@ fn swift_build_errors_are_not_test_failures() {
     assert!(!has_build_error(logged_diag));
     assert_eq!(parse_test_counts("Building for debugging...\n"), None);
 }
+
+#[test]
+fn go_test_verbose_counts_pass_and_fail_excluding_skip_across_packages_and_subtests() {
+    let out = "\
+=== RUN   TestAdd
+--- PASS: TestAdd (0.00s)
+=== RUN   TestMath
+=== RUN   TestMath/add
+=== RUN   TestMath/sub
+=== RUN   TestMath/skip
+    math_test.go:18: skipped on macOS
+--- FAIL: TestMath (0.00s)
+    --- PASS: TestMath/add (0.00s)
+    --- FAIL: TestMath/sub (0.00s)
+    --- SKIP: TestMath/skip (0.00s)
+FAIL
+FAIL\texample.com/pkg1\t0.003s
+=== RUN   TestClient
+--- PASS: TestClient (0.01s)
+=== RUN   TestSkippedTop
+    client_test.go:9: skipped
+--- SKIP: TestSkippedTop (0.00s)
+PASS
+ok  \texample.com/pkg2\t0.012s
+";
+    // 3 PASS (TestAdd, TestMath/add, TestClient) + 2 FAIL (TestMath, TestMath/sub); 2 SKIP excluded.
+    assert_eq!(parse_test_counts(out), Some(counts(5, 2)));
+    // Only skipped tests: nothing ran to pass or fail.
+    let only_skip = "=== RUN   TestOnlySkip\n--- SKIP: TestOnlySkip (0.00s)\nPASS\n";
+    assert_eq!(parse_test_counts(only_skip), None);
+}
+
+#[test]
+fn go_test_json_counts_test_events_and_ignores_package_skip_and_output_events() {
+    let out = concat!(
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"start\",\"Package\":\"example.com/a\"}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"run\",\"Package\":\"example.com/a\",\"Test\":\"TestOne\"}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"output\",\"Package\":\"example.com/a\",\"Test\":\"TestOne\",\"Output\":\"--- PASS: TestOne (0.00s)\\n\"}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"pass\",\"Package\":\"example.com/a\",\"Test\":\"TestOne\",\"Elapsed\":0}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"run\",\"Package\":\"example.com/a\",\"Test\":\"TestTwo\"}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"output\",\"Package\":\"example.com/a\",\"Test\":\"TestTwo\",\"Output\":\"--- FAIL: TestTwo (0.00s)\\n\"}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"fail\",\"Package\":\"example.com/a\",\"Test\":\"TestTwo\",\"Elapsed\":0}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"skip\",\"Package\":\"example.com/a\",\"Test\":\"TestThree\",\"Elapsed\":0}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"fail\",\"Package\":\"example.com/a\",\"Elapsed\":0.01}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"pass\",\"Package\":\"example.com/b\",\"Test\":\"TestB\",\"Elapsed\":0}\n",
+        "{\"Time\":\"2026-12-21T10:00:00Z\",\"Action\":\"pass\",\"Package\":\"example.com/b\",\"Elapsed\":0.01}\n",
+    );
+    // 2 test passes (TestOne, TestB) + 1 test fail (TestTwo); package-level pass/fail, skip, and output ignored.
+    assert_eq!(parse_test_counts(out), Some(counts(3, 1)));
+    // Package-only events without a "Test" field return None.
+    let pkg_only = "{\"Action\":\"pass\",\"Package\":\"example.com/empty\",\"Elapsed\":0.01}\n\
+                    {\"Action\":\"fail\",\"Package\":\"example.com/broken\",\"Elapsed\":0.01}\n";
+    assert_eq!(parse_test_counts(pkg_only), None);
+}
+
+#[test]
+fn go_build_error_markers_detected_and_normal_output_not_flagged() {
+    let build_failed = "# example.com/pkg [example.com/pkg.test]\n\
+                        ./pkg.go:10:2: undefined: missingFunc\n\
+                        FAIL\texample.com/pkg [build failed]\n";
+    assert!(has_build_error(build_failed));
+    assert_eq!(parse_test_counts(build_failed), None);
+
+    let json_build_fail = "{\"ImportPath\":\"example.com/pkg\",\"Action\":\"build-output\",\"Output\":\"# example.com/pkg\\n\"}\n\
+                           {\"ImportPath\":\"example.com/pkg\",\"Action\":\"build-fail\"}\n";
+    assert!(has_build_error(json_build_fail));
+    assert_eq!(parse_test_counts(json_build_fail), None);
+
+    let passing =
+        "=== RUN   TestOk\n--- PASS: TestOk (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n";
+    assert!(!has_build_error(passing));
+
+    let assertion_fail = "=== RUN   TestEq\n    eq_test.go:8: got 1, want 2\n--- FAIL: TestEq (0.00s)\nFAIL\nFAIL\texample.com/pkg\t0.002s\n";
+    assert!(!has_build_error(assertion_fail));
+
+    let json_assertion_fail = "{\"Action\":\"fail\",\"Package\":\"example.com/pkg\",\"Test\":\"TestEq\",\"Elapsed\":0}\n\
+                               {\"Action\":\"fail\",\"Package\":\"example.com/pkg\",\"Elapsed\":0.01}\n";
+    assert!(!has_build_error(json_assertion_fail));
+}
