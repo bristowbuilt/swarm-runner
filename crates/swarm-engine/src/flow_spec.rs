@@ -160,8 +160,8 @@ fn find_spec(ctx: &RunCtx, spec_id: &SpecId) -> Result<SpecRecord, EngineError> 
         .ok_or_else(|| EngineError::NotFound(format!("spec '{spec_id}'")))
 }
 
-/// `RunRedTestCheck`: anti-hollow + must-fail evidence in the spec author's worktree, and its
-/// step record. A run that could not run cleanly (an environment status) stops there: the
+/// `RunRedTestCheck`: lint, anti-hollow + must-fail evidence in the spec author's worktree, and
+/// its step record. A run that could not run cleanly (an environment status) stops there: the
 /// scheduler pauses on it and keeps the draft, and the author is not told it failed.
 pub(crate) async fn red_test(
     ctx: &Arc<RunCtx>,
@@ -176,6 +176,26 @@ pub(crate) async fn red_test(
             let check = ctx.check_ctx(&worktree, commit).await?;
             let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
             let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
+            let since = ctx.ticket(ticket_id)?.base_sha.or(ctx.snap().run_root_head);
+            let since = since.as_ref().unwrap_or(&ctx.base_sha);
+            let style = ctx
+                .checks
+                .spec_style_failure(&check, since, &spec.test_paths);
+            if let Some(lint) = style.await? {
+                runs.push(RedTestEvidence {
+                    compiled: false,
+                    total_tests: 0,
+                    failed_tests: 0,
+                    non_hollow: true,
+                    detail: format!(
+                        "fix the style errors before these tests are locked: {}\n{}",
+                        lint.summary,
+                        lint.output_excerpt.as_deref().unwrap_or("")
+                    ),
+                });
+                outcomes.push(lint);
+                return Ok((check, commands, runs, outcomes));
+            }
             for cmd in &commands {
                 let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
                 let broken = outcome.status.fault() == Some(Fault::Environment);

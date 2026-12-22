@@ -11,6 +11,8 @@ mod check_ctx;
 mod context;
 mod controls;
 mod coordinator;
+#[cfg(test)]
+mod coordinator_tests;
 mod council;
 mod council_audit_brief;
 mod council_brief;

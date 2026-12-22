@@ -15,6 +15,8 @@ builds the code, so the tests are the whole contract.
 - They must fail **now** (red) for the right reason: the feature is missing, not a typo.
 - Every file in `test_paths` is hash-locked read-only once spec review passes: the builder
   can never edit it, so the tests must be satisfiable by code written in other files.
+- They must pass the repo's formatter and linter now: a style error locked in here blocks the
+  builder. Sort the import of a module that does not exist yet as the project's own.
 - Keep them minimal: the fewest tests that pin the goal down, including the important edge
   case. List anything deliberately out of scope as a non-goal.
 

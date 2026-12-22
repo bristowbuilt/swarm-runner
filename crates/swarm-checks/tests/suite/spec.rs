@@ -43,8 +43,8 @@ async fn verify_red_test(
     let runner = runner().map_err(|e| CheckError::InvalidInput(e.to_string()))?;
     runner.verify_red_test(&ctx, spec, cmd).await
 }
-const TEST_PATH: &str = "tests/red.rs";
-const RED_TEST: &str = "#[test]\nfn adds() {\n    assert_eq!(red::add(1, 2), 3);\n}\n";
+pub(crate) const TEST_PATH: &str = "tests/red.rs";
+pub(crate) const RED_TEST: &str = "#[test]\nfn adds() {\n    assert_eq!(red::add(1, 2), 3);\n}\n";
 const HOLLOW_TEST: &str = "#[test]\nfn adds() {\n    assert_eq!(2, 2);\n}\n";
 
 fn draft(commit: &CommitSha) -> Res<SpecRecord> {

@@ -20,6 +20,7 @@ pub(crate) fn commands_for(ctx: &CheckContext, mode: JigMode) -> &[Vec<String>] 
     match mode {
         JigMode::Fast => &ctx.effective_config.checks.fast,
         JigMode::Full => &ctx.effective_config.checks.full,
+        JigMode::Lint => &[],
     }
 }
 

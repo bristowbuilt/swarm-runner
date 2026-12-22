@@ -66,7 +66,8 @@ You get one exception (review rounds exceeded, spec dispute, merge conflict esca
 expansion, final check failed). Pick exactly one action:
 - `retry_ticket {ticket_id}` – restart an in-progress ticket from a clean build.
 - `respec_ticket {ticket_id, reason}` – (`formal` rigour only) supersede a defective or
-  unsatisfiable locked spec and send the ticket back to `@spec-author` (resets the ticket
+  unsatisfiable locked spec (including a lint or type error in its tests, which the builder
+  may not edit; quote the error in `reason`) and send the ticket back to `@spec-author` (resets the ticket
   worktree to the prior spec commit; builder code is discarded).
 - `expand_ticket_fence {ticket_id, add_paths, reason}` – add 1–5 bounded, justified
   repo-relative paths to an active `building` / `spec_authoring` ticket's `owned_paths`

@@ -48,10 +48,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+lint_only=""
 case "$mode" in
   fast|full) ;;
+  lint) mode=fast; lint_only=1 ;; # only the swiftlint step of fast
   *)
-    echo "swift jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    echo "swift jig: invalid --mode '$mode' (expected 'fast', 'full' or 'lint')"
     exit 2
     ;;
 esac
@@ -295,7 +297,7 @@ fi
 
 # When XcodeGen (`project.yml`) and at least one `*.xcodeproj/project.pbxproj` exist under
 # `$pkg_dir`, every `.swift` file outside `Sources/`, `Tests/` and `.build/` must be registered.
-if [ -f "$pkg_dir/project.yml" ]; then
+if [ -z "$lint_only" ] && [ -f "$pkg_dir/project.yml" ]; then
   if ! xg_out=$(
     set --
     for pbx in "$pkg_dir"/*.xcodeproj/project.pbxproj; do
@@ -362,6 +364,12 @@ if [ -f "$dir/.swiftlint.yml" ] || [ -f "$dir/.swiftlint.yaml" ]; then
       failed=1
     fi
   fi
+fi
+
+if [ -n "$lint_only" ]; then
+  [ -z "$failed" ] && exit 0
+  write_report
+  exit 1
 fi
 
 # Isolate SwiftPM scratch/config/security state outside the package directory.
