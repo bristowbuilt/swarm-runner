@@ -32,8 +32,7 @@ use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
-use crate::turn_attempt::{minutes, rescue_accepted_submission, usd_to_micros};
-use crate::verdict_salvage::try_salvage_verifier_outcome;
+use crate::turn_attempt::{delivery_correction, minutes, usd_to_micros};
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -99,10 +98,19 @@ impl RunCtx {
     /// Runs `spec` to completion. `Ok(None)` means the turn produced nothing to act on: the
     /// run ended, or the turn failed and was reported to the scheduler (`TurnFailed`).
     pub(crate) async fn run_turn(&self, spec: &TurnSpec) -> Result<Option<TurnReply>, EngineError> {
+        self.run_turn_with_correction(spec, &mut false).await
+    }
+
+    pub(crate) async fn run_turn_with_correction(
+        &self,
+        spec: &TurnSpec,
+        corrected: &mut bool,
+    ) -> Result<Option<TurnReply>, EngineError> {
         let member_lock = self.member_lock(&spec.member);
         let _serialized = member_lock.lock().await;
         let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
+        let mut retry_spec = None;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
             if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
@@ -122,24 +130,14 @@ impl RunCtx {
                 .await?;
             let attempt_start = Instant::now();
             let activity_guard = self.member_activity.start_turn(&spec.member);
-            let mut result = self.attempt(spec, cur_record, cur_choice).await;
+            let attempt_spec = retry_spec.as_deref().unwrap_or(spec);
+            let mut result = self.attempt(attempt_spec, cur_record, cur_choice).await;
             drop(activity_guard);
             self.member_activity.apply_to_record(cur_record);
             let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
-            if mcp_submission.is_some() {
-                rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
-            } else if let Some(salvaged) =
-                try_salvage_verifier_outcome(spec.role, spec.lens, &mut result, elapsed_ms)
-            {
-                tracing::warn!(
-                    run = %self.run_id,
-                    member = %spec.member,
-                    tag = salvaged.tag,
-                    note = %salvaged.note,
-                    "salvaged verifier verdict after stall/timeout"
-                );
-            }
+            self.rescue_or_salvage(spec, &mut result, mcp_submission.is_some(), elapsed_ms);
+            let correction = delivery_correction(spec, &mut result, mcp_submission.is_some());
             let usage = normalize_attempt_usage(&mut result, elapsed_ms);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
@@ -159,6 +157,15 @@ impl RunCtx {
                     step,
                 }));
             };
+            if let Some(next) = correction {
+                if *corrected {
+                    self.report_turn_failure(spec, cur_record, step, &result);
+                    return Ok(None);
+                }
+                *corrected = true;
+                retry_spec = Some(next);
+                continue;
+            }
             let decision = match self.shared.opts.recovery.decide(class, attempts) {
                 RecoveryDecision::FailOver if !self.config.auto_failover => {
                     RecoveryDecision::Escalate

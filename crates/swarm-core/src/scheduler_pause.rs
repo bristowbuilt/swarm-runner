@@ -161,6 +161,12 @@ pub(crate) fn handle_turn_failed(
         "hit its provider's billing/quota limit"
     } else {
         match status {
+            TurnStatus::Failed(reason) if crate::ports::is_refused_tool_error(reason) => {
+                "returned no output after a tool request was denied"
+            }
+            TurnStatus::Failed(reason) if reason == crate::ports::EMPTY_RESPONSE_ERROR => {
+                "returned no text or MCP submission"
+            }
             TurnStatus::TimedOut => "ran past its time limit",
             TurnStatus::Stalled => STALL_TITLE_MARKER,
             _ => "stopped with an error (crash, broken connection or failed start)",

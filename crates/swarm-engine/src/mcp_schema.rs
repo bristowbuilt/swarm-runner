@@ -4,6 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::error::EngineError;
+use crate::mcp_export_search::{LIST_EXPORT_FILES, SEARCH_EXPORT};
 use crate::mcp_tools::{EXPAND_TICKET_FENCE, SUBMIT_SPEC_BRIEF};
 use crate::prompts::{
     SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN,
@@ -137,6 +138,51 @@ fn audit_verdicts_schema() -> Value {
     )
 }
 
+fn blind_findings_schema() -> Value {
+    obj(
+        &[
+            (
+                "findings",
+                arr(&obj(
+                    &[
+                        ("severity", str_enum(&["P0", "P1", "P2"])),
+                        ("file_path", ty("string")),
+                        ("summary", ty("string")),
+                    ],
+                    &["severity", "file_path", "summary"],
+                )),
+            ),
+            ("reviewed_files", str_arr()),
+        ],
+        &["findings", "reviewed_files"],
+    )
+}
+
+fn search_export_schema() -> Value {
+    obj(
+        &[
+            ("query", ty("string")),
+            ("path", ty("string")),
+            ("glob", ty("string")),
+            ("literal", ty("boolean")),
+            ("case_insensitive", ty("boolean")),
+            ("max_results", ty("integer")),
+        ],
+        &["query"],
+    )
+}
+
+fn list_export_files_schema() -> Value {
+    obj(
+        &[
+            ("path", ty("string")),
+            ("glob", ty("string")),
+            ("max_results", ty("integer")),
+        ],
+        &[],
+    )
+}
+
 /// Complete JSON Schema (`inputSchema`) for one agent MCP tool.
 pub(crate) fn tool_input_schema(tool: &str) -> Value {
     match tool {
@@ -210,23 +256,9 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
             ],
             &["approved", "summary", "reviewed_files"],
         ),
-        SUBMIT_BLIND_FINDINGS => obj(
-            &[
-                (
-                    "findings",
-                    arr(&obj(
-                        &[
-                            ("severity", str_enum(&["P0", "P1", "P2"])),
-                            ("file_path", ty("string")),
-                            ("summary", ty("string")),
-                        ],
-                        &["severity", "file_path", "summary"],
-                    )),
-                ),
-                ("reviewed_files", str_arr()),
-            ],
-            &["findings", "reviewed_files"],
-        ),
+        SUBMIT_BLIND_FINDINGS => blind_findings_schema(),
+        SEARCH_EXPORT => search_export_schema(),
+        LIST_EXPORT_FILES => list_export_files_schema(),
         SUBMIT_AUDIT_VERDICTS => audit_verdicts_schema(),
         _ => json!({ "type": "object" }),
     }

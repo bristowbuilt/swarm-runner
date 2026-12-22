@@ -5,6 +5,7 @@ use std::time::Duration;
 use swarm_core::ports::{TurnOutcome, TurnStatus};
 use swarm_sandbox::SandboxError;
 
+use crate::acp_wire::is_refused_tool_error;
 use crate::error::DriverError;
 
 /// Why a turn did not complete.
@@ -120,7 +121,9 @@ pub(crate) fn classify_error(err: &DriverError) -> FailureClass {
 }
 
 fn classify_text(reason: &str) -> FailureClass {
-    if looks_like_quota_error(reason) {
+    if is_refused_tool_error(reason) {
+        FailureClass::Transient
+    } else if looks_like_quota_error(reason) {
         FailureClass::QuotaExhausted
     } else if looks_like_rate_limit(reason) {
         FailureClass::RateLimited

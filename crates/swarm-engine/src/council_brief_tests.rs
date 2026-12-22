@@ -269,6 +269,9 @@ fn blind_brief_anonymizes_scenarios_and_encourages_cross_file_verification()
         None,
     );
     assert!(brief.contains(&rendered) && brief.contains("cross-file callers and imports"));
+    for req in "run_command|bash|immediately aborts the turn|read_file|search_export|list_export_files|Glob|Grep".split('|') {
+        assert!(brief.contains(req), "brief missing {req}");
+    }
     for forbidden in [
         "secret-alpha",
         "Secret Alpha Title",

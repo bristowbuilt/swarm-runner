@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnStatus};
+use swarm_drivers::acp_wire::{REFUSED_TOOL_ERROR_PREFIX, is_refused_tool_error};
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
 use swarm_drivers::recovery::{FailureClass, classify_turn_failure};
 use swarm_drivers::{DriverExecutor, LiveDriverExecutor};
@@ -400,6 +401,50 @@ async fn acp_blind_turn_ignores_leaked_session_id_and_never_calls_session_load()
     assert_ne!(second.session_id.as_deref(), Some("leaked-sess"));
     assert_ne!(second.session_id, first.session_id);
     assert_eq!(exec.acp_pool().warm_count().await, 0);
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn acp_refused_tool_empty_abort_fails_with_prefix_and_avoids_quota_classification() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+
+    let mut req = scene.request(DriverKind::Acp, &fake, "refuse-abort")?;
+    req.blinded = true;
+    let res = exec.execute_turn(&req, TURN, idle()).await;
+    let out = res.as_ref().map_err(|e| format!("unexpected err: {e}"))?;
+    match &out.status {
+        TurnStatus::Failed(reason) => {
+            assert!(reason.starts_with(REFUSED_TOOL_ERROR_PREFIX), "{reason}");
+            assert!(is_refused_tool_error(reason), "{reason}");
+            assert!(reason.contains("rg -n foo src/"), "{reason}");
+        }
+        other => return Err(format!("expected Failed, got {other:?}").into()),
+    }
+    assert_eq!(classify_turn_failure(&res), Some(FailureClass::Transient));
+
+    let mut quota_req = scene.request(DriverKind::Acp, &fake, "refuse-quota-abort")?;
+    quota_req.blinded = true;
+    let quota_turn = exec.execute_turn(&quota_req, TURN, idle()).await;
+    let quota_out = quota_turn
+        .as_ref()
+        .map_err(|e| format!("unexpected err: {e}"))?;
+    match &quota_out.status {
+        TurnStatus::Failed(reason) => {
+            assert!(reason.starts_with(REFUSED_TOOL_ERROR_PREFIX), "{reason}");
+            assert!(is_refused_tool_error(reason), "{reason}");
+            assert!(reason.contains("quota"), "{reason}");
+        }
+        other => {
+            return Err(format!("expected Failed (not QuotaExhausted), got {other:?}").into());
+        }
+    }
+    assert_eq!(
+        classify_turn_failure(&quota_turn),
+        Some(FailureClass::Transient)
+    );
     exec.shutdown().await;
     Ok(())
 }

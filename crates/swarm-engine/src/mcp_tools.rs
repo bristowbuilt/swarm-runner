@@ -6,6 +6,7 @@ use swarm_core::spec_brief::{RunSpecBrief, validate_spec_brief};
 use swarm_core::types::{MemberRecord, RoleId, VerifierLens};
 
 use crate::error::EngineError;
+use crate::mcp_export_search::{LIST_EXPORT_FILES, SEARCH_EXPORT};
 use crate::mcp_schema::tool_input_schema;
 use crate::prompts::{
     AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReply,
@@ -32,7 +33,7 @@ pub(crate) const COORDINATOR_ACTIONS: [&str; 7] = [
 ];
 
 /// `(tool, description)` of every tool the endpoint knows.
-pub(crate) const TOOL_DOCS: [(&str, &str); 18] = [
+pub(crate) const TOOL_DOCS: [(&str, &str); 20] = [
     (POST_MESSAGE, "Post {channel, body} to the run board."),
     (
         READ_MESSAGES,
@@ -96,6 +97,14 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 18] = [
         "Blind findings: {findings: [{severity: P0|P1|P2, file_path, summary}], reviewed_files: [...]}.",
     ),
     (
+        SEARCH_EXPORT,
+        "Search text in the read-only export snapshot: {query, path?, glob?, literal?, case_insensitive?, max_results?}.",
+    ),
+    (
+        LIST_EXPORT_FILES,
+        "List files in the read-only export snapshot: {path?, glob?, max_results?}.",
+    ),
+    (
         SUBMIT_AUDIT_VERDICTS,
         "Audit: {verdicts: [{finding_id, verdict: confirmed|false_positive|out_of_scope, note, duplicate_of?}]}.",
     ),
@@ -104,7 +113,7 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 18] = [
 /// Tools `record` may list and call.
 pub(crate) fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
     if record.blinded || record.lens == Some(VerifierLens::BlindJudge) {
-        return vec![SUBMIT_BLIND_FINDINGS];
+        return vec![SUBMIT_BLIND_FINDINGS, SEARCH_EXPORT, LIST_EXPORT_FILES];
     }
     let mut tools = vec![POST_MESSAGE, READ_MESSAGES];
     match (record.role, record.lens) {

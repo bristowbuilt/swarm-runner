@@ -2,7 +2,8 @@
 //!
 //! Every request carries a member bearer token, verified against `MemberSessionRow` in the
 //! run's `RunStore`. Tools are filtered by role and blindness in both `tools/list` and
-//! `tools/call`: a blind judge sees only `submit_blind_findings`; no member, the coordinator
+//! `tools/call`: a blind judge sees only `submit_blind_findings`, `search_export`, and
+//! `list_export_files`; no member, the coordinator
 //! included, has a gate-waiving tool (owners decide through decision cards). Every tool, the
 //! board included, works only while the member's own turn is running (tokens are stable per
 //! member, so an idle token is worthless); submissions are handed to that turn's handler.
@@ -21,6 +22,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use crate::error::EngineError;
+use crate::mcp_export_search::{
+    LIST_EXPORT_FILES, SEARCH_EXPORT, list_export_files, search_export,
+};
 use crate::mcp_http::{MCP_TOKEN_ENV, MCP_URL_ENV, read_request, write_response};
 use crate::mcp_schema::format_validation_error;
 #[cfg(test)]
@@ -311,6 +315,20 @@ async fn call_tool(
                 .map_err(|e| invalid(e.into()))?;
             let text = serde_json::to_string(&msgs).map_err(|e| invalid(e.into()))?;
             Ok(text_result(text))
+        }
+        SEARCH_EXPORT => {
+            let worktree = record.worktree_path.clone();
+            tokio::task::spawn_blocking(move || search_export(worktree.as_deref(), &args))
+                .await
+                .map_err(|e| (-32603, format!("search_export task failed: {e}")))?
+                .map(text_result)
+        }
+        LIST_EXPORT_FILES => {
+            let worktree = record.worktree_path.clone();
+            tokio::task::spawn_blocking(move || list_export_files(worktree.as_deref(), &args))
+                .await
+                .map_err(|e| (-32603, format!("list_export_files task failed: {e}")))?
+                .map(text_result)
         }
         _ => {
             if COORDINATOR_ACTIONS.contains(&name)

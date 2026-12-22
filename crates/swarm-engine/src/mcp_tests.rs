@@ -100,7 +100,14 @@ async fn server(tmp: &std::path::Path) -> Res<(AgentMcpServer, MemberRecord, Mem
 async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let (server, judge, coordinator) = server(tmp.path()).await?;
-    assert_eq!(allowed_tools(&judge), vec!["submit_blind_findings"]);
+    assert_eq!(
+        allowed_tools(&judge),
+        vec![
+            "submit_blind_findings",
+            "search_export",
+            "list_export_files"
+        ]
+    );
     let coord_tools = allowed_tools(&coordinator);
     assert!(!coord_tools.contains(&"waive_gate"));
     assert!(coord_tools.contains(&"submit_spec_brief"));
@@ -123,7 +130,11 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     let (_, listed) = rpc(&url, "judge-token", "tools/list", json!({})).await?;
     assert_eq!(
         tool_names(&listed),
-        vec!["submit_blind_findings".to_owned()]
+        vec![
+            "submit_blind_findings".to_owned(),
+            "search_export".to_owned(),
+            "list_export_files".to_owned(),
+        ]
     );
     server.begin_turn(&judge.name);
     for tool in BOARD_AND_DECISIONS {
@@ -338,7 +349,7 @@ async fn tool_schemas_and_blind_findings_validation() -> Res<()> {
 fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
     Ok(match tool {
         "post_message" => json!({"body": "hello"}),
-        "read_messages" => json!({}),
+        "read_messages" | "list_export_files" => json!({}),
         "submit_spec_brief" => {
             json!({"requirements": [{"id": "R1", "summary": "S", "source": "goal"}]})
         }
@@ -364,6 +375,7 @@ fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
             json!({"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs"]})
         }
         "submit_blind_findings" => json!({"findings": [], "reviewed_files": ["src/a.rs"]}),
+        "search_export" => json!({"query": "needle"}),
         "submit_audit_verdicts" => {
             json!({"verdicts": [{"finding_id": 1, "verdict": "confirmed"}]})
         }
@@ -413,9 +425,14 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
             false,
         ),
     ];
+    let export_dir = tmp.path().join("export");
+    std::fs::create_dir_all(&export_dir)?;
     let mut members = Vec::new();
     for (name, role, lens, blinded) in roles {
-        let rec = record(name, role, lens, blinded)?;
+        let mut rec = record(name, role, lens, blinded)?;
+        if blinded || lens == Some(VerifierLens::BlindJudge) {
+            rec.worktree_path = Some(export_dir.to_string_lossy().into_owned());
+        }
         let tok = format!("tok-{name}");
         let row = MemberSessionRow {
             record: rec.clone(),
@@ -457,8 +474,8 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
     }
     assert_eq!(
         covered.len(),
-        18,
-        "expected all 18 agent MCP tools: {covered:?}"
+        20,
+        "expected all 20 agent MCP tools: {covered:?}"
     );
     server.shutdown().await;
     Ok(())

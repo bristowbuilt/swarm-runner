@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnStatus};
 use swarm_core::types::UsageMetrics;
+use swarm_drivers::acp_wire::{REFUSED_TOOL_ERROR_PREFIX, is_refused_tool_error};
 use swarm_drivers::recovery::{
     FailureClass, RecoveryDecision, RecoveryPolicy, classify_turn_failure, looks_like_quota_error,
     looks_like_quota_reply, looks_like_rate_limit,
@@ -304,4 +305,24 @@ fn only_a_reply_that_is_a_quota_notice_counts_as_quota() {
     ] {
         assert!(!looks_like_quota_reply(work), "{work}");
     }
+}
+
+#[test]
+fn refused_tool_errors_never_classify_as_quota_or_rate_limit() {
+    for title in [
+        r#"execute: rg -n "quota" crates/"#,
+        "execute: rg -n 'HTTP 429 Too Many Requests' crates/",
+        "execute: rg -n 'rate limit' crates/",
+        "execute: rg -n 'credit balance' crates/",
+    ] {
+        let reason = format!("{REFUSED_TOOL_ERROR_PREFIX}{title}");
+        assert!(is_refused_tool_error(&reason));
+        assert_eq!(
+            classify_turn_failure(&failed(&reason)),
+            Some(FailureClass::Transient),
+            "refused-tool abort must classify as Transient, not quota/rate-limit: {reason}"
+        );
+    }
+    assert!(!is_refused_tool_error("RESOURCE_EXHAUSTED: check quota"));
+    assert!(!is_refused_tool_error("HTTP 429 Too Many Requests"));
 }

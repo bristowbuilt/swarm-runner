@@ -26,6 +26,9 @@ mod launch;
 mod launch_models;
 mod manager;
 mod manager_read;
+mod mcp_export_search;
+#[cfg(test)]
+mod mcp_export_search_tests;
 mod mcp_http;
 mod mcp_schema;
 mod mcp_server;

@@ -5,7 +5,24 @@ use std::collections::BTreeSet;
 use swarm_core::ports::{DETAIL_OUTPUT_BYTES, TurnOutcome, TurnStatus, tail};
 use swarm_core::types::UsageMetrics;
 
+use crate::acp_wire::{REFUSED_TOOL_ERROR_PREFIX, is_refused_tool_error};
 use crate::recovery::{looks_like_quota_error, looks_like_quota_reply};
+
+/// Maximum UTF-8 bytes stored per refused tool excerpt.
+const MAX_REFUSED_TOOL_BYTES: usize = 160;
+/// Maximum number of refused tool entries recorded on a single turn.
+const MAX_REFUSED_TOOLS: usize = 16;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Everything a wire parser learns about one turn.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -26,6 +43,8 @@ pub struct TurnAccumulator {
     pub active_tools: BTreeSet<String>,
     /// Active unnamed tool calls currently in flight on this turn.
     pub anon_tools: usize,
+    /// Tool calls whose permission requests were denied during this turn.
+    pub refused_tools: Vec<String>,
 }
 
 impl TurnAccumulator {
@@ -78,13 +97,38 @@ impl TurnAccumulator {
         self.active_tools.len().saturating_add(self.anon_tools)
     }
 
+    /// Records a tool call whose permission request was denied during this turn.
+    pub fn record_refused_tool(&mut self, kind: Option<&str>, title: Option<&str>) {
+        if self.refused_tools.len() >= MAX_REFUSED_TOOLS {
+            return;
+        }
+        let clean = |v: Option<&str>| -> Option<String> {
+            let s: String = v?
+                .chars()
+                .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+                .collect();
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let label = match (clean(kind), clean(title)) {
+            (Some(k), Some(t)) => format!("{k}: {t}"),
+            (None, Some(t)) => t,
+            (Some(k), None) => k,
+            (None, None) => "unknown".to_owned(),
+        };
+        let bounded = truncate_utf8(&label, MAX_REFUSED_TOOL_BYTES)
+            .trim_end()
+            .to_owned();
+        self.refused_tools.push(bounded);
+    }
+
     /// Records a provider error, noting quota exhaustion from its text.
     pub fn record_error(&mut self, message: &str) {
         let message = message.trim();
         if message.is_empty() {
             return;
         }
-        self.quota |= looks_like_quota_error(message);
+        self.quota |= !is_refused_tool_error(message) && looks_like_quota_error(message);
         self.error = Some(message.to_owned());
     }
 
@@ -111,8 +155,12 @@ impl TurnAccumulator {
             .filter(|e| !e.trim().is_empty())
             .unwrap_or_else(|| stderr.trim().to_owned());
         // The text is the quota evidence only when no error says what went wrong: kept text
-        // before a terminal error is work, even when it mentions quotas.
-        let quota = failed_or_empty
+        // before a terminal error is work, even when it mentions quotas. Refused-tool abort
+        // reasons may quote command titles containing "quota" or "429" and must never
+        // classify as quota exhaustion.
+        let refused_error = is_refused_tool_error(&detail);
+        let quota = !refused_error
+            && failed_or_empty
             && (self.quota
                 || looks_like_quota_error(&detail)
                 || (self.error.is_none() && looks_like_quota_error(&self.text)));
@@ -132,6 +180,17 @@ impl TurnAccumulator {
             } else {
                 detail
             };
+            self.error = Some(reason.clone());
+            TurnStatus::Failed(reason)
+        } else if exit_ok
+            && !self.failed
+            && self.text.trim().is_empty()
+            && !self.refused_tools.is_empty()
+        {
+            let reason = format!(
+                "{REFUSED_TOOL_ERROR_PREFIX}{}",
+                self.refused_tools.join(", ")
+            );
             self.error = Some(reason.clone());
             TurnStatus::Failed(reason)
         } else {

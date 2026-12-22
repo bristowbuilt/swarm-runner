@@ -25,6 +25,10 @@ pub(crate) struct StallKey<'a> {
 /// Returns `true` if `text` indicates a provider billing or quota exhaustion error
 /// (HTTP 402, `insufficient_balance`, `insufficient balance`, `quota exceeded`, or `billing`).
 pub(crate) fn is_billing_or_quota_error(text: &str) -> bool {
+    // A denied command can quote arbitrary filenames and search terms.
+    if crate::ports::is_refused_tool_error(text) {
+        return false;
+    }
     let lower = text.to_ascii_lowercase();
     lower.contains("insufficient_balance")
         || lower.contains("insufficient balance")
