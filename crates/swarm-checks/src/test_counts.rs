@@ -54,19 +54,14 @@ pub fn has_build_error(output: &str) -> bool {
                 || output.lines().any(is_swift_compiler_error)))
 }
 
-/// Discovery reports its synthetic failed test in the verbose status line and error header.
+/// Discovery reports its synthetic failed test in the verbose status line and error header, as
+/// `(unittest.loader._FailedTest.name)`, or without `.name` before Python 3.11.
 fn is_unittest_loader_error(line: &str) -> bool {
     let line = line.trim();
     line.strip_prefix("ERROR: ")
         .or_else(|| line.strip_suffix(" ... ERROR"))
         .and_then(|test| test.split_once(' '))
-        .is_some_and(|(name, id)| {
-            !name.is_empty()
-                && id
-                    .strip_prefix("(unittest.loader._FailedTest.")
-                    .and_then(|module| module.strip_suffix(')'))
-                    .is_some_and(|module| !module.is_empty())
-        })
+        .is_some_and(|(_, id)| id.starts_with("(unittest.loader._FailedTest") && id.ends_with(')'))
 }
 
 /// `Foo.swift:12:5: error: …` (a compiler diagnostic has line *and* column; an `XCTest` failure

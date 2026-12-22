@@ -112,6 +112,10 @@ fn unittest_loader_errors_are_build_errors_even_when_other_tests_run() {
     assert!(has_build_error(
         "ERROR: test_broken (unittest.loader._FailedTest.test_broken)"
     ));
+    // Python 3.10 and older.
+    assert!(has_build_error(
+        "ERROR: test_broken (unittest.loader._FailedTest)"
+    ));
 }
 
 #[test]
