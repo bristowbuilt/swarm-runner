@@ -269,7 +269,7 @@ async fn repeated_refused_tool_abort_escalates_with_clear_error_without_json_mis
         move |req| {
             if req.lens == Some(VerifierLens::BlindJudge) && req.member.as_str() == "judge-1-1" {
                 attempts_cl.fetch_add(1, Ordering::SeqCst);
-                return Ok(refused_tool_outcome("execute: bash"));
+                return Ok(refused_tool_outcome("execute: bash grep billing"));
             }
             respond(req, &script)
         },
@@ -296,6 +296,7 @@ async fn repeated_refused_tool_abort_escalates_with_clear_error_without_json_mis
         2,
         "must stop after initial attempt + 1 corrective retry (no RecoveryPolicy retries)"
     );
+    assert!(card.title.contains("tool request was denied"));
     let card_text = format!("{}\n{}", card.title, card.body);
     assert!(
         card_text.contains(REFUSED_TOOL_ERROR_PREFIX) && card_text.contains("execute: bash"),

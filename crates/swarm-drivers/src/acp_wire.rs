@@ -6,15 +6,7 @@ use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use crate::mcp::McpServer;
 use crate::stream::TurnAccumulator;
 
-/// Canonical error prefix for an ACP turn that ended with empty output after one or more
-/// permission requests were refused.
-pub const REFUSED_TOOL_ERROR_PREFIX: &str =
-    "ACP turn produced no output after refused tool call(s): ";
-
-/// Returns `true` when `msg` is a refused-tool abort error produced by [`TurnAccumulator::finish`].
-pub fn is_refused_tool_error(msg: &str) -> bool {
-    msg.trim_start().starts_with(REFUSED_TOOL_ERROR_PREFIX)
-}
+pub use swarm_core::ports::{REFUSED_TOOL_ERROR_PREFIX, is_refused_tool_error};
 
 /// A JSON-RPC request.
 pub fn request(id: u64, method: &str, params: &Value) -> Value {

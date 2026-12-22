@@ -96,6 +96,12 @@ verification. It is alpha: the command line and Hub API may still change.
   if any finding is omitted). `blind_judge` also checks **state-trap / reversibility** (no
   non-terminal open, pending, or requested state lacking a reachable UI action to cancel,
   withdraw, or replace it) and audits the `wiring_check` table against `RunSpecBrief.non_goals`.
+- **Blind judge tools and recovery.** Judges can search the exported tree with
+  `search_export` and `list_export_files`. Shell commands stay disabled. If ACP denies
+  a tool and the turn ends without a reply, the runner names the denied tool and reminds
+  the judge how to inspect the export. Denied tools, empty replies and malformed JSON
+  share one corrective retry per judge batch. An accepted MCP submission counts even
+  when the judge returns no text. A second failure opens a decision card.
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
   verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
   baseline). Confirmed findings pointing to the same root cause can link via optional
