@@ -1,11 +1,12 @@
 //! Style of a spec's tests before they are locked (`JigMode::Lint`).
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use swarm_checks::{
-    BuildJobLimiter, CheckCache, CheckRunner, JigMode, JigRegistry, ProjectCheckRegistry,
-};
+#[cfg(unix)]
+use swarm_checks::JigMode;
+use swarm_checks::{BuildJobLimiter, CheckCache, CheckRunner, JigRegistry, ProjectCheckRegistry};
 use swarm_core::ids::CommitSha;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
@@ -68,6 +69,7 @@ async fn spec_lint_judges_style_without_the_code_under_test() -> TestResult {
 
 /// Real ruff: whether an import of a module still to be written is sorted right is unknowable, a
 /// repo's own ignores stay in force, and a broken config is not the author's failure.
+#[cfg(unix)]
 #[tokio::test]
 async fn python_spec_lint_leaves_import_order_to_the_fast_check() -> TestResult {
     if !crate::common::has_tool("ruff") {
