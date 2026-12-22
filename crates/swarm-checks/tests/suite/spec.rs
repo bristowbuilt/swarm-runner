@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_checks::{
-    BuildJobLimiter, CheckCache, CheckError, CheckRunner, JigRegistry, ProjectCheckRegistry,
+    BuildJobLimiter, CheckCache, CheckError, CheckRunner, JigMode, JigRegistry,
+    ProjectCheckRegistry,
 };
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
@@ -372,5 +373,79 @@ async fn spec_tests_that_run_fewer_than_the_locked_tests_fail() -> TestResult {
         "{}",
         out.summary
     );
+    Ok(())
+}
+
+/// `lint` judges style alone: code that does not exist yet passes, a layout error does not, and
+/// jigs without the mode are left out.
+#[tokio::test]
+async fn spec_lint_judges_style_without_the_code_under_test() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"red\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    repo.write("src/lib.rs", "")?;
+    repo.write(".swarm/jigs/own/check", "#!/bin/sh\nexit 1\n")?;
+    let base = repo.commit("base")?;
+    let lint = async |ids: &[&str], head: &CommitSha| -> Res<CheckOutcome> {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let runner = CheckRunner::new(
+            JigRegistry::load_at_base(&repo.path, &base, &ids).await?,
+            ProjectCheckRegistry::new(),
+            BuildJobLimiter::new(1)?,
+            Arc::new(CheckCache::new()),
+        );
+        Ok(runner.run_spec_lint(&repo.ctx(&base, head).await?).await?)
+    };
+
+    repo.write(TEST_PATH, RED_TEST)?;
+    let red = repo.commit("red")?;
+    let out = lint(&["rust", "own"], &red).await?;
+    assert_eq!(out.status, CheckStatus::Passed, "{out:?}");
+    let out = lint(&["own", "typescript"], &red).await?;
+    assert_eq!(out.status, CheckStatus::MissingTool, "{out:?}");
+
+    repo.write(TEST_PATH, &RED_TEST.replace("fn adds() {", "fn adds( ){"))?;
+    let out = lint(&["rust"], &repo.commit("messy")?).await?;
+    assert_eq!(out.status, CheckStatus::Failed, "{out:?}");
+    assert!(
+        out.output_excerpt.is_some_and(|o| o.contains(TEST_PATH)),
+        "the author is told which file"
+    );
+    Ok(())
+}
+
+/// The other built-in linters stop before the compiler or type checker, which would fail here.
+#[cfg(unix)]
+#[tokio::test]
+async fn spec_lint_runs_no_type_checker_or_compiler() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write("go.mod", "module example.com/m\n\ngo 1.22\n")?;
+    repo.write("Package.swift", "// swift-tools-version: 6.0\n")?;
+    repo.write(".swiftlint.yml", "")?;
+    let base = repo.commit("base")?;
+    for file in ["a.py", "a.go", "a.swift"] {
+        repo.write(file, "\n")?;
+    }
+    let head = repo.commit("tests")?;
+    let bin = repo.scratch().join("bin");
+    for tool in ["mypy", "pyright", "go", "swift"] {
+        crate::common::script(&bin, tool, "echo too far; exit 1")?;
+    }
+    for (jig, linter) in [("python", "ruff"), ("go", "gofmt"), ("swift", "swiftlint")] {
+        let jigs = JigRegistry::load_at_base(&repo.path, &base, &[jig.to_owned()]).await?;
+        for (body, want) in [
+            ("exit 0", CheckStatus::Passed),
+            ("echo bad; exit 1", CheckStatus::Failed),
+        ] {
+            crate::common::script(&bin, linter, body)?;
+            let env = crate::common::path_with_bin(&bin);
+            let out = jigs
+                .run(JigMode::Lint, &repo.ctx(&base, &head).await?, None, &env)
+                .await?;
+            assert_eq!(out.status, want, "{jig}: {out:?}");
+        }
+    }
     Ok(())
 }

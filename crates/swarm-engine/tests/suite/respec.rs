@@ -90,12 +90,13 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
     let states: Vec<SpecState> = snap.specs.iter().map(|s| s.state).collect();
     assert_eq!(states, vec![SpecState::Superseded, SpecState::Locked]);
     let coordinator = h.requests_of(RoleId::Coordinator);
-    assert!(
-        coordinator
-            .iter()
-            .any(|r| r.prompt.contains("review_rounds_exceeded")),
-        "the exception woke @coordinator"
-    );
+    let woken = coordinator
+        .iter()
+        .find(|r| r.prompt.contains("review_rounds_exceeded"))
+        .ok_or("the exception never woke @coordinator")?;
+    for told in ["## Last rejection\n```\n", "respec_ticket`): tests/t1.sh"] {
+        assert!(woken.prompt.contains(told), "{told}: {}", woken.prompt);
+    }
 
     let spec_board = h.engine.list_messages(&run, Some("spec-t1"), None).await?;
     assert!(
@@ -330,5 +331,55 @@ async fn spec_review_tracks_reviewed_files_and_follows_up_missing_files() -> Res
         .ok_or("missing cov")?;
     assert!(last_cov.is_complete() && last_cov.reviewed_files.iter().any(|p| p == "tests/s1.sh"));
     h.engine.shutdown().await;
+    Ok(())
+}
+
+/// A badly formatted spec test goes back to its author before it is locked: afterwards only the
+/// builder's fast check would see it, and the builder may not edit it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_style_error_in_a_spec_test_is_fixed_by_its_author_before_the_lock() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, home, cfg) = init_respec_repo(tmp.path(), "#!/bin/sh\nexit 0\n")?;
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"rust\"]\n")?;
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"styled\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write(&repo, "src/lib.rs", "//! Styled.\n")?;
+    write(&repo, ".gitignore", "target\nCargo.lock\n")?;
+    commit_all(&repo, "crate")?;
+
+    let script = Script::default();
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        let mut out = respond(req, &script)?;
+        if req.role == RoleId::SpecAuthor {
+            let told = req.prompt.contains("fix the style errors");
+            let body = if told {
+                "#[test]\nfn t1() {\n    assert_eq!(styled::t1(), 1);\n}\n"
+            } else {
+                "#[test]\nfn t1( ){\n    assert_eq!(styled::t1(), 1);\n}\n"
+            };
+            write(Path::new(&req.workspace_path), "src/t1.rs", body)
+                .map_err(|e| swarm_drivers::DriverError::Protocol(e.to_string()))?;
+            out.final_text = out
+                .final_text
+                .replace("\"tests/t1.sh\"]", "\"tests/t1.sh\",\"src/t1.rs\"]");
+        }
+        Ok(out)
+    }));
+    let mut checks = ProjectCheckRegistry::new();
+    checks.register(Arc::new(FormalCheck::default()))?;
+    let engine =
+        EngineManager::open(engine_options(&home, &cfg), Arc::clone(&mock) as _, checks).await?;
+    let entry = engine.register_repo(&repo, None).await?;
+    let launch = spec(&entry.id, "style", "tickets: t1", Rigour::Formal, None);
+    let run = engine.launch_run(launch, Actor::Owner).await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+
+    let snap = engine.snapshot(&run).await?;
+    let states: Vec<SpecState> = snap.specs.iter().map(|s| s.state).collect();
+    assert_eq!(states, vec![SpecState::Superseded, SpecState::Locked]);
+    engine.shutdown().await;
     Ok(())
 }

@@ -20,6 +20,7 @@ Rust jig commands (run in <dir>):
   fast --base <sha>: rustfmt --check on the .rs files changed since <sha> (committed,
         uncommitted or untracked), then cargo check; skips when no .rs file or Cargo
         manifest changed
+  lint [--base <sha>]: only the format step of fast
   full: cargo fmt --check
         cargo clippy --all-targets -- -D warnings
         cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never (when cargo-nextest is installed)
@@ -39,10 +40,12 @@ EOF
   esac
 done
 
+lint_only=""
 case "$mode" in
   fast|full) ;;
+  lint) mode=fast; lint_only=1 ;;
   *)
-    echo "rust jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    echo "rust jig: invalid --mode '$mode' (expected 'fast', 'full' or 'lint')"
     exit 2
     ;;
 esac
@@ -389,7 +392,9 @@ else
   run_fmt "cargo fmt --check" cargo fmt --check
 fi
 
-if [ "$mode" = "fast" ]; then
+if [ -n "$lint_only" ]; then
+  : # the code under test may not exist yet, so nothing is compiled
+elif [ "$mode" = "fast" ]; then
   echo "+ cargo check --all-targets --color never"
   if ! out=$(cd "$dir" && cargo check --all-targets --color never 2>&1 </dev/null); then
     echo "cargo check failed:"

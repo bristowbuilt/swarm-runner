@@ -17,10 +17,13 @@ use crate::prompts::{
 };
 use crate::spec_grounding::ground_spec_brief;
 use crate::supervisor::TurnSpec;
-use swarm_core::ids::MemberName;
+use swarm_core::gates::ProofRecord;
+use swarm_core::ids::{MemberName, TicketId};
+use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
-    Actor, CoordinatorException, RunState, SchedulerAction, SchedulerEvent,
+    Actor, CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
 };
+use swarm_core::spec::{SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketDag, TicketState};
 use swarm_core::types::RoleId;
 
@@ -350,6 +353,37 @@ async fn apply_fence_expansion(
     Ok(())
 }
 
+/// Why `ticket_id` was last sent back, and which files its builder may not touch: what tells a
+/// retry from a respec.
+fn rejection_evidence(snap: &RunSnapshot, ticket_id: &TicketId) -> String {
+    let spec = snap.specs.iter().rev().find(|s| &s.ticket_id == ticket_id);
+    let mut out = String::new();
+    if let Some(s) = spec.filter(|s| s.state == SpecState::Locked) {
+        let _ = writeln!(
+            out,
+            "\nLocked spec tests (the builder cannot edit them; an error in one needs \
+             `respec_ticket`): {}",
+            s.test_paths.join(", ")
+        );
+    }
+    let reasons = spec
+        .and_then(|s| s.verdict.as_ref())
+        .map(SpecVerdict::revision_reasons)
+        .filter(|r| !r.is_empty());
+    let proof = || {
+        let failed = |p: &&ProofRecord| {
+            p.ticket_id.as_ref() == Some(ticket_id) && p.status == CheckStatus::Failed
+        };
+        let p = snap.proofs.iter().rev().find(failed)?;
+        let output = p.output.as_deref().unwrap_or("");
+        Some(format!("{}\n{output}", p.summary))
+    };
+    if let Some(why) = reasons.map(|r| r.join("\n")).or_else(proof) {
+        let _ = writeln!(out, "\n## Last rejection\n```\n{}\n```", why.trim());
+    }
+    out
+}
+
 /// `WakeCoordinatorException`: one decision, applied through the scheduler or the owner.
 pub(crate) async fn exception(
     ctx: &Arc<RunCtx>,
@@ -381,6 +415,9 @@ pub(crate) async fn exception(
             t.owned_paths,
             t.title
         );
+    }
+    if let CoordinatorException::ReviewRoundsExceeded { ticket_id, .. } = &exc {
+        brief.push_str(&rejection_evidence(&snap, ticket_id));
     }
     spec.brief = brief;
     let (actions, example) = match snap.stage() {

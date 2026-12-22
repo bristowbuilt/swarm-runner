@@ -21,6 +21,7 @@ Go jig commands (run in <dir>, requires go.mod):
   fast --base <sha>: gofmt -l on .go files changed since <sha> (skips gofmt if only
         manifests changed; skips entire run if no .go file or Go manifest/config changed),
         then go build ./... and go vet ./...
+  lint [--base <sha>]: only the gofmt step of fast
   full: gofmt -l (all non-vendor, non-hidden .go files)
         go vet ./...
         golangci-lint run ./... (only when .golangci.yml or .golangci.yaml exists; exit 2 if missing)
@@ -40,10 +41,12 @@ EOF
   esac
 done
 
+lint_only=""
 case "$mode" in
   fast|full) ;;
+  lint) mode=fast; lint_only=1 ;;
   *)
-    echo "go jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    echo "go jig: invalid --mode '$mode' (expected 'fast', 'full' or 'lint')"
     exit 2
     ;;
 esac
@@ -352,7 +355,9 @@ else
   run_gofmt "gofmt -l" find . \( -name '.*' ! -name '.' -o -name 'vendor' \) -prune -o -type f -name '*.go' -exec gofmt -l {} +
 fi
 
-if [ "$mode" = "fast" ]; then
+if [ -n "$lint_only" ]; then
+  : # the code under test may not exist yet, so nothing is compiled
+elif [ "$mode" = "fast" ]; then
   echo "+ go build ./..."
   if ! out=$(cd "$dir" && go build ./... 2>&1 </dev/null); then
     echo "go build failed:"

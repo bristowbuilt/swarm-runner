@@ -86,6 +86,19 @@ impl CheckRunner {
         could_not_start(ctx, ProofKind::FullCheck, result)
     }
 
+    /// Style of a spec's tests before they are locked ([`JigMode::Lint`], never cached): once they
+    /// are, the builder must pass the same lint but may not edit them.
+    pub async fn run_spec_lint(&self, ctx: &CheckContext) -> Result<CheckOutcome, CheckError> {
+        let ctx = self.resolve(ctx);
+        let run = async {
+            let _slot = self.limiter.acquire().await?;
+            self.jigs
+                .run(JigMode::Lint, &ctx, None, &BTreeMap::new())
+                .await
+        };
+        could_not_start(&ctx, ProofKind::RedTest, run.await)
+    }
+
     /// The registered project check `check_id`.
     pub async fn run_project_check(
         &self,

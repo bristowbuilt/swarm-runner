@@ -39,6 +39,10 @@ const BUILTIN_JIGS: [(&str, &str, &str, bool); 7] = [
     builtin!("sql-migrations", false),
 ];
 
+/// Built-in jigs whose linter reads source alone. Not `typescript`: eslint's type-aware and import
+/// rules fail on code that is still to be written, which a spec author could not fix.
+const LINT_JIGS: [&str; 4] = ["rust", "go", "python", "swift"];
+
 /// The embedded Playwright visual-QA runner (`packs/jigs/visual_qa_interactive.cjs`).
 pub const VISUAL_QA_SCRIPT: &str = include_str!("../../../packs/jigs/visual_qa_interactive.cjs");
 
@@ -78,6 +82,9 @@ pub enum JigMode {
     Fast,
     /// `--mode full`: lint + the whole test suite.
     Full,
+    /// `--mode lint [--base <sha>]`: the style step of `Fast` alone, which holds on tests whose
+    /// code does not exist yet. Only the built-in [`LINT_JIGS`] have it.
+    Lint,
 }
 
 impl JigMode {
@@ -85,6 +92,7 @@ impl JigMode {
         match self {
             Self::Fast => "fast",
             Self::Full => "full",
+            Self::Lint => "lint",
         }
     }
 
@@ -92,6 +100,7 @@ impl JigMode {
         match self {
             Self::Fast => ProofKind::FastCheck,
             Self::Full => ProofKind::FullCheck,
+            Self::Lint => ProofKind::RedTest,
         }
     }
 }
@@ -184,10 +193,11 @@ impl JigRegistry {
     }
 
     /// Runs every selected jig as `check --mode <mode> [--base <sha>] <worktree>` (`--base` only
-    /// in `Fast`, defaulting to `ctx.base_sha`), mapping exit `0`/`1`/`2` to
+    /// in `Fast` and `Lint`, defaulting to `ctx.base_sha`), mapping exit `0`/`1`/`2` to
     /// `Passed`/`Failed`/`MissingTool` and a spawn failure or timeout to `EnvironmentFailure`.
     /// Runs every jig and reports every failure; the outcome carries the worst status. No
-    /// selected jig yields `MissingTool` (nothing would be proven).
+    /// selected jig (in `Lint`: none that has the mode) yields `MissingTool` (nothing would be
+    /// proven).
     pub async fn run(
         &self,
         mode: JigMode,
@@ -195,7 +205,15 @@ impl JigRegistry {
         base: Option<&CommitSha>,
         env: &BTreeMap<String, String>,
     ) -> Result<CheckOutcome, CheckError> {
-        if self.jigs.is_empty() {
+        let jigs: Vec<&JigSpec> = self
+            .jigs
+            .iter()
+            .filter(|j| {
+                mode != JigMode::Lint
+                    || (j.source == JigSource::BuiltIn && LINT_JIGS.contains(&j.id.as_str()))
+            })
+            .collect();
+        if jigs.is_empty() {
             return Ok(ctx.outcome(
                 mode.proof_kind(),
                 CheckStatus::MissingTool,
@@ -205,7 +223,7 @@ impl JigRegistry {
             ));
         }
         let mut args = vec!["--mode".to_owned(), mode.as_str().to_owned()];
-        if mode == JigMode::Fast {
+        if mode != JigMode::Full {
             let base = base.unwrap_or(&ctx.base_sha);
             args.extend(["--base".to_owned(), base.as_str().to_owned()]);
         }
@@ -217,8 +235,7 @@ impl JigRegistry {
         let mut extra = env.clone();
         extra.insert("SWARM_CHECK_MODE".to_owned(), mode.as_str().to_owned());
         let env = ctx.env_for(&extra);
-        let scripts: Vec<Script<'_>> = self
-            .jigs
+        let scripts: Vec<Script<'_>> = jigs
             .iter()
             .map(|j| Script {
                 label: &j.id,

@@ -20,6 +20,7 @@ Python jig commands (run in <dir>):
         python -m compileall -q . (fallback if no linter/typechecker ran)
   fast --base <sha>: ruff / mypy / pyright on the .py files changed since <sha>
         (committed, uncommitted or untracked); skips when no .py file changed
+  lint [--base <sha>]: only the ruff step of fast (compileall without ruff)
   full: fast steps plus:
         pytest -q (when installed)
 EOF
@@ -59,10 +60,12 @@ EOF
   esac
 done
 
+lint_only=""
 case "$mode" in
   fast|full) ;;
+  lint) mode=fast; lint_only=1 ;;
   *)
-    echo "python jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    echo "python jig: invalid --mode '$mode' (expected 'fast', 'full' or 'lint')"
     exit 2
     ;;
 esac
@@ -361,6 +364,7 @@ ruff_pid=$!
   fi
   has_pyright_cfg=""
   { [ -f "$dir/pyrightconfig.json" ] || pyproject_has '\[tool\.pyright'; } && has_pyright_cfg="1"
+  [ -n "$lint_only" ] && exit 0
   run_type_tool "mypy" "$has_mypy_cfg" "$@"
   rc_mypy=$?
   if [ -z "$type_missing" ] && { [ -n "$has_pyright_cfg" ] || [ "$rc_mypy" -eq 127 ]; }; then
