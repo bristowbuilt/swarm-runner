@@ -89,40 +89,41 @@ impl RunCtx {
         &self,
         spec: &TurnSpec,
     ) -> Result<Option<ParsedTurn<T>>, EngineError> {
-        let Some(reply) = self.run_turn(spec).await? else {
-            return Ok(None);
-        };
-        let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
-            Ok(value) => {
-                return Ok(Some(ParsedTurn {
-                    value,
-                    step: reply.step,
-                }));
-            }
-            Err(err) => err,
-        };
-        let mut retry = spec.clone();
-        let _ = write!(
-            retry.brief,
-            "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
-             contract below says.\n"
-        );
-        let Some(reply) = self.run_turn(&retry).await? else {
-            return Ok(None);
-        };
-        match parse_reply(reply.submission.as_ref(), &reply.text) {
-            Ok(value) => Ok(Some(ParsedTurn {
-                value,
-                step: reply.step,
-            })),
-            Err(err) => {
-                let record = self.store.get_member(&spec.member).await?;
-                let model = record.map_or_else(String::new, |r| {
-                    format!("{}/{}", r.record.provider, r.record.model)
-                });
-                let reason = format!("the reply did not follow the reply contract: {err}");
-                self.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
-                Ok(None)
+        // A malformed reply, an empty delivery and a refused tool share one correction.
+        let mut corrected = false;
+        let mut retry = None;
+        loop {
+            let Some(reply) = self
+                .run_turn_with_correction(retry.as_ref().unwrap_or(spec), &mut corrected)
+                .await?
+            else {
+                return Ok(None);
+            };
+            match parse_reply(reply.submission.as_ref(), &reply.text) {
+                Ok(value) => {
+                    return Ok(Some(ParsedTurn {
+                        value,
+                        step: reply.step,
+                    }));
+                }
+                Err(err) if !corrected => {
+                    corrected = true;
+                    let mut next = spec.clone();
+                    let _ = write!(
+                        next.brief,
+                        "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply contract below says.\n"
+                    );
+                    retry = Some(next);
+                }
+                Err(err) => {
+                    let record = self.store.get_member(&spec.member).await?;
+                    let model = record.map_or_else(String::new, |r| {
+                        format!("{}/{}", r.record.provider, r.record.model)
+                    });
+                    let reason = format!("the reply did not follow the reply contract: {err}");
+                    self.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
+                    return Ok(None);
+                }
             }
         }
     }
@@ -381,35 +382,29 @@ pub(crate) fn minutes(limit: Option<u32>) -> Option<Duration> {
     limit.map(|m| Duration::from_secs(u64::from(m) * 60))
 }
 
-/// Action for a failed turn that aborted after one or more refused tool calls.
-pub(crate) enum RefusedToolAction {
-    /// Retry once with a corrective brief naming the refused tool call and allowed tools.
-    CorrectiveRetry(Box<TurnSpec>),
-    /// The single corrective retry also failed with a refused tool call; escalate now.
-    Escalate,
-}
-
-/// Checks whether a failed turn ended with a refused-tool abort (`is_refused_tool_error`).
-/// Returns `Some(CorrectiveRetry)` on the first refusal (setting `*retried = true`),
-/// `Some(Escalate)` on a repeated refusal, or `None` for non-refusal failures.
-pub(crate) fn check_refused_tool_retry(
+/// Classify missing delivery after MCP rescue and before recording attempt usage.
+/// Preserve terminal driver failures and explicit submissions, including zero findings.
+pub(crate) fn delivery_correction(
     spec: &TurnSpec,
-    result: &Result<TurnOutcome, DriverError>,
-    retried: &mut bool,
-) -> Option<RefusedToolAction> {
-    let reason = refused_tool_reason(result)?;
-    if *retried {
-        return Some(RefusedToolAction::Escalate);
+    result: &mut Result<TurnOutcome, DriverError>,
+    has_submission: bool,
+) -> Option<Box<TurnSpec>> {
+    if has_submission {
+        return None;
     }
-    *retried = true;
-    tracing::warn!(
-        member = %spec.member,
-        reason,
-        "retrying turn once with corrective brief after refused tool call"
-    );
-    Some(RefusedToolAction::CorrectiveRetry(Box::new(
-        refused_tool_retry_spec(spec, reason),
-    )))
+    if let Some(reason) = refused_tool_reason(result) {
+        return Some(Box::new(refused_tool_retry_spec(spec, reason)));
+    }
+    let outcome = result.as_mut().ok()?;
+    if outcome.status != TurnStatus::Completed || !outcome.final_text.trim().is_empty() {
+        return None;
+    }
+    let reason = swarm_core::ports::EMPTY_RESPONSE_ERROR;
+    outcome.status = TurnStatus::Failed(reason.to_owned());
+    outcome.error = Some(reason.to_owned());
+    let mut retry = spec.clone();
+    retry.brief.push_str("\n\nThe previous turn ended without a response. Submit the required result via MCP or return the JSON reply directly.\n");
+    Some(Box::new(retry))
 }
 
 fn refused_tool_reason(result: &Result<TurnOutcome, DriverError>) -> Option<&str> {

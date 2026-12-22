@@ -71,6 +71,20 @@ pub enum Fault {
     Environment,
 }
 
+/// Canonical error prefix for an ACP turn that ended with empty output after one or more
+/// permission requests were refused.
+pub const REFUSED_TOOL_ERROR_PREFIX: &str =
+    "ACP turn produced no output after refused tool call(s): ";
+
+/// Returns `true` when `msg` is a refused-tool abort error produced by the driver.
+pub fn is_refused_tool_error(msg: &str) -> bool {
+    msg.trim_start().starts_with(REFUSED_TOOL_ERROR_PREFIX)
+}
+
+/// A driver completed without delivering a reply through either supported channel.
+pub const EMPTY_RESPONSE_ERROR: &str =
+    "Empty response: no assistant text or accepted MCP submission";
+
 /// Terminal classification of one agent turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

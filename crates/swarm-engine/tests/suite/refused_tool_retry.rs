@@ -269,7 +269,7 @@ async fn repeated_refused_tool_abort_escalates_with_clear_error_without_json_mis
         move |req| {
             if req.lens == Some(VerifierLens::BlindJudge) && req.member.as_str() == "judge-1-1" {
                 attempts_cl.fetch_add(1, Ordering::SeqCst);
-                return Ok(refused_tool_outcome("execute: bash"));
+                return Ok(refused_tool_outcome("execute: bash grep billing"));
             }
             respond(req, &script)
         },
@@ -296,6 +296,7 @@ async fn repeated_refused_tool_abort_escalates_with_clear_error_without_json_mis
         2,
         "must stop after initial attempt + 1 corrective retry (no RecoveryPolicy retries)"
     );
+    assert!(card.title.contains("tool request was denied"));
     let card_text = format!("{}\n{}", card.title, card.body);
     assert!(
         card_text.contains(REFUSED_TOOL_ERROR_PREFIX) && card_text.contains("execute: bash"),
@@ -452,5 +453,65 @@ async fn non_blind_refused_tool_retry_omits_blind_only_tool_hints() -> Res<()> {
     }
 
     h.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_and_malformed_judge_replies_share_one_correction() -> Res<()> {
+    for (first, second) in [("  ", ""), ("invalid", ""), ("", "invalid")] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let script = Script::default();
+        let h = Harness::with_handler(
+            true,
+            ProjectCheckRegistry::new(),
+            move |req| {
+                if req.lens == Some(VerifierLens::BlindJudge) && req.member.as_str() == "judge-1-1"
+                {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let mut outcome = clean_judge_reply(req);
+                    outcome.final_text = if n == 0 { first } else { second }.to_owned();
+                    return Ok(outcome);
+                }
+                respond(req, &script)
+            },
+            |_| {},
+        )
+        .await?;
+        let run = h
+            .engine
+            .launch_run(
+                spec(
+                    &h.repo_entry.id,
+                    "empty-judge",
+                    "tickets: rr5",
+                    Rigour::Standard,
+                    None,
+                ),
+                Actor::Owner,
+            )
+            .await?;
+        let card = wait_env_card(&h, &run).await?;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(card.body.contains("Empty response"), second.is_empty());
+        assert_eq!(
+            card.title.contains("returned no text or MCP submission"),
+            second.is_empty()
+        );
+        let turns = h.engine.list_turn_usage(&run, false).await?;
+        let judge: Vec<_> = turns
+            .iter()
+            .filter(|t| t.member.as_str() == "judge-1-1")
+            .collect();
+        assert_eq!(judge.len(), 2);
+        for (turn, text) in judge.iter().zip([first, second]) {
+            if text.trim().is_empty() {
+                assert!(
+                    matches!(&turn.outcome, TurnStatus::Failed(reason) if reason.contains("Empty response"))
+                );
+            }
+        }
+        h.engine.shutdown().await;
+    }
     Ok(())
 }
