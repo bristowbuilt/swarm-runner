@@ -267,7 +267,7 @@ pub(crate) async fn run_turn_with_activity(
 
 /// Gives the turn a throwaway `CODEX_HOME`: Codex needs writable databases and locks there even
 /// for ephemeral turns, and agents must never write the owner's whole Codex home. Only the login
-/// (writable, or a token refreshed mid-turn would be lost and sign the owner out) and, unless
+/// and its lock (writable, or a token refreshed mid-turn would be lost and sign the owner out) and, unless
 /// blind, the session store (for `resume`) link back to the real one.
 #[cfg(unix)]
 fn isolated_request(req: &TurnRequest) -> std::io::Result<(TurnRequest, tempfile::TempDir)> {
@@ -278,17 +278,26 @@ fn isolated_request(req: &TurnRequest) -> std::io::Result<(TurnRequest, tempfile
         .env
         .get("CODEX_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .filter(|p| p.is_absolute())
         .or_else(|| swarm_sandbox::platform::user_home_dir().map(|p| p.join(".codex")))
         .ok_or_else(|| std::io::Error::other("no Codex home"))?;
-    let home = tempfile::Builder::new().prefix("swarm-codex-").tempdir()?;
+    let home = tempfile::Builder::new()
+        .prefix("swarm-codex-")
+        .tempdir_in(swarm_sandbox::platform::durable_temp_dir())?;
     let path = home.path().canonicalize()?;
     let mut writable = vec![path.clone()];
-    let auth = root.join("auth.json");
-    if auth.is_file() {
-        symlink(&auth, path.join("auth.json"))?;
-        writable.push(auth.canonicalize()?);
+    if root.join("auth.json").is_file() {
+        // Codex locks `auth.lock` while it refreshes, so parallel turns must share that too.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("auth.lock"))?;
+        for file in ["auth.json", "auth.lock"] {
+            symlink(root.join(file), path.join(file))?;
+            writable.push(root.join(file).canonicalize()?);
+        }
     }
     if !req.blinded {
         let sessions = root.join("sessions");

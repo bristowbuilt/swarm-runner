@@ -90,6 +90,17 @@ fn codex_args_read_the_prompt_from_stdin_after_the_resumed_session() -> R {
 }
 
 #[test]
+fn codex_turn_policy_adds_no_generic_session_writes() -> R {
+    let scene = Scene::new()?;
+    let req = scene.request(DriverKind::CodexCli, "codex", PROMPT)?;
+    assert_eq!(
+        turn_policy(&req).writable_session_dirs,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
 fn pi_blind_turns_run_without_session_mcp_skills_or_prompt_templates() -> R {
     let scene = Scene::new()?;
     let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;

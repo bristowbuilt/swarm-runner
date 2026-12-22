@@ -105,8 +105,8 @@ pub fn render_bwrap_args_with_path(
             bind(&mut out, "--ro-bind", &dir, &dir)?;
         }
     }
-    for dir in sessions.iter().filter(|d| d.is_dir()) {
-        bind(&mut out, "--bind", dir, dir)?;
+    for path in sessions.iter().filter(|p| p.exists()) {
+        bind(&mut out, "--bind", path, path)?;
     }
     let mut masked_dirs = Vec::new();
     for path in &denied {

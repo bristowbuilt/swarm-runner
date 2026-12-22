@@ -101,7 +101,8 @@ const TRANSCRIPT_STORES: &[&str] = &[
 fn session_stores(driver: DriverKind) -> &'static [&'static str] {
     match driver {
         DriverKind::ClaudeCli => &[".claude/projects", ".claude/debug", ".claude/todos"],
-        DriverKind::CodexCli => &[".codex/sessions", ".codex/log"],
+        // `codex_cli` grants its throwaway home and the owner's session store itself.
+        DriverKind::CodexCli => &[],
         DriverKind::PiRpc => &[".pi/agent/sessions"],
         // Never `bin/` or `settings.json`: the agent must not rewrite its own binary or config.
         DriverKind::Acp => &[

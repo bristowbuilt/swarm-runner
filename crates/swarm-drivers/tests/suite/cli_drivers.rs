@@ -178,8 +178,8 @@ printf '{"type":"turn.completed","usage":{}}\n'
 "#,
     )?;
     for (blinded, seen) in [
-        (false, "auth.json sessions state.sqlite"),
-        (true, "auth.json state.sqlite"),
+        (false, "auth.json auth.lock sessions state.sqlite"),
+        (true, "auth.json auth.lock state.sqlite"),
     ] {
         std::fs::write(real.join("auth.json"), "old")?;
         let mut req = scene.request(DriverKind::CodexCli, &fake, "x")?;

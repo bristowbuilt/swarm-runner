@@ -59,7 +59,7 @@ fn read_only_binds_worktree_read_only_and_skips_caches() -> R {
 }
 
 #[test]
-fn git_pointer_is_rebound_read_only_and_session_dirs_writable() -> R {
+fn git_pointer_is_rebound_read_only_and_session_paths_writable() -> R {
     let tmp = tempfile::tempdir()?;
     let wt = path_str(tmp.path())?;
     let git = tmp.path().join(".git");
@@ -69,13 +69,21 @@ fn git_pointer_is_rebound_read_only_and_session_dirs_writable() -> R {
     std::fs::create_dir(&session)?;
     let session = path_str(&session)?;
     let mut p = policy(SandboxMode::Enforced, &wt, true);
-    p.writable_session_dirs = vec![session.clone(), "/nonexistent-swarm/s".to_owned()];
+    let login = tmp.path().join("auth.json");
+    std::fs::write(&login, "")?;
+    let login = path_str(&login)?;
+    p.writable_session_dirs = vec![
+        session.clone(),
+        login.clone(),
+        "/nonexistent-swarm/s".to_owned(),
+    ];
     let out = render(&p, &[])?;
     assert!(
         has_seq(&out, &["--ro-bind", &wt, &wt, "--ro-bind", &git, &git]),
         "{out:?}"
     );
     assert!(has_seq(&out, &["--bind", &session, &session]), "{out:?}");
+    assert!(has_seq(&out, &["--bind", &login, &login]), "{out:?}");
     assert!(!out.iter().any(|a| a == "/nonexistent-swarm/s"), "{out:?}");
     p.read_only = false;
     let out = render(&p, &[])?;

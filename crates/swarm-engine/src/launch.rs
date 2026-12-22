@@ -366,7 +366,7 @@ async fn prepare_launch(
         .collect();
     if spec.rigour.requires_blind_council() && families.is_empty() {
         return Err(preflight(
-            "this rigour needs a blind council but no blind-capable model family is healthy",
+            "this rigour needs a blind council but no model family is healthy",
         ));
     }
     Ok((prepared, resolved_models, families))
