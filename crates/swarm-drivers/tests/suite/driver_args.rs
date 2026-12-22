@@ -84,6 +84,7 @@ fn codex_args_read_the_prompt_from_stdin_after_the_resumed_session() -> R {
     req.blinded = true;
     let blind = codex_cli::build_args(&req, &[]);
     assert!(off(&blind, "shell_tool") && off(&blind, "unified_exec") && off(&blind, "apps"));
+    assert!(blind.contains(&"agents.enabled=false".to_owned()));
     assert!(blind.contains(&"--ephemeral".to_owned()) && !blind.contains(&"resume".to_owned()));
     Ok(())
 }

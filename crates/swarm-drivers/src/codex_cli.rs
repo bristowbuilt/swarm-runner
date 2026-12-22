@@ -100,6 +100,8 @@ pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
                 "-c",
                 "web_search=\"disabled\"",
                 "-c",
+                "agents.enabled=false",
+                "-c",
                 "project_doc_max_bytes=0",
             ]
             .map(str::to_owned),
@@ -107,7 +109,6 @@ pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
         disabled.extend([
             "shell_tool",
             "unified_exec",
-            "multi_agent",
             "view_image",
             "image_generation",
         ]);
