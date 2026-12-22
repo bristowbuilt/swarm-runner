@@ -43,7 +43,6 @@ impl ModelChoice {
 pub(crate) struct RouteRequest<'a> {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
-    pub blinded: bool,
     /// Family of the author/builder whose work a verifier reviews.
     pub avoid_family: Option<&'a ModelFamily>,
     /// Additional families to avoid on a best-effort basis (e.g. `TraceAudit` avoiding
@@ -65,7 +64,7 @@ pub fn default_model_for(driver: DriverKind) -> RoleModelOverride {
         DriverKind::Acp => ("antigravity", "gemini-4-neon-medium"),
         DriverKind::PiRpc => ("deepseek", "deepseek/deepseek-flash"),
         DriverKind::ClaudeCli => ("anthropic", "opus"),
-        DriverKind::CodexCli => ("openai", "gpt-5.4"),
+        DriverKind::CodexCli => ("openai", "gpt-6.2-sol"),
     };
     RoleModelOverride {
         driver,
@@ -121,14 +120,8 @@ pub(crate) fn healthy_families(
     configured_models(config, available_drivers)
         .into_iter()
         .filter(|c| available_drivers.contains(&c.driver))
-        .filter(|c| driver_allowed(c.driver, true))
         .map(|c| c.family)
         .collect()
-}
-
-/// Codex has no shell-free tool mode, so it never serves blind turns.
-fn driver_allowed(driver: DriverKind, blinded: bool) -> bool {
-    !(driver == DriverKind::CodexCli && blinded)
 }
 
 /// Lenses that must not share a family with the work they review (when another is healthy).
@@ -157,13 +150,6 @@ pub(crate) fn route(
         if !available_drivers.contains(&reassigned.driver) {
             return Err(EngineError::Preflight(format!(
                 "reassigned driver {:?} for {}/{} is not available on this host",
-                reassigned.driver, reassigned.provider, reassigned.model
-            )));
-        }
-        if !driver_allowed(reassigned.driver, req.blinded) {
-            return Err(EngineError::Preflight(format!(
-                "reassigned driver {:?} for {}/{} has no shell-free tool mode and cannot serve \
-                 blind turns",
                 reassigned.driver, reassigned.provider, reassigned.model
             )));
         }
@@ -203,7 +189,6 @@ pub(crate) fn route(
         .chain(configured_models(config, available_drivers))
     {
         let usable = available_drivers.contains(&choice.driver)
-            && driver_allowed(choice.driver, req.blinded)
             && !req.exclude.iter().any(|x| x.same_model(&choice))
             && !pool.iter().any(|c| c.same_model(&choice));
         if usable {
@@ -278,7 +263,6 @@ pub(crate) fn resolve_model_choice(
     driver: Option<DriverKind>,
     provider: &str,
     model: &str,
-    blinded: bool,
 ) -> Result<ModelChoice, EngineError> {
     let (provider, model) = (provider.trim(), model.trim());
     if provider.is_empty() || model.is_empty() {
@@ -309,12 +293,6 @@ pub(crate) fn resolve_model_choice(
         return Err(EngineError::Preflight(format!(
             "driver {:?} for {}/{} is not available on this host",
             choice.driver, choice.provider, choice.model
-        )));
-    }
-    if !driver_allowed(choice.driver, blinded) {
-        return Err(EngineError::InvalidInput(format!(
-            "driver {:?} has no shell-free tool mode and cannot serve blind turns",
-            choice.driver
         )));
     }
     Ok(choice)
@@ -396,8 +374,7 @@ fn zero_config_lens_choice(
     let fits_avoid =
         !cross_family_lens(req.lens) || req.avoid_family.is_none_or(|a| a != &candidate.family);
     let not_excluded = !req.exclude.iter().any(|x| x.same_model(&candidate));
-    (fits_want && fits_avoid && not_excluded && driver_allowed(candidate.driver, req.blinded))
-        .then_some(candidate)
+    (fits_want && fits_avoid && not_excluded).then_some(candidate)
 }
 
 #[cfg(test)]

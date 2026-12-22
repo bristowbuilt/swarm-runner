@@ -277,7 +277,7 @@ fn effective_lens_and_member_models_honor_member_over_lens_over_role() -> R {
     assert_eq!(base.len(), ALL_VERIFIER_LENSES.len());
     assert_eq!(base[&VerifierLens::PlanReview].model, "gemini-plan");
     assert_eq!(base[&VerifierLens::DiffReview].model, "gpt-5.4");
-    assert_eq!(base[&VerifierLens::BlindJudge].driver, DriverKind::Acp);
+    assert_eq!(base[&VerifierLens::BlindJudge].driver, DriverKind::CodexCli);
 
     // Order in reassignments does not weaken Member > Lens > Role precedence.
     let pins = vec![

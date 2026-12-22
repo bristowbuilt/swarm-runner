@@ -9,7 +9,6 @@ use swarm_core::scheduler::{
     RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
     check_decision_resolution_authority,
 };
-use swarm_core::types::{RoleId, VerifierLens};
 
 use crate::error::EngineError;
 use crate::manager::{DecisionResolution, EngineManager};
@@ -253,14 +252,12 @@ impl EngineManager {
     ) -> Result<ModelReassignment, EngineError> {
         let (config, available) = self.effective_config_and_drivers(run_id).await?;
         let members = self.list_members(run_id).await?;
-        let blinded = is_blind_target(snap, &members, &spec.target);
         let choice = resolve_model_choice(
             &config,
             &available,
             spec.driver,
             &spec.provider,
             &spec.model,
-            blinded,
         )?;
         let family_rule_override = validate_reassignment(
             &config,
@@ -323,25 +320,6 @@ impl EngineManager {
             _ => Err(EngineError::InvalidInput(format!(
                 "decision card '{card_id}' covers multiple members ({members:?}); pass target explicitly"
             ))),
-        }
-    }
-}
-
-fn is_blind_target(
-    snap: &RunSnapshot,
-    members: &[swarm_core::types::MemberRecord],
-    target: &ModelTarget,
-) -> bool {
-    match target {
-        ModelTarget::Lens(VerifierLens::BlindJudge) => true,
-        ModelTarget::Role(RoleId::Verifier) => snap.rigour.requires_blind_council(),
-        ModelTarget::Lens(_) | ModelTarget::Role(_) => false,
-        ModelTarget::Member(member) => {
-            snap.council
-                .as_ref()
-                .is_some_and(|c| c.expected_judges.iter().any(|(m, _)| m == member))
-                || members.iter().any(|m| &m.name == member && m.blinded)
-                || member.as_str().starts_with("judge-")
         }
     }
 }

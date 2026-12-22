@@ -33,6 +33,106 @@ fn pytest_summary_and_collection_errors() {
     assert_eq!(parse_test_counts("==== 1 error in 0.10s ===="), None);
 }
 
+pub(super) const UNITTEST_FAILURE: &str = "\
+test_add (test_math.MathTests.test_add) ... FAIL
+======================================================================
+FAIL: test_add (test_math.MathTests.test_add)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File \"test_math.py\", line 6, in test_add
+    self.assertEqual(add(1, 2), 3, 'unittest.loader._FailedTest')
+AssertionError: 2 != 3 : unittest.loader._FailedTest
+----------------------------------------------------------------------
+Ran 1 test in 0.003s
+
+FAILED (failures=1)
+";
+
+pub(super) const UNITTEST_MIXED: &str = "\
+test_add (test_math.MathTests.test_add) ... FAIL
+test_value (test_math.MathTests.test_value) ... ERROR
+test_optional (test_math.MathTests.test_optional) ... skipped 'optional'
+test_fixed (test_math.MathTests.test_fixed) ... unexpected success
+test_subtract (test_math.MathTests.test_subtract) ... ok
+ERROR: test_value (test_math.MathTests.test_value)
+AttributeError: 'NoneType' object has no attribute 'value'
+----------------------------------------------------------------------
+Ran 5 tests in 0.003s
+
+FAILED (failures=1, errors=1, skipped=1, unexpected successes=1)
+";
+
+pub(super) const UNITTEST_OK: &str = "Ran 1 test in 0.003s\n\nOK\n";
+pub(super) const UNITTEST_SKIPPED: &str = "Ran 3 tests in 0.003s\n\nOK (skipped=1)\n";
+pub(super) const UNITTEST_LOADER_ERROR: &str = "\
+test_broken (unittest.loader._FailedTest.test_broken) ... ERROR
+ERROR: test_broken (unittest.loader._FailedTest.test_broken)
+ImportError: Failed to import test module: test_broken
+----------------------------------------------------------------------
+Ran 1 test in 0.003s
+
+FAILED (errors=1)
+";
+
+pub(super) fn unittest_mixed_collection_error() -> String {
+    format!(
+        "test_add (test_math.MathTests.test_add) ... ok\n{}",
+        UNITTEST_LOADER_ERROR.replace("Ran 1 test", "Ran 2 tests")
+    )
+}
+
+#[test]
+fn unittest_counts_failures_errors_and_unexpected_successes() {
+    assert_eq!(parse_test_counts(UNITTEST_FAILURE), Some(counts(1, 1)));
+    assert!(!has_build_error(UNITTEST_FAILURE));
+    assert_eq!(parse_test_counts(UNITTEST_MIXED), Some(counts(4, 3)));
+    assert!(!has_build_error(UNITTEST_MIXED));
+}
+
+#[test]
+fn unittest_counts_passing_runs_excluding_skips() {
+    assert_eq!(parse_test_counts(UNITTEST_OK), Some(counts(1, 0)));
+    assert_eq!(parse_test_counts(UNITTEST_SKIPPED), Some(counts(2, 0)));
+    assert_eq!(
+        parse_test_counts("Ran 1 test in 0.003s\n\nOK (skipped=1)"),
+        Some(counts(0, 0))
+    );
+}
+
+#[test]
+fn unittest_loader_errors_are_build_errors_even_when_other_tests_run() {
+    let mixed = unittest_mixed_collection_error();
+    for (output, total) in [(UNITTEST_LOADER_ERROR, 1), (mixed.as_str(), 2)] {
+        assert_eq!(parse_test_counts(output), Some(counts(total, 1)));
+        assert!(has_build_error(output));
+    }
+    assert!(has_build_error(
+        "test_broken (unittest.loader._FailedTest.test_broken) ... ERROR"
+    ));
+    assert!(has_build_error(
+        "ERROR: test_broken (unittest.loader._FailedTest.test_broken)"
+    ));
+    // Python 3.10 and older.
+    assert!(has_build_error(
+        "ERROR: test_broken (unittest.loader._FailedTest)"
+    ));
+}
+
+#[test]
+fn unittest_requires_a_paired_summary_and_preserves_other_formats() {
+    for output in [
+        "test_add (test_math.MathTests.test_add) ... FAIL",
+        "Ran 1 test in 0.003s",
+        "OK",
+        "FAILED (failures=1)",
+        "Ran 1 test in 0.003s\nUnrelated output\nOK",
+    ] {
+        assert_eq!(parse_test_counts(output), None, "{output}");
+    }
+    let mixed = format!("{UNITTEST_FAILURE}--- PASS: TestAdd (0.00s)\nPASS\n");
+    assert_eq!(parse_test_counts(&mixed), Some(counts(1, 0)));
+}
+
 #[test]
 fn tap_plan_and_not_ok_lines() {
     let out = "TAP version 13\n1..3\nok 1 - a\nnot ok 2 - b\nok 3 - c\n";

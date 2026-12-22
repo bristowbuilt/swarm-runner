@@ -71,8 +71,32 @@ fn codex_args_read_the_prompt_from_stdin_after_the_resumed_session() -> R {
     assert_eq!(args.last().map(String::as_str), Some("-"));
     req.session_id = Some("thread-9".to_owned());
     let resumed = codex_cli::build_args(&req, &[]);
-    assert_eq!(resumed.get(1).map(String::as_str), Some("resume"));
-    assert!(resumed.ends_with(&["--".to_owned(), "thread-9".to_owned(), "-".to_owned()]));
+    assert!(resumed.ends_with(&[
+        "resume".to_owned(),
+        "--".to_owned(),
+        "thread-9".to_owned(),
+        "-".to_owned()
+    ]));
+    let off = |args: &[String], what: &str| args.windows(2).any(|w| w == ["--disable", what]);
+    assert!(resumed.contains(&"--ignore-user-config".to_owned()));
+    assert!(off(&resumed, "apps") && !off(&resumed, "shell_tool"));
+
+    req.blinded = true;
+    let blind = codex_cli::build_args(&req, &[]);
+    assert!(off(&blind, "shell_tool") && off(&blind, "unified_exec") && off(&blind, "apps"));
+    assert!(blind.contains(&"agents.enabled=false".to_owned()));
+    assert!(blind.contains(&"--ephemeral".to_owned()) && !blind.contains(&"resume".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn codex_turn_policy_adds_no_generic_session_writes() -> R {
+    let scene = Scene::new()?;
+    let req = scene.request(DriverKind::CodexCli, "codex", PROMPT)?;
+    assert_eq!(
+        turn_policy(&req).writable_session_dirs,
+        Vec::<String>::new()
+    );
     Ok(())
 }
 

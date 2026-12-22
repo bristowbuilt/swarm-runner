@@ -15,11 +15,9 @@
 # - Reviewing lenses (`plan_review`, `spec_review`, `diff_review`, `blind_judge`)
 #   avoid sharing a family with the work they review whenever another healthy
 #   family is configured.
-# - `codex_cli` has no shell-free tool mode, so it cannot serve `blind_judge`
-#   turns and does not count toward blind-council healthy families. Use
-#   `claude_cli`, `acp`, or `pi_rpc` (which accepts "provider/model" in `model`)
-#   for blind turns; having three blind-capable families healthy unlocks all
-#   three blind-judge council slots.
+# - Every driver, `codex_cli` included, can serve every role and lens. Having three
+#   families healthy unlocks all three blind-judge council slots.
+#   (`pi_rpc` accepts "provider/model" in `model`.)
 #
 # Per-run overrides via `--models-json`:
 # - Pass `--models-json` to `swarm-runner run` to override `default`, `roles`,

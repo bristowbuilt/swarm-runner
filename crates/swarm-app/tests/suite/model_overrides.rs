@@ -431,10 +431,10 @@ async fn lens_cross_family_enforcement_and_mcp_exclusivity() -> Res<()> {
         .await.err().ok_or("expected hub-mcp cross-family rejection")?;
     assert!(mcp_err.contains("cross-family"), "{mcp_err}");
 
-    // BlindJudge rejects CodexCli (no shell-free tool mode).
-    let blind_err = mcp_call(&h.mcp, "reassign_model", json!({ "run_id": run, "lens": "blind_judge", "driver": "codex_cli", "provider": "openai", "model": "gpt-5" }))
-        .await.err().ok_or("expected BlindJudge CodexCli rejection")?;
-    assert!(blind_err.contains("no shell-free tool mode"), "{blind_err}");
+    // The OpenAI slot is already occupied. Codex must obey council diversity.
+    let err = mcp_call(&h.mcp, "reassign_model", json!({ "run_id": run, "lens": "blind_judge", "driver": "codex_cli", "provider": "openai", "model": "gpt-5" }))
+        .await.err().ok_or("expected duplicate council family rejection")?;
+    assert!(err.contains("cross-family council judge rule"), "{err}");
 
     // Valid cross-family lens reassign succeeds over hub-mcp.
     mcp_call(&h.mcp, "reassign_model", json!({ "run_id": run, "lens": "diff_review", "driver": "codex_cli", "provider": "openai", "model": "gpt-5-diff" })).await?;

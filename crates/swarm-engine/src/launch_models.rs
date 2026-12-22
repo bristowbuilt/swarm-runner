@@ -7,7 +7,6 @@ use swarm_core::config::{
 };
 use swarm_core::controls::Actor;
 use swarm_core::ports::DriverKind;
-use swarm_core::types::VerifierLens;
 
 use crate::error::EngineError;
 use crate::model_router::{ModelChoice, configured_models, infer_driver};
@@ -72,18 +71,17 @@ pub(crate) fn resolve_launch_models(
     let default = models
         .default
         .as_ref()
-        .map(|spec| resolve_one(spec, "models.default", false, &pool, available))
+        .map(|spec| resolve_one(spec, "models.default", &pool, available))
         .transpose()?;
     let mut roles = std::collections::BTreeMap::new();
     for (role, spec) in &models.roles {
         let label = format!("models.roles.{role}");
-        roles.insert(*role, resolve_one(spec, &label, false, &pool, available)?);
+        roles.insert(*role, resolve_one(spec, &label, &pool, available)?);
     }
     let mut lenses = std::collections::BTreeMap::new();
     for (lens, spec) in &models.lenses {
         let label = format!("models.lenses.{lens}");
-        let blinded = *lens == VerifierLens::BlindJudge;
-        lenses.insert(*lens, resolve_one(spec, &label, blinded, &pool, available)?);
+        lenses.insert(*lens, resolve_one(spec, &label, &pool, available)?);
     }
     Ok(Some(ResolvedRunModels {
         default,
@@ -95,7 +93,6 @@ pub(crate) fn resolve_launch_models(
 fn resolve_one(
     spec: &RunModelSpec,
     label: &str,
-    blinded: bool,
     pool: &[ModelChoice],
     available: &[DriverKind],
 ) -> Result<RoleModelOverride, EngineError> {
@@ -108,11 +105,6 @@ fn resolve_one(
     if !available.contains(&driver) {
         return Err(EngineError::Preflight(format!(
             "{label}: driver {driver:?} for {provider}/{model} is not available on this host"
-        )));
-    }
-    if driver == DriverKind::CodexCli && blinded {
-        return Err(EngineError::InvalidInput(format!(
-            "{label}: driver {driver:?} has no shell-free tool mode and cannot serve blind turns"
         )));
     }
     let command = match &spec.command {

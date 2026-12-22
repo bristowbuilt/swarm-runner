@@ -9,14 +9,12 @@ use super::{
 fn req<'a>(
     role: RoleId,
     lens: Option<VerifierLens>,
-    blinded: bool,
     avoid_family: Option<&'a ModelFamily>,
     want_family: Option<&'a ModelFamily>,
 ) -> RouteRequest<'a> {
     RouteRequest {
         role,
         lens,
-        blinded,
         avoid_family,
         extra_avoid_families: &[],
         want_family,
@@ -28,22 +26,21 @@ fn req<'a>(
 
 fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineError> {
     let drivers = [DriverKind::Acp, DriverKind::PiRpc, DriverKind::ClaudeCli];
-    let pick = |role, lens, blinded, avoid, want| {
-        route(config, &drivers, &req(role, lens, blinded, avoid, want)).map(|c| c.model)
+    let pick = |role, lens, avoid, want| {
+        route(config, &drivers, &req(role, lens, avoid, want)).map(|c| c.model)
     };
     assert_eq!(
-        pick(RoleId::Coordinator, None, false, None, None)?,
+        pick(RoleId::Coordinator, None, None, None)?,
         "gemini-4-neon-medium"
     );
     assert_eq!(
-        pick(RoleId::Builder, None, false, None, None)?,
+        pick(RoleId::Builder, None, None, None)?,
         "gemini-4-neon-medium"
     );
     assert_eq!(
         pick(
             RoleId::Verifier,
             Some(VerifierLens::DiffReview),
-            false,
             Some(&ModelFamily::Gemini),
             None
         )?,
@@ -53,7 +50,6 @@ fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineEr
         pick(
             RoleId::Verifier,
             Some(VerifierLens::PlanReview),
-            false,
             Some(&ModelFamily::Gemini),
             None
         )?,
@@ -63,7 +59,6 @@ fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineEr
         pick(
             RoleId::Verifier,
             Some(VerifierLens::BlindJudge),
-            true,
             None,
             Some(&ModelFamily::Claude)
         )?,
@@ -73,7 +68,6 @@ fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineEr
         pick(
             RoleId::Verifier,
             Some(VerifierLens::BlindJudge),
-            true,
             None,
             Some(&ModelFamily::Gemini)
         )?,
@@ -83,20 +77,13 @@ fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineEr
         pick(
             RoleId::Verifier,
             Some(VerifierLens::BlindJudge),
-            true,
             None,
             Some(&ModelFamily::DeepSeek)
         )?,
         "deepseek/deepseek-flash"
     );
     assert_eq!(
-        pick(
-            RoleId::Verifier,
-            Some(VerifierLens::TraceAudit),
-            false,
-            None,
-            None
-        )?,
+        pick(RoleId::Verifier, Some(VerifierLens::TraceAudit), None, None)?,
         "opus"
     );
     Ok(())
@@ -122,9 +109,9 @@ fn zero_config_synthesizes_one_model_per_installed_cli() -> Result<(), crate::En
     let picked = route(
         &config,
         &[DriverKind::CodexCli],
-        &req(RoleId::Builder, None, false, None, None),
+        &req(RoleId::Builder, None, None, None),
     )?;
-    assert_eq!(picked.model, "gpt-5.4");
+    assert_eq!(picked.model, "gpt-6.2-sol");
     let pi = default_model_for(DriverKind::PiRpc);
     assert_eq!(
         (pi.provider.as_str(), pi.model.as_str()),
@@ -191,7 +178,6 @@ fn route_refuses_unfitting_reassignment_instead_of_silently_ignoring_it()
     let mut r = req(
         RoleId::Verifier,
         Some(VerifierLens::BlindJudge),
-        true,
         None,
         Some(&ModelFamily::Gemini),
     );
@@ -202,7 +188,6 @@ fn route_refuses_unfitting_reassignment_instead_of_silently_ignoring_it()
     let mut author_collision = req(
         RoleId::Verifier,
         Some(VerifierLens::DiffReview),
-        false,
         Some(&ModelFamily::Claude),
         None,
     );
@@ -242,13 +227,7 @@ fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
         route(
             &config,
             &drivers,
-            &req(
-                RoleId::Verifier,
-                Some(VerifierLens::BlindJudge),
-                false,
-                None,
-                None
-            )
+            &req(RoleId::Verifier, Some(VerifierLens::BlindJudge), None, None)
         )?
         .model,
         "helium-pro"
@@ -257,13 +236,7 @@ fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
         route(
             &config,
             &drivers,
-            &req(
-                RoleId::Verifier,
-                Some(VerifierLens::PlanReview),
-                false,
-                None,
-                None
-            )
+            &req(RoleId::Verifier, Some(VerifierLens::PlanReview), None, None)
         )?
         .model,
         "claude-verifier"
@@ -274,13 +247,7 @@ fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
         route(
             &config,
             &drivers,
-            &req(
-                RoleId::Verifier,
-                Some(VerifierLens::PlanReview),
-                false,
-                None,
-                None
-            )
+            &req(RoleId::Verifier, Some(VerifierLens::PlanReview), None, None)
         )?
         .model,
         default_o.model
@@ -293,13 +260,7 @@ fn trace_audit_avoids_builder_and_judge_families_with_one_and_two_family_fallbac
 -> Result<(), crate::EngineError> {
     let config = EffectiveConfig::default();
     let avoids = [ModelFamily::Claude, ModelFamily::Gemini];
-    let mut r = req(
-        RoleId::Verifier,
-        Some(VerifierLens::TraceAudit),
-        false,
-        None,
-        None,
-    );
+    let mut r = req(RoleId::Verifier, Some(VerifierLens::TraceAudit), None, None);
     r.extra_avoid_families = &avoids;
 
     let three = [DriverKind::Acp, DriverKind::PiRpc, DriverKind::ClaudeCli];

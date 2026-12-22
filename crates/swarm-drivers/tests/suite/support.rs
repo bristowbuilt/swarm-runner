@@ -23,7 +23,7 @@ impl Scene {
             .prefix("swarm-drv-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
         let base = std::fs::canonicalize(guard.path())?;
-        for dir in ["bin", "wt", "outside"] {
+        for dir in ["bin", "wt", "outside", "codex"] {
             std::fs::create_dir_all(base.join(dir))?;
         }
         Ok(Self {
@@ -64,7 +64,7 @@ impl Scene {
             model: "test-model".to_owned(),
             workspace_path: path_str(&self.wt())?,
             command: Some(vec![program.to_owned()]),
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("CODEX_HOME".to_owned(), path_str(&self.base.join("codex"))?)]),
             prompt: prompt.to_owned(),
             session_id: None,
             prior_session_cost_micros: None,
@@ -130,9 +130,10 @@ case "$prompt" in *linger*) sleep 30 ;; esac
 /// prompt must come from stdin (argv ends with `-`).
 #[cfg(unix)]
 pub(crate) const FAKE_CODEX: &str = r#"
-mode=new; [ "$2" = "resume" ] && mode=resume
+mode=new
 after=0; first=""
 for a in "$@"; do
+  [ "$a" = resume ] && mode=resume
   if [ "$after" = 1 ] && [ -z "$first" ]; then first="$a"; fi
   [ "$a" = "--" ] && after=1
 done

@@ -84,7 +84,6 @@ pub(crate) fn effective_role_models(
         let req = RouteRequest {
             role,
             lens: None,
-            blinded: false,
             avoid_family: None,
             extra_avoid_families: &[],
             want_family: None,
@@ -132,7 +131,6 @@ pub(crate) fn effective_lens_models(
         let req = RouteRequest {
             role: RoleId::Verifier,
             lens: Some(lens),
-            blinded: lens == VerifierLens::BlindJudge,
             avoid_family: None,
             extra_avoid_families: &[],
             want_family: None,
