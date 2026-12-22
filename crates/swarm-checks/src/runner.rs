@@ -104,7 +104,12 @@ impl CheckRunner {
         };
         let out = could_not_start(&ctx, ProofKind::RedTest, run.await)?;
         let output = out.output_excerpt.as_deref().unwrap_or("");
-        let own = test_paths.iter().any(|p| output.contains(p.as_str()));
+        // The jigs' own command echoes and banners name every file they were given.
+        let own = output
+            .lines()
+            .filter(|l| !l.starts_with("+ ") && !l.ends_with("failed:"))
+            .map(|l| l.replace('\\', "/"))
+            .any(|l| test_paths.iter().any(|p| l.contains(p.as_str())));
         Ok((out.status == CheckStatus::Failed && own).then_some(out))
     }
 
