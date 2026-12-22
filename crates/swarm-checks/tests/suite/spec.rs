@@ -12,6 +12,10 @@ use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 
 use crate::common::{Repo, Res, TestResult, write};
+use crate::counts::{
+    UNITTEST_FAILURE, UNITTEST_LOADER_ERROR, UNITTEST_MIXED, UNITTEST_OK, UNITTEST_SKIPPED,
+    unittest_mixed_collection_error,
+};
 
 const T: Duration = Duration::from_secs(300);
 
@@ -94,6 +98,51 @@ async fn real_failing_non_hollow_test_is_valid_red_evidence() -> TestResult {
     assert!(ev.non_hollow, "{}", ev.detail);
     assert!(ev.is_valid_red_test());
     assert_eq!(run.status, CheckStatus::Passed, "{}", run.summary);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unittest_fallback_output_controls_red_evidence() -> TestResult {
+    let repo = Repo::new()?;
+    let path = "test_math.py";
+    write(
+        &repo.path,
+        path,
+        "import unittest\nfrom app import add\n\nclass MathTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n",
+    )?;
+    let commit = repo.commit("unittest spec")?;
+    let mut spec = draft(&commit)?;
+    spec.test_paths = vec![path.to_owned()];
+    let mixed_collection = unittest_mixed_collection_error();
+    for (output, exit, compiled, total, failed, status) in [
+        (UNITTEST_FAILURE, "1", true, 1, 1, CheckStatus::Passed),
+        (UNITTEST_MIXED, "1", true, 4, 3, CheckStatus::Passed),
+        (UNITTEST_OK, "0", true, 1, 0, CheckStatus::Failed),
+        (UNITTEST_SKIPPED, "0", true, 2, 0, CheckStatus::Failed),
+        (UNITTEST_LOADER_ERROR, "1", false, 1, 1, CheckStatus::Failed),
+        (&mixed_collection, "1", false, 2, 1, CheckStatus::Failed),
+        ("FAILED (failures=1)", "1", false, 0, 0, CheckStatus::Failed),
+    ] {
+        let cmd = [
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$1\" >&2; exit \"$2\"",
+            "unittest-fixture",
+            output,
+            exit,
+        ]
+        .map(str::to_owned);
+        let (ev, run) = verify_red_test(&repo, &commit, &spec, &cmd).await?;
+        assert!(ev.non_hollow, "{}", ev.detail);
+        assert_eq!(
+            (ev.compiled, ev.total_tests, ev.failed_tests),
+            (compiled, total, failed),
+            "{}",
+            ev.detail
+        );
+        assert_eq!(ev.is_valid_red_test(), status == CheckStatus::Passed);
+        assert_eq!(run.status, status, "{}", run.summary);
+    }
     Ok(())
 }
 
@@ -308,5 +357,20 @@ async fn spec_tests_that_run_fewer_than_the_locked_tests_fail() -> TestResult {
     let ok = say("test result: ok. 1 passed; 0 failed; 0 ignored");
     let out = runner.run_spec_tests(&ctx, &specs, &intact, &ok, 1).await?;
     assert_eq!(out.status, CheckStatus::Passed, "{}", out.summary);
+
+    let unittest = say(UNITTEST_SKIPPED);
+    let out = runner
+        .run_spec_tests(&ctx, &specs, &intact, &unittest, 2)
+        .await?;
+    assert_eq!(out.status, CheckStatus::Passed, "{}", out.summary);
+    let out = runner
+        .run_spec_tests(&ctx, &specs, &intact, &unittest, 3)
+        .await?;
+    assert_eq!(out.status, CheckStatus::Failed, "{}", out.summary);
+    assert!(
+        out.summary.contains("only 2 test(s) ran"),
+        "{}",
+        out.summary
+    );
     Ok(())
 }

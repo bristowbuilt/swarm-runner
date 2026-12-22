@@ -1,5 +1,5 @@
 //! Structured test-count parsing for `cargo test`, `swift test` (`XCTest` and Swift Testing),
-//! `JUnit` XML, `pytest`, TAP, and `go test` (`-v` and `-json`) output.
+//! `JUnit` XML, `pytest`, TAP, `go test` (`-v` and `-json`), and Python `unittest` output.
 
 /// Tests run and tests failed, as reported by a test runner's own summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13,7 +13,8 @@ pub struct TestCounts {
 /// summed across binaries), `swift test` (`XCTest` `Executed …` plus Swift Testing `Test run with …`,
 /// summed), `JUnit` `<testsuite tests= failures= errors=>`, `pytest`
 /// (`1 failed, 2 passed in 0.1s`), TAP (`1..N` plus `not ok` lines), and `go test` (`-json`
-/// test events or `-v` `--- PASS:` / `--- FAIL:` lines).
+/// test events or `-v` `--- PASS:` / `--- FAIL:` lines), then Python `unittest`
+/// (`Ran …` followed by `OK` or `FAILED (…)`).
 ///
 /// `None` means no runner summary was found, i.e. the tests never ran (build/collection error).
 pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
@@ -23,6 +24,7 @@ pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
         .or_else(|| parse_pytest(output))
         .or_else(|| parse_tap(output))
         .or_else(|| parse_go(output))
+        .or_else(|| parse_unittest(output))
 }
 
 /// `true` when `output` carries a compiler/collection error marker. Rust/Python/TS/Go runs can
@@ -46,9 +48,25 @@ pub fn has_build_error(output: &str) -> bool {
         "error: Invalid manifest",
     ];
     MARKERS.iter().any(|m| output.contains(m))
+        || output.lines().any(is_unittest_loader_error)
         || (parse_test_counts(output).is_none()
             && (SWIFT_MARKERS.iter().any(|m| output.contains(m))
                 || output.lines().any(is_swift_compiler_error)))
+}
+
+/// Discovery reports its synthetic failed test in the verbose status line and error header.
+fn is_unittest_loader_error(line: &str) -> bool {
+    let line = line.trim();
+    line.strip_prefix("ERROR: ")
+        .or_else(|| line.strip_suffix(" ... ERROR"))
+        .and_then(|test| test.split_once(' '))
+        .is_some_and(|(name, id)| {
+            !name.is_empty()
+                && id
+                    .strip_prefix("(unittest.loader._FailedTest.")
+                    .and_then(|module| module.strip_suffix(')'))
+                    .is_some_and(|module| !module.is_empty())
+        })
 }
 
 /// `Foo.swift:12:5: error: …` (a compiler diagnostic has line *and* column; an `XCTest` failure
@@ -341,4 +359,52 @@ fn parse_go_verbose(output: &str) -> Option<TestCounts> {
 
 fn parse_go(output: &str) -> Option<TestCounts> {
     parse_go_json(output).or_else(|| parse_go_verbose(output))
+}
+
+fn parse_unittest(output: &str) -> Option<TestCounts> {
+    let mut lines = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    while let Some(status) = lines.next() {
+        if let Some(counts) = lines.peek().and_then(|ran| unittest_summary(ran, status)) {
+            return Some(counts);
+        }
+    }
+    None
+}
+
+fn unittest_summary(ran: &str, status: &str) -> Option<TestCounts> {
+    let (tests, elapsed) = ran.strip_prefix("Ran ")?.split_once(" in ")?;
+    let (total, test_word) = tests.split_once(' ')?;
+    if !is_test_word(test_word) {
+        return None;
+    }
+    elapsed.strip_suffix('s')?.parse::<f64>().ok()?;
+    let mut counts = TestCounts {
+        total: total.parse().ok()?,
+        failed: 0,
+    };
+    if status == "OK" {
+        return Some(counts);
+    }
+    let (status, fields) = status.split_once(" (")?;
+    if !matches!(status, "OK" | "FAILED") {
+        return None;
+    }
+    for field in fields.strip_suffix(')')?.split(", ") {
+        let (key, value) = field.split_once('=')?;
+        let value = value.parse().ok()?;
+        match key {
+            "skipped" => counts.total = counts.total.saturating_sub(value),
+            "expected failures" => {}
+            "failures" | "errors" | "unexpected successes" if status == "FAILED" => {
+                counts.failed = counts.failed.saturating_add(value);
+            }
+            _ => return None,
+        }
+    }
+    Some(counts)
 }
