@@ -64,30 +64,33 @@ async fn overrides_apply_before_availability_and_healthy_family_checks() -> Res<
         "{base_err:?}"
     );
 
-    // Overriding default to CodexCli only on Standard leaves zero healthy blind-capable families.
-    let no_blind = RunModelsConfig {
+    // Codex alone staffs every Standard turn, blind judge included; the owner then accepts the
+    // single-family review.
+    let codex_only = RunModelsConfig {
         default: Some(model(Some(DriverKind::CodexCli), "openai", "gpt-5.4", None)),
         ..RunModelsConfig::default()
     };
-    let blind_err = h
+    let codex_run = h
         .engine
         .launch_run(
             with_models(
                 &h,
-                "no-blind",
+                "codex-only",
                 "tickets: p2",
                 Rigour::Standard,
-                Some(no_blind),
+                Some(codex_only),
             ),
             Actor::Owner,
         )
-        .await
-        .err()
-        .ok_or("expected Preflight for zero healthy blind families")?;
-    assert!(
-        matches!(blind_err, EngineError::Preflight(_)),
-        "{blind_err:?}"
+        .await?;
+    let end = h.engine.wait_for_run(&codex_run, WAIT).await?;
+    let snap = h.engine.snapshot(&codex_run).await?;
+    assert_eq!(end, RunState::Paused);
+    assert_eq!(
+        snap.decisions[0].title,
+        "Blind council passed with a single model family"
     );
+    assert!(snap.healthy_families.contains(&ModelFamily::OpenAi));
 
     // Overriding default to ClaudeCli + verifier to Acp succeeds and populates healthy_families.
     let recovered = RunModelsConfig {

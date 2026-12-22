@@ -279,7 +279,6 @@ impl RunCtx {
         let req = RouteRequest {
             role: spec.role,
             lens: spec.lens,
-            blinded: spec.blinded,
             avoid_family: spec.avoid_family.as_ref(),
             extra_avoid_families: &spec.extra_avoid_families,
             want_family: want_family.as_ref(),

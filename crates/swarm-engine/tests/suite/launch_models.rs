@@ -191,7 +191,7 @@ async fn validation_rejects_bad_specs_and_agent_custom_commands() -> Res<()> {
     Ok(())
 }
 
-async fn assert_unavailable_and_blind_rejected(h: &Harness) -> Res<()> {
+async fn assert_availability_and_blind_routing(h: &Harness) -> Res<()> {
     let unavail = RunModelsConfig {
         default: Some(model(Some(DriverKind::PiRpc), "anthropic", "sonnet", None)),
         ..RunModelsConfig::default()
@@ -215,7 +215,7 @@ async fn assert_unavailable_and_blind_rejected(h: &Harness) -> Res<()> {
             lenses: BTreeMap::from([(VerifierLens::BlindJudge, spec_blind)]),
             ..RunModelsConfig::default()
         };
-        let err = h
+        let run = h
             .engine
             .launch_run(
                 with_models(
@@ -227,11 +227,17 @@ async fn assert_unavailable_and_blind_rejected(h: &Harness) -> Res<()> {
                 ),
                 Actor::Owner,
             )
-            .await
-            .err()
-            .ok_or("expected InvalidInput for CodexCli on BlindJudge")?;
-        assert!(matches!(err, EngineError::InvalidInput(_)), "{err:?}");
-        assert!(err.to_string().contains("no shell-free tool mode"), "{err}");
+            .await?;
+        let snap = h.engine.snapshot(&run).await?;
+        assert_eq!(
+            snap.models_override.ok_or("missing overrides")?.lenses[&VerifierLens::BlindJudge]
+                .driver,
+            DriverKind::CodexCli
+        );
+        assert_eq!(
+            h.engine.wait_for_run(&run, WAIT).await?,
+            RunState::Completed
+        );
     }
     Ok(())
 }
@@ -262,7 +268,7 @@ command = [\"/opt/claude-2\"]\n\n\
 [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"g1\"\n\
 command = [\"/opt/agy\", \"acp\"]\n";
     write(&h.home, "owner-config.toml", owner_cfg)?;
-    assert_unavailable_and_blind_rejected(&h).await?;
+    assert_availability_and_blind_routing(&h).await?;
 
     // Valid overrides across default, roles, and lenses:
     // - default omits driver (inferred CodexCli from openai/gpt-5.4)
@@ -356,7 +362,11 @@ async fn assert_inferred_and_inherited(h: &Harness, run: &swarm_core::ids::RunId
     let judge_req = h
         .requests_of(RoleId::Verifier)
         .into_iter()
-        .find(|r| r.lens == Some(VerifierLens::BlindJudge) && r.driver == DriverKind::Acp)
+        .find(|r| {
+            r.run_id == *run
+                && r.lens == Some(VerifierLens::BlindJudge)
+                && r.driver == DriverKind::Acp
+        })
         .ok_or("missing Acp BlindJudge request")?;
     assert_eq!(judge_req.model, "gemini-judge");
     assert_eq!(judge_req.command, Some(acp_cmd));

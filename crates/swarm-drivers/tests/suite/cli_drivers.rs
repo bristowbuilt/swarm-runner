@@ -156,6 +156,50 @@ async fn codex_reports_thread_usage_then_resumes() -> R {
 }
 
 #[tokio::test]
+async fn codex_gets_a_private_home_that_shares_only_login_and_sessions() -> R {
+    if !sandbox_usable() {
+        eprintln!("skipping enforced driver test: no usable sandbox backend");
+        return Ok(());
+    }
+    let scene = Scene::new()?;
+    let real = scene.base.join("codex");
+    for file in ["auth.json", "config.toml", "AGENTS.md"] {
+        std::fs::write(real.join(file), "old")?;
+    }
+    let fake = scene.script(
+        "codex",
+        r#"
+cat >/dev/null
+printf new > "$CODEX_HOME/auth.json"; touch "$CODEX_HOME/state.sqlite"
+touch "$CODEX_HOME/sessions/s.jsonl" 2>/dev/null
+printf hacked 2>/dev/null > "$REAL/config.toml"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$(ls "$CODEX_HOME" | tr '\n' ' ')"
+printf '{"type":"turn.completed","usage":{}}\n'
+"#,
+    )?;
+    for (blinded, seen) in [
+        (false, "auth.json sessions state.sqlite"),
+        (true, "auth.json state.sqlite"),
+    ] {
+        std::fs::write(real.join("auth.json"), "old")?;
+        let mut req = scene.request(DriverKind::CodexCli, &fake, "x")?;
+        req.blinded = blinded;
+        req.sandbox.mode = SandboxMode::Enforced;
+        req.env.insert("REAL".into(), path_str(&real)?);
+        let out = LiveDriverExecutor::default()
+            .execute_turn(&req, TURN, idle())
+            .await?;
+        assert_eq!(out.final_text.trim(), seen, "{out:?}");
+        // A refreshed login reaches the owner's file; nothing else there is writable.
+        assert_eq!(std::fs::read_to_string(real.join("auth.json"))?, "new");
+        assert_eq!(std::fs::read_to_string(real.join("config.toml"))?, "old");
+        assert!(!real.join("state.sqlite").exists());
+    }
+    assert!(real.join("sessions/s.jsonl").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_timeout_kills_the_turn() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("codex", FAKE_CODEX)?;
@@ -227,17 +271,17 @@ async fn claude_result_ends_the_turn_even_if_the_cli_lingers() -> R {
 }
 
 #[tokio::test]
-async fn codex_refuses_blind_turns() -> R {
+async fn codex_blind_turns_never_resume_or_return_a_session() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("codex", FAKE_CODEX)?;
     let mut blind = scene.request(DriverKind::CodexCli, &fake, "judge")?;
     blind.blinded = true;
     let exec = LiveDriverExecutor::default();
-    let err = exec.execute_turn(&blind, TURN, idle()).await;
-    assert!(
-        matches!(err, Err(swarm_drivers::DriverError::Protocol(_))),
-        "{err:?}"
-    );
+    blind.session_id = Some("private".to_owned());
+    let out = exec.execute_turn(&blind, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::Completed);
+    assert_eq!(out.final_text, "mode=new");
+    assert_eq!(out.session_id, None);
     Ok(())
 }
 

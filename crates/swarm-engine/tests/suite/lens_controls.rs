@@ -94,23 +94,6 @@ async fn paused_three_driver_run() -> Res<(Harness, swarm_core::ids::RunId)> {
 async fn blind_target_and_controls_view_cover_all_five_lenses() -> Res<()> {
     let (h, run) = paused_three_driver_run().await?;
 
-    // BlindJudge lens refuses CodexCli (no shell-free tool mode).
-    let blind_err = assign(
-        &h,
-        &run,
-        ModelTarget::Lens(VerifierLens::BlindJudge),
-        DriverKind::CodexCli,
-        "openai",
-        "gpt-5.4",
-    )
-    .await
-    .err()
-    .ok_or("expected BlindJudge CodexCli rejection")?;
-    assert!(
-        blind_err.to_string().contains("no shell-free tool mode"),
-        "{blind_err}"
-    );
-
     // Cross-family check refuses DiffReview matching Builder/Claude on Standard.
     let diff_err = assign(
         &h,

@@ -51,21 +51,23 @@ fn mcp_overrides(servers: &[McpServer]) -> Vec<String> {
 /// Arguments after the program and any `request.command` prefix. The prompt is not on argv:
 /// the trailing `-` (after the resumed session id) makes codex read it from stdin.
 pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
+    let blind = is_shell_denied(req);
     let resume = req
         .session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !blind && !s.is_empty());
     let mut args = vec!["exec".to_owned()];
-    if resume.is_some() {
-        args.push("resume".to_owned());
-    }
     // Codex cannot nest its own Seatbelt/Landlock sandbox inside ours, so under an enforced OS
     // sandbox it runs unsandboxed and ours does the confining.
-    let codex_sandbox = match (req.sandbox.mode, req.sandbox.read_only) {
-        (SandboxMode::Enforced, _) => "danger-full-access",
-        (SandboxMode::Off, true) => "read-only",
-        (SandboxMode::Off, false) => "workspace-write",
+    let codex_sandbox = if blind {
+        "read-only"
+    } else {
+        match (req.sandbox.mode, req.sandbox.read_only) {
+            (SandboxMode::Enforced, _) => "danger-full-access",
+            (SandboxMode::Off, true) => "read-only",
+            (SandboxMode::Off, false) => "workspace-write",
+        }
     };
     args.extend(
         [
@@ -85,6 +87,38 @@ pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }
     args.extend(mcp_overrides(mcp));
+    // Keep the owner's Codex add-ons (config, plugins, hooks, ChatGPT connectors) out of agents;
+    // login still loads from CODEX_HOME, and an owner `command` can add `-c` overrides.
+    args.push("--ignore-user-config".to_owned());
+    let mut disabled = vec!["apps", "plugins", "hooks"];
+    if blind {
+        // A read-only shell could still inspect history, so a judge gets none: it reads the
+        // export through the member bridge's search tools and leaves no session behind.
+        args.extend(
+            [
+                "--ephemeral",
+                "-c",
+                "web_search=\"disabled\"",
+                "-c",
+                "project_doc_max_bytes=0",
+            ]
+            .map(str::to_owned),
+        );
+        disabled.extend([
+            "shell_tool",
+            "unified_exec",
+            "multi_agent",
+            "view_image",
+            "image_generation",
+        ]);
+    }
+    for feature in disabled {
+        args.extend(["--disable".to_owned(), feature.to_owned()]);
+    }
+    // -C and --sandbox belong to exec, not the resume subcommand.
+    if resume.is_some() {
+        args.push("resume".to_owned());
+    }
     args.push("--".to_owned());
     if let Some(session) = resume {
         args.push(session.to_owned());
@@ -200,9 +234,7 @@ fn apply_item(acc: &mut TurnAccumulator, item: &Value) {
     }
 }
 
-/// Runs one Codex CLI turn. Codex has no read-only tool mode under our sandbox (it runs with
-/// `danger-full-access` there) and keeps transcripts we cannot switch off, so blind turns are
-/// refused.
+/// Runs one Codex CLI turn.
 pub async fn run_turn(
     req: &TurnRequest,
     timeout: Duration,
@@ -217,12 +249,57 @@ pub(crate) async fn run_turn_with_activity(
     cancel: watch::Receiver<bool>,
     active: &ActiveTurns,
 ) -> Result<TurnOutcome, DriverError> {
-    if is_shell_denied(req) {
-        return Err(DriverError::Protocol(
-            "codex cannot serve blind turns (no shell-free tool mode)".to_owned(),
-        ));
-    }
+    #[cfg(unix)]
+    let (isolated, _home) = isolated_request(req)
+        .map_err(|err| DriverError::SpawnFailed(format!("prepare Codex home: {err}")))?;
+    #[cfg(unix)]
+    let req = &isolated;
     let (program, mut args) = split_command(req, DEFAULT_PROGRAM, &[])?;
     args.extend(build_args(req, &load_mcp_servers(req)?));
-    run_cli_turn(req, &program, &args, apply_line, timeout, cancel, active).await
+    let mut outcome =
+        run_cli_turn(req, &program, &args, apply_line, timeout, cancel, active).await?;
+    if req.blinded {
+        outcome.session_id = None;
+    }
+    Ok(outcome)
+}
+
+/// Gives the turn a throwaway `CODEX_HOME`: Codex needs writable databases and locks there even
+/// for ephemeral turns, and agents must never write the owner's whole Codex home. Only the login
+/// (writable, or a token refreshed mid-turn would be lost and sign the owner out) and, unless
+/// blind, the session store (for `resume`) link back to the real one.
+#[cfg(unix)]
+fn isolated_request(req: &TurnRequest) -> std::io::Result<(TurnRequest, tempfile::TempDir)> {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let root = req
+        .env
+        .get("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .filter(|p| p.is_absolute())
+        .or_else(|| swarm_sandbox::platform::user_home_dir().map(|p| p.join(".codex")))
+        .ok_or_else(|| std::io::Error::other("no Codex home"))?;
+    let home = tempfile::Builder::new().prefix("swarm-codex-").tempdir()?;
+    let path = home.path().canonicalize()?;
+    let mut writable = vec![path.clone()];
+    let auth = root.join("auth.json");
+    if auth.is_file() {
+        symlink(&auth, path.join("auth.json"))?;
+        writable.push(auth.canonicalize()?);
+    }
+    if !req.blinded {
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions)?;
+        symlink(&sessions, path.join("sessions"))?;
+        writable.push(sessions.canonicalize()?);
+    }
+    let mut turn = req.clone();
+    turn.sandbox
+        .writable_session_dirs
+        .extend(writable.iter().map(|p| p.to_string_lossy().into_owned()));
+    turn.env
+        .insert("CODEX_HOME".to_owned(), path.to_string_lossy().into_owned());
+    Ok((turn, home))
 }

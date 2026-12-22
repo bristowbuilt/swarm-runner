@@ -282,10 +282,11 @@ profile that keeps reviewing lenses independent of authoring:
 - `pi_rpc` / `deepseek`: `deepseek/deepseek-flash` for `verifier` (`plan_review`, `spec_review`, `diff_review`) and the DeepSeek `blind_judge` council slot.
 - `claude_cli` / `anthropic`: `opus` for `trace_audit` and the Claude `blind_judge` council slot.
 
-`codex_cli` has no shell-free tool mode, so it cannot run `blind_judge` turns and does not count
-toward blind-council healthy families; use `claude_cli`, `acp`, or `pi_rpc` for blind judges
-(with three blind-capable families healthy, the council runs `opus`, `gemini-4-neon-medium`, and
-`deepseek/deepseek-flash`).
+`codex_cli` (`openai` / `gpt-6.2-sol`) can serve every role and lens. Each Codex turn runs in a
+throwaway `CODEX_HOME` that shares only your login and session store, and ignores your
+`~/.codex/config.toml`, plugins, hooks and ChatGPT connectors; pass `-c` overrides through an
+owner-only `command` if you need them. Blind Codex turns run with no shell. If `codex` is not on
+your login `PATH`, add its folder to `[env].path`.
 
 Equivalent per-run `--models-json` override (matches `RunModelsConfig`: `default`, `roles`, `lenses`):
 
