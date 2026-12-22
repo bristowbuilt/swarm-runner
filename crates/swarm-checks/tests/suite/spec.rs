@@ -388,7 +388,7 @@ async fn spec_lint_judges_style_without_the_code_under_test() -> TestResult {
     repo.write("src/lib.rs", "")?;
     repo.write(".swarm/jigs/own/check", "#!/bin/sh\nexit 1\n")?;
     let base = repo.commit("base")?;
-    let lint = async |ids: &[&str], head: &CommitSha| -> Res<CheckOutcome> {
+    let lint = async |ids: &[&str], head: &CommitSha| -> Res<Option<CheckOutcome>> {
         let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
         let runner = CheckRunner::new(
             JigRegistry::load_at_base(&repo.path, &base, &ids).await?,
@@ -396,23 +396,55 @@ async fn spec_lint_judges_style_without_the_code_under_test() -> TestResult {
             BuildJobLimiter::new(1)?,
             Arc::new(CheckCache::new()),
         );
-        Ok(runner.run_spec_lint(&repo.ctx(&base, head).await?).await?)
+        let ctx = repo.ctx(&base, head).await?;
+        let paths = [TEST_PATH.to_owned()];
+        Ok(runner.spec_style_failure(&ctx, &base, &paths).await?)
     };
 
     repo.write(TEST_PATH, RED_TEST)?;
     let red = repo.commit("red")?;
-    let out = lint(&["rust", "own"], &red).await?;
-    assert_eq!(out.status, CheckStatus::Passed, "{out:?}");
-    let out = lint(&["own", "typescript"], &red).await?;
-    assert_eq!(out.status, CheckStatus::MissingTool, "{out:?}");
+    assert_eq!(lint(&["rust", "own"], &red).await?, None);
+    assert_eq!(lint(&["own", "typescript"], &red).await?, None);
 
     repo.write(TEST_PATH, &RED_TEST.replace("fn adds() {", "fn adds( ){"))?;
     let out = lint(&["rust"], &repo.commit("messy")?).await?;
+    let out = out.ok_or("the layout error was missed")?;
     assert_eq!(out.status, CheckStatus::Failed, "{out:?}");
-    assert!(
-        out.output_excerpt.is_some_and(|o| o.contains(TEST_PATH)),
-        "the author is told which file"
-    );
+
+    // Another file's layout is not the author's to fix (rustfmt follows `mod`).
+    let with_mod = format!("mod old;\n\n{RED_TEST}");
+    repo.write(TEST_PATH, &with_mod)?;
+    repo.write("tests/old.rs", "pub fn old( ){}\n")?;
+    assert_eq!(lint(&["rust"], &repo.commit("debt")?).await?, None);
+    Ok(())
+}
+
+/// Real ruff: whether an import of a module still to be written is sorted right is unknowable, and
+/// a repo's own ignores stay in force.
+#[tokio::test]
+async fn python_spec_lint_leaves_import_order_to_the_fast_check() -> TestResult {
+    if !crate::common::has_tool("ruff") {
+        return Ok(());
+    }
+    let repo = Repo::new()?;
+    repo.write(
+        "ruff.toml",
+        "[lint]\nselect = [\"E\", \"F\", \"I\"]\nignore = [\"E711\"]\n",
+    )?;
+    let base = repo.commit("base")?;
+    let jigs = JigRegistry::load_at_base(&repo.path, &base, &["python".to_owned()]).await?;
+    let ok = "import pytest\n\nfrom newpkg import f\n\nassert f(pytest) == None\n";
+    for (body, want) in [
+        (ok.to_owned(), CheckStatus::Passed),
+        (format!("import os\n{ok}"), CheckStatus::Failed),
+    ] {
+        repo.write("tests/test_f.py", &body)?;
+        let ctx = repo.ctx(&base, &repo.commit("spec")?).await?;
+        let out = jigs
+            .run(JigMode::Lint, &ctx, None, &BTreeMap::new())
+            .await?;
+        assert_eq!(out.status, want, "{out:?}");
+    }
     Ok(())
 }
 

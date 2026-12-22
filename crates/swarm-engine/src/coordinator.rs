@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::context::RunCtx;
+use crate::context::{RunCtx, clip};
 use crate::error::EngineError;
 use crate::plan_gate::{
     format_planning_guidance, format_spec_brief_section, review_plan,
@@ -29,6 +29,8 @@ use swarm_core::types::RoleId;
 
 /// Planning attempts before the run reports an error.
 const PLAN_ATTEMPTS: usize = 2;
+/// Bytes of a rejection shown to `@coordinator`.
+const REJECTION_BYTES: usize = 8 * 1024;
 
 fn turn(ctx: &RunCtx, step: SchedulerAction) -> TurnSpec {
     TurnSpec::new(
@@ -355,7 +357,7 @@ async fn apply_fence_expansion(
 
 /// Why `ticket_id` was last sent back, and which files its builder may not touch: what tells a
 /// retry from a respec.
-fn rejection_evidence(snap: &RunSnapshot, ticket_id: &TicketId) -> String {
+pub(crate) fn rejection_evidence(snap: &RunSnapshot, ticket_id: &TicketId) -> String {
     let spec = snap.specs.iter().rev().find(|s| &s.ticket_id == ticket_id);
     let mut out = String::new();
     if let Some(s) = spec.filter(|s| s.state == SpecState::Locked) {
@@ -367,19 +369,22 @@ fn rejection_evidence(snap: &RunSnapshot, ticket_id: &TicketId) -> String {
         );
     }
     let reasons = spec
+        .filter(|s| s.state == SpecState::Reviewing)
         .and_then(|s| s.verdict.as_ref())
         .map(SpecVerdict::revision_reasons)
         .filter(|r| !r.is_empty());
     let proof = || {
-        let failed = |p: &&ProofRecord| {
-            p.ticket_id.as_ref() == Some(ticket_id) && p.status == CheckStatus::Failed
-        };
-        let p = snap.proofs.iter().rev().find(failed)?;
+        let ours = |p: &&ProofRecord| p.ticket_id.as_ref() == Some(ticket_id);
+        // Only the latest: behind a pass, an older failure is not why it came back.
+        let p = snap.proofs.iter().rev().find(ours)?;
+        let p = Some(p).filter(|p| p.status == CheckStatus::Failed)?;
         let output = p.output.as_deref().unwrap_or("");
         Some(format!("{}\n{output}", p.summary))
     };
     if let Some(why) = reasons.map(|r| r.join("\n")).or_else(proof) {
-        let _ = writeln!(out, "\n## Last rejection\n```\n{}\n```", why.trim());
+        // Tildes: the text may hold backtick fences of its own.
+        let why = clip(why.trim(), REJECTION_BYTES);
+        let _ = writeln!(out, "\n## Last rejection\n~~~~~\n{why}\n~~~~~");
     }
     out
 }

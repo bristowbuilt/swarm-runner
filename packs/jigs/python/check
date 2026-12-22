@@ -20,7 +20,7 @@ Python jig commands (run in <dir>):
         python -m compileall -q . (fallback if no linter/typechecker ran)
   fast --base <sha>: ruff / mypy / pyright on the .py files changed since <sha>
         (committed, uncommitted or untracked); skips when no .py file changed
-  lint [--base <sha>]: only the ruff step of fast (compileall without ruff)
+  lint [--base <sha>]: only the ruff step of fast, without import sorting
   full: fast steps plus:
         pytest -q (when installed)
 EOF
@@ -326,6 +326,9 @@ has_pytest_suite() {
   done; [ "$has_ut" -eq 0 ]; })
 }
 
+# Import sorting (I001) depends on which modules exist, so it changes once the code is written.
+if [ -n "$lint_only" ]; then set -- --ignore I001 "$@"; fi
+
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
 tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_py_jig)
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -426,7 +429,7 @@ if [ "$mode" = "full" ]; then
 fi
 
 # 4. Fallback syntax check via stdlib compileall if no higher-level tool ran
-if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
+if [ -z "$ran_any" ] && [ -z "$lint_only" ] && [ -n "$py_bin" ]; then
   echo "+ python -m compileall -q ."
   if ! out=$(cd "$dir" && "$py_bin" -I -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
     echo "python jig: python compileall syntax check failed:"

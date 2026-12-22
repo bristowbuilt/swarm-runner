@@ -176,10 +176,12 @@ pub(crate) async fn red_test(
             let check = ctx.check_ctx(&worktree, commit).await?;
             let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
             let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
-            // Only a real style failure counts here; a linter that cannot run is the fast
-            // check's to report.
-            let lint = ctx.checks.run_spec_lint(&check).await?;
-            if lint.status == CheckStatus::Failed {
+            let since = ctx.ticket(ticket_id)?.base_sha.or(ctx.snap().run_root_head);
+            let since = since.as_ref().unwrap_or(&ctx.base_sha);
+            let style = ctx
+                .checks
+                .spec_style_failure(&check, since, &spec.test_paths);
+            if let Some(lint) = style.await? {
                 runs.push(RedTestEvidence {
                     compiled: false,
                     total_tests: 0,

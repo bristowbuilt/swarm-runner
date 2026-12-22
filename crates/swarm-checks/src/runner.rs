@@ -86,17 +86,26 @@ impl CheckRunner {
         could_not_start(ctx, ProofKind::FullCheck, result)
     }
 
-    /// Style of a spec's tests before they are locked ([`JigMode::Lint`], never cached): once they
-    /// are, the builder must pass the same lint but may not edit them.
-    pub async fn run_spec_lint(&self, ctx: &CheckContext) -> Result<CheckOutcome, CheckError> {
+    /// The style failure ([`JigMode::Lint`], never cached) of a spec's `test_paths`, written since
+    /// `since`: once they are locked the builder must pass the same lint but may not edit them.
+    /// `None` when they are clean, no linter ran, or only files the author may not touch failed.
+    pub async fn spec_style_failure(
+        &self,
+        ctx: &CheckContext,
+        since: &CommitSha,
+        test_paths: &[String],
+    ) -> Result<Option<CheckOutcome>, CheckError> {
         let ctx = self.resolve(ctx);
         let run = async {
             let _slot = self.limiter.acquire().await?;
             self.jigs
-                .run(JigMode::Lint, &ctx, None, &BTreeMap::new())
+                .run(JigMode::Lint, &ctx, Some(since), &BTreeMap::new())
                 .await
         };
-        could_not_start(&ctx, ProofKind::RedTest, run.await)
+        let out = could_not_start(&ctx, ProofKind::RedTest, run.await)?;
+        let output = out.output_excerpt.as_deref().unwrap_or("");
+        let own = test_paths.iter().any(|p| output.contains(p.as_str()));
+        Ok((out.status == CheckStatus::Failed && own).then_some(out))
     }
 
     /// The registered project check `check_id`.

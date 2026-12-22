@@ -94,7 +94,7 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
         .iter()
         .find(|r| r.prompt.contains("review_rounds_exceeded"))
         .ok_or("the exception never woke @coordinator")?;
-    for told in ["## Last rejection\n```\n", "respec_ticket`): tests/t1.sh"] {
+    for told in ["## Last rejection\n~~~~~\n", "respec_ticket`): tests/t1.sh"] {
         assert!(woken.prompt.contains(told), "{told}: {}", woken.prompt);
     }
 
