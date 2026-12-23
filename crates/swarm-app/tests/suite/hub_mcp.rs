@@ -438,15 +438,14 @@ async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
         .as_str()
         .ok_or("no run_id")?
         .to_owned();
-    h.wait_state(&run, RunState::is_terminal).await?;
-    let mut full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
-    for _ in 0..40 {
-        if full_runs["runs"][0]["finished_at_utc"].is_string() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
-    }
+    let state = h.wait_state(&run, RunState::is_terminal).await;
+    // Terminal publication can precede final usage writes and the switch from live
+    // to stored data. Shutdown joins the run loop and its tasks before both reads.
+    tokio::time::timeout(crate::common::WAIT, h.shutdown()).await?;
+    assert_eq!(state?, RunState::Completed);
+
+    let full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
+    assert!(full_runs["runs"][0]["finished_at_utc"].is_string());
     let r_false = json!({ "repo_id": repo, "compact": false });
     assert_eq!(full_runs, call(&t, "list_runs", r_false).await?);
     let full_goal = full_runs["runs"][0]["goal"].as_str().unwrap_or_default();
@@ -468,6 +467,9 @@ async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
     assert!(compact_runs.to_string().len() * 20 < full_runs.to_string().len());
 
     let full_snap = call(&t, "run_snapshot", json!({ "run_id": run })).await?;
+    assert_eq!(full_snap["run"]["goal"], goal);
+    let turns = full_snap["turn_usage"].as_array().ok_or("no turn usage")?;
+    turns.first().ok_or("empty turn usage")?;
     let s_false = json!({ "run_id": run, "compact": false });
     assert_eq!(full_snap, call(&t, "run_snapshot", s_false).await?);
     let s_true = json!({ "run_id": run, "compact": true });
@@ -478,6 +480,8 @@ async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
             && cs.get("turn_usage").is_none()
     );
     assert_eq!(cs["state"], "completed");
+    assert_eq!(cs["usage"], full_snap["snapshot"]["usage"]);
+    assert_eq!(cs["turn_usage_count"], turns.len());
     assert!(
         cs.get("usage").is_some()
             && cs.get("unreported_cost_turns").is_some()
@@ -490,6 +494,5 @@ async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
         bad.err()
             .is_some_and(|e| e.to_string().contains("must be a boolean"))
     );
-    h.shutdown().await;
     Ok(())
 }
