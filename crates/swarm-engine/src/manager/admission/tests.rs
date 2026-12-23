@@ -479,8 +479,7 @@ async fn live_cancel_releases_after_restart_owner_read_error() -> ResultTest {
     let db = f.engine.options().hub_home.join("hub.db");
     let rename = |columns: &str| -> ResultTest {
         let sql = format!("ALTER TABLE execution_bundles RENAME COLUMN {columns}");
-        let status = Command::new("sqlite3").arg(&db).arg(sql).status()?;
-        assert!(status.success());
+        rusqlite::Connection::open(&db)?.execute(&sql, [])?;
         Ok(())
     };
     rename("deadline TO offline")?;
