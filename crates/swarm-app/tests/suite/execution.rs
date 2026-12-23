@@ -169,3 +169,4 @@ async fn isolation(h: &Hub, t: &HubMcpTarget, repo: &str) -> Res<()> {
     save(h, &config(repo))?;
     Ok(())
 }
+mod lifecycle;

@@ -7,8 +7,9 @@ use axum::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 use swarm_engine::execution::{
-    AdmitRunRequest, AuthenticatedScope, ExecutionEventsRequest, ExecutionSnapshotRequest,
-    ExecutionState, Policy, RecoverRunRequest, RelayDecisionRequest, Tool,
+    AdmitRunRequest, AuthenticatedScope, Decisions, ExecutionEventsRequest, ExecutionSnapshotReply,
+    ExecutionSnapshotRequest, ExecutionState, Pending, Policy, RecoverRunRequest,
+    RelayDecisionRequest, Tool,
 };
 mod guard;
 
@@ -38,6 +39,53 @@ fn decode<T: Tool>(body: &[u8]) -> Result<T, AppError> {
     serde_json::from_slice(body).map_err(|_err| denied())
 }
 impl AppService {
+    // Only publish a recovery capability when the trusted claim and live
+    // scheduler agree on a single permitted action. Never resolve it on read.
+    async fn scoped_snapshot(
+        &self,
+        request: &ExecutionSnapshotRequest,
+        policy: &Policy,
+    ) -> Result<ExecutionSnapshotReply, AppError> {
+        let engine = self.engine();
+        let mut view = engine.execution_snapshot_v1(request).await?;
+        if view.state != ExecutionState::Paused {
+            return Ok(view);
+        }
+        let id = request.run_id.clone();
+        let record = engine
+            .hub()
+            .execution_read(move |r| r.by_run(&id))
+            .await?
+            .ok_or_else(denied)?;
+        if record.binding.policy.get("recovery").is_none() {
+            return Ok(view);
+        }
+        let mut choices = view.decisions.clone();
+        for guard in record.state.pending.values() {
+            let p: Pending =
+                serde_json::from_value(guard["pending"].clone()).map_err(|_err| denied())?;
+            if !choices.contains(&p) {
+                choices.push(p);
+            }
+        }
+        choices.retain(|p| {
+            policy.actions.contains(&p.action)
+                && !record
+                    .state
+                    .outcomes
+                    .contains_key(&format!("decision:{}", p.decision_id))
+        });
+        view.decisions.clear();
+        if let [p] = choices.as_slice() {
+            engine.issue(&record.binding, p.clone()).await?;
+            view = engine.execution_snapshot_v1(request).await?;
+            if view.state == ExecutionState::Paused {
+                view.decisions = vec![p.clone()];
+            }
+        }
+        Ok(view)
+    }
+
     async fn execute(
         &self,
         name: &str,
@@ -65,7 +113,7 @@ impl AppService {
                 (r.context, reply)
             }
             ExecutionSnapshotRequest::NAME => {
-                return Ok(json!(e.execution_snapshot_v1(&decode(body)?).await?));
+                return Ok(json!(self.scoped_snapshot(&decode(body)?, &policy).await?));
             }
             ExecutionEventsRequest::NAME => {
                 return Ok(json!(e.execution_events_v1(&decode(body)?).await?));
