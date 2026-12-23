@@ -323,3 +323,29 @@ impl EngineManager {
         }
     }
 }
+
+mod ledger;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+
+impl crate::context::RunCtx {
+    /// Gate the supervisor's existing retry loop after charging the attempt.
+    pub(crate) async fn stop_execution_failure(
+        &self,
+        record: &swarm_core::types::MemberRecord,
+        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
+    ) -> bool {
+        use swarm_drivers::recovery::{FailureClass, classify_turn_failure};
+        let Some(class) = classify_turn_failure(result) else {
+            return false;
+        };
+        if class == FailureClass::Cancelled {
+            return false;
+        }
+        let model = format!("{}/{}", record.provider, record.model);
+        !ledger::permit_supervisor_retry(&self.shared.hub, &self.snap(), &model, class)
+            .await
+            .unwrap_or(false)
+    }
+}

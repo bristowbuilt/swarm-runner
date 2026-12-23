@@ -1,0 +1,351 @@
+//! Execution policy is immutable claim data. The transport supplies principals,
+//! never a channel, model, path, budget increase or scheduler choice from text.
+use super::ledger;
+use super::{
+    Actor, DecisionStatus, EngineError, EngineManager, ModelReassignment, ModelReassignmentInput,
+    RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+};
+use crate::execution::{
+    Action, AuthenticatedScope, C, Call, Decisions, Pending, Policy, RecoverRunRequest,
+    RelayDecisionRequest, RunReply,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swarm_core::{gates::DecisionKind, scheduler::RunState};
+use swarm_store::execution::Binding;
+
+pub(super) fn denied() -> EngineError {
+    EngineError::Conflict("execution recovery not authorized or no longer current".into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Bounds {
+    pub models: Vec<String>,
+    pub owned_paths: Vec<String>,
+    pub max_cost_usd: f64,
+    pub reassign_to: Option<String>,
+    pub direct_principal: String,
+    pub private_inbound: String,
+    pub private_outbound: String,
+    #[serde(default)]
+    pub private_only: Vec<Action>,
+}
+
+pub(super) fn policy(b: &Binding, c: &C, action: Action) -> Result<Bounds, EngineError> {
+    let mut raw = b.policy.clone();
+    let limits: Bounds = serde_json::from_value(
+        raw.as_object_mut()
+            .and_then(|o| o.remove("recovery"))
+            .ok_or_else(denied)?,
+    )?;
+    if let Some(fields) = raw.as_object_mut() {
+        fields.entry("max_retries").or_insert(json!(1));
+    }
+    let base: Policy = serde_json::from_value(raw)?;
+    if b.identity != serde_json::to_value(c)?
+        || base.policy_version != c.policy_version
+        || !base.actions.contains(&action)
+        || (action == Action::Retry && base.max_retries == 0)
+        || limits.models.is_empty()
+        || limits.owned_paths.is_empty()
+        || limits.max_cost_usd <= 0.0
+    {
+        return Err(denied());
+    }
+    Ok(limits)
+}
+
+impl Bounds {
+    pub(super) fn authorize(
+        &self,
+        scope: &AuthenticatedScope,
+        c: &C,
+        action: Action,
+        relay: bool,
+    ) -> Result<(), EngineError> {
+        let p = &scope.principal;
+        let private = p == &self.private_inbound || p == &self.private_outbound;
+        if scope.workspace_id != c.workspace_id
+            || scope.repo_id != c.repo_id
+            || !scope.actions.contains(&action)
+            || p.trim().is_empty()
+            || if relay {
+                !private || p == &self.direct_principal
+            } else {
+                private || p != &self.direct_principal || self.private_only.contains(&action)
+            }
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub(super) fn within(&self, s: &RunSnapshot) -> bool {
+        s.budget.max_cost_usd.is_some_and(|cap| {
+            cap > 0.0
+                && cap <= self.max_cost_usd
+                && (0.0..cap).contains(&s.usage.cost_usd.unwrap_or_default())
+        }) && s.unreported_cost_turns == 0
+            && s.peak_member_turns < s.budget.max_turns_per_worker
+            && s.tickets
+                .iter()
+                .flat_map(|t| &t.owned_paths)
+                .all(|path| self.owned_paths.contains(path))
+    }
+
+    pub(super) fn guard(
+        &self,
+        b: &Binding,
+        s: &RunSnapshot,
+        p: &Pending,
+    ) -> Result<Value, EngineError> {
+        let card = s.pending_card().ok_or_else(denied)?;
+        if b.run_id != s.run_id
+            || b.identity["repo_id"] != json!(s.repo_id)
+            || card.run_id != s.run_id
+            || s.state != RunState::Paused
+            || card.id != p.decision_id
+            || s.run_root_head.as_ref() != Some(&p.revision)
+            || !self.within(s)
+            || s.decisions
+                .iter()
+                .filter(|d| d.status == DecisionStatus::Pending)
+                .count()
+                != 1
+            || card.code_tree_oid != s.code_tree_oid
+            || s.pause_reason != Some(swarm_core::scheduler::PauseReason::for_card(card.kind))
+        {
+            return Err(denied());
+        }
+        for r in &card.reruns {
+            if let SchedulerAction::WakeCoordinatorKickoff { draft, .. } = &r.action
+                && draft
+                    .iter()
+                    .flat_map(|t| &t.owned_paths)
+                    .any(|path| !self.owned_paths.contains(path))
+            {
+                return Err(denied());
+            }
+        }
+        match (p.action, card.kind) {
+            (Action::Retry, DecisionKind::EnvironmentFault) if !card.reruns.is_empty() => (),
+            (Action::Repair, DecisionKind::EnvironmentFault)
+                if !card.reruns.is_empty()
+                    && card.reruns.iter().all(|r| {
+                        matches!(
+                            r.action,
+                            SchedulerAction::DispatchBuilder { .. }
+                                | SchedulerAction::RunBaselineCheck { .. }
+                                | SchedulerAction::StartCouncilFixRound { .. }
+                        )
+                    }) => {}
+            (Action::Reassign, DecisionKind::EnvironmentFault)
+                if card.reruns.len() == 1
+                    && card.reruns[0].step.starts_with("turn-")
+                    && self
+                        .reassign_to
+                        .as_ref()
+                        .is_some_and(|m| self.models.contains(m)) => {}
+            (Action::ExtraFixRound, DecisionKind::CouncilEscalation)
+            | (Action::RevisePlan, DecisionKind::PlanReview) => (),
+            _ => return Err(denied()),
+        }
+        // Keep fault messages, card copy and raw private text out of the ledger.
+        let steps = card
+            .reruns
+            .iter()
+            .map(|r| (&r.step, &r.action))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "pending":p, "kind":card.kind, "tree":card.code_tree_oid,
+            "gate":card.gate_id, "steps":steps, "tickets":s.tickets,
+            "budget":s.budget, "models":s.models_override,
+            "changes":s.model_reassignments, "council":s.council, "held":s.held
+        }))
+    }
+}
+
+pub(super) fn event(
+    p: &Pending,
+    marker: String,
+    reassignment: Option<ModelReassignment>,
+) -> SchedulerEvent {
+    let choice = choice(p.action);
+    SchedulerEvent::DecisionResolved {
+        card_id: p.decision_id.clone(),
+        status: DecisionStatus::Approved,
+        choice: Some(choice.into()),
+        note: Some(marker),
+        new_max_cost_usd: None,
+        new_max_turns_per_worker: None,
+        reassignment,
+        drop_judge: None,
+        actor: Actor::InRunCoordinator,
+    }
+}
+
+pub(super) fn choice(action: Action) -> &'static str {
+    match action {
+        Action::Retry | Action::Repair => "rerun",
+        Action::Reassign => "reassign",
+        Action::ExtraFixRound => "fix_round",
+        Action::RevisePlan => "revise_plan",
+    }
+}
+
+impl EngineManager {
+    async fn checked_guard(
+        &self,
+        b: &Binding,
+        p: &Pending,
+        limits: &Bounds,
+    ) -> Result<Value, EngineError> {
+        let ctx = self.live(&b.run_id).await?;
+        if b.identity["base_sha"] != json!(ctx.base_sha)
+            || swarm_git::tree::rev_parse_head(ctx.workspaces.run_root_path()).await? != p.revision
+        {
+            return Err(denied());
+        }
+        let view = self.controls_view(&b.run_id).await?;
+        let mut models = view
+            .role_models
+            .values()
+            .chain(view.member_models.values())
+            .chain(view.lens_models.values())
+            .peekable();
+        if models.peek().is_none()
+            || models.any(|m| {
+                !limits
+                    .models
+                    .contains(&format!("{}/{}", m.provider, m.model))
+            })
+        {
+            return Err(denied());
+        }
+        let snap = ctx.snap();
+        let mut guard = limits.guard(b, &snap, p)?;
+        guard["effective"] = json!([view.role_models, view.member_models, view.lens_models]);
+        Ok(guard)
+    }
+
+    /// Applies an explicitly authorized pending action or returns its recorded result.
+    pub async fn recover_run_v1(
+        &self,
+        scope: &AuthenticatedScope,
+        r: &RecoverRunRequest,
+    ) -> Result<RunReply, EngineError> {
+        self.apply_execution(scope, r, None).await
+    }
+
+    /// Consumes a reply from one of the policy-bound private principals.
+    pub async fn relay_decision_v1(
+        &self,
+        scope: &AuthenticatedScope,
+        r: &RelayDecisionRequest,
+    ) -> Result<RunReply, EngineError> {
+        let request = RecoverRunRequest {
+            context: r.context.clone(),
+            run_id: r.run_id.clone(),
+            request_id: r.request_id.clone(),
+            decision_id: r.decision_id.clone(),
+            action: r.action,
+            revision: r.revision.clone(),
+        };
+        self.apply_execution(scope, &request, Some(r)).await
+    }
+
+    async fn apply_execution(
+        &self,
+        scope: &AuthenticatedScope,
+        r: &RecoverRunRequest,
+        relay: Option<&RelayDecisionRequest>,
+    ) -> Result<RunReply, EngineError> {
+        let hub = &self.shared.hub;
+        let id = r.run_id.clone();
+        let record = hub
+            .execution_read(move |reader| reader.by_run(&id))
+            .await?
+            .ok_or_else(denied)?;
+        let b = record.binding;
+        let limits = policy(&b, &r.context, r.action)?;
+        limits.authorize(scope, &r.context, r.action, relay.is_some())?;
+        let op = ledger::Operation::new(r, relay, &scope.principal);
+        if let Some(reply) = op.replay(&record.state)? {
+            return Ok(reply);
+        }
+        if record.state.outcomes.contains_key(r.request_id.as_str()) {
+            let snap = self.snapshot(&b.run_id).await?;
+            return op.reconcile(hub, &b, &snap).await;
+        }
+        let guard = self.checked_guard(&b, &op.pending, &limits).await?;
+        let approved = relay.is_none_or(|v| v.approved);
+        let assignment = if approved && r.action == Action::Reassign {
+            let (provider, model) = limits
+                .reassign_to
+                .as_deref()
+                .and_then(|m| m.split_once('/'))
+                .ok_or_else(denied)?;
+            let a = self
+                .prepare_decision_reassignment(
+                    &r.run_id,
+                    &r.decision_id,
+                    ModelReassignmentInput {
+                        provider: provider.into(),
+                        model: model.into(),
+                        target: None,
+                        driver: None,
+                        override_family_rule: false,
+                        reason: None,
+                    },
+                    Actor::Agent,
+                )
+                .await?;
+            if a.provider != provider || a.model != model {
+                return Err(denied());
+            }
+            Some(a)
+        } else {
+            None
+        };
+        let event = event(&op.pending, op.marker(), assignment);
+        if approved {
+            let mut preview = self.snapshot(&r.run_id).await?;
+            if WorkflowScheduler::advance(&mut preview, event.clone())?
+                .iter()
+                .all(|a| matches!(a, SchedulerAction::ResumeRun))
+                || preview.state == RunState::Paused
+            {
+                return Err(denied());
+            }
+        }
+        op.reserve(hub, &b, &guard, approved).await?;
+        if !approved {
+            return Ok(op.refusal());
+        }
+        if self.checked_guard(&b, &op.pending, &limits).await? != guard {
+            return Err(denied());
+        }
+        self.submit(&b.run_id, event).await?;
+        op.reconcile(hub, &b, &self.snapshot(&b.run_id).await?)
+            .await
+    }
+}
+
+impl Decisions for EngineManager {
+    fn issue<'a>(&'a self, b: &'a Binding, p: Pending) -> Call<'a, ()> {
+        Box::pin(async move {
+            let c: C = serde_json::from_value(b.identity.clone())?;
+            let limits = policy(b, &c, p.action)?;
+            let guard = self.checked_guard(b, &p, &limits).await?;
+            ledger::issue(&self.shared.hub, b, p, guard).await
+        })
+    }
+    fn consume<'a>(
+        &'a self,
+        scope: &'a AuthenticatedScope,
+        r: &'a RelayDecisionRequest,
+    ) -> Call<'a, RunReply> {
+        Box::pin(self.relay_decision_v1(scope, r))
+    }
+}
