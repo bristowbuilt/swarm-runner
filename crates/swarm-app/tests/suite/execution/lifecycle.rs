@@ -435,3 +435,50 @@ async fn wait_for_rotation(
     .await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_denial_preserves_fresh_recovery_until_capacity_returns() -> Res<()> {
+    let f = Box::pin(paused_run(true, true)).await?;
+    let engine = f.service.engine();
+    let id = &f.binding.run_id;
+    let count = f.driver.requests().len();
+    let pending = f.view.decisions.first().ok_or("missing decision")?;
+    let mut args = f.args.clone();
+    args["request_id"] = json!("12345678-1234-4321-8123-123456789abc");
+    args["decision_id"] = json!(pending.decision_id);
+    args["revision"] = json!(pending.revision);
+    args["action"] = json!(pending.action);
+    let path = f.h.home.join("resources.json");
+    let original = std::fs::read(&path)?;
+    let mut config: Value = serde_json::from_slice(&original)?;
+    config["capacity"]["provider"] = json!(0);
+    std::fs::write(&path, config.to_string())?;
+    assert!(
+        rpc(&f.target, "recover_run_v1", args.clone())
+            .await?
+            .is_null()
+    );
+    let binding = f.binding.clone();
+    let state = engine
+        .hub()
+        .execution_read(move |r| r.checked(&binding))
+        .await?;
+    assert!(state.pending.contains_key(pending.decision_id.as_str()));
+    assert!(!state.retries.contains_key("requested"));
+    assert_eq!(engine.snapshot(id).await?.state, RunState::Paused);
+    assert_eq!(f.driver.requests().len(), count);
+    std::fs::write(path, original)?;
+    let reply = rpc(&f.target, "recover_run_v1", args.clone()).await?;
+    assert_eq!(reply["run_id"], json!(id));
+    wait_snapshot(&f.service, id, |s| {
+        s.state == RunState::Paused
+            && s.pending_card()
+                .is_some_and(|c| c.id != pending.decision_id)
+    })
+    .await?;
+    assert_eq!(rpc(&f.target, "recover_run_v1", args).await?, reply);
+    assert_eq!(f.driver.requests().len(), count + 1);
+    f.server.abort();
+    f.service.shutdown().await;
+    Ok(())
+}

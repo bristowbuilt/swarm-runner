@@ -112,3 +112,20 @@ sandbox tests. A disposable HOME resolved the migration test but the golden
 sandbox test still failed. The fifteenth failure was the missing verification
 probe in `restart_gc::verify_sandbox_override_persists_across_pause_and_reopen`.
 Its cause remains unconfirmed.
+
+After strengthening resource assertions, all 18 focused tests passed.
+The additional HTTP MCP case exhausted provider capacity after a fresh
+admission. The pending decision survived without spending a retry. Restoring
+capacity allowed a single worker request, including after replay.
+
+```sh
+cargo nextest run -p swarm-app -p swarm-engine -p swarm-store --no-fail-fast 'execution::' 'manager::admission' 'resources::'
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$(mktemp -d)"
+cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never
+```
+
+The disposable-home rerun passed 761 of 775 tests with zero skipped.
+The migration test passed. Thirteen sandbox tests reported permission
+error 1 and the same restart verification probe failed. All scoped
+admission, resource and recovery tests passed in this run.

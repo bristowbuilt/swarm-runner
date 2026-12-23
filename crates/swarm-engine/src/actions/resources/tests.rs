@@ -84,7 +84,17 @@ async fn overlapping_paths_pause_and_release() -> TestResult {
     } else {
         (&second, &first, right?.0)
     };
+    assert_eq!(hub.scoped_owner(loser.run_id.clone()).await?, None);
     state(&hub, winner, "paused").await?;
+    let (rotated, _) = guard(&hub, home, winner, Some(lease.clone()), true).await?;
+    assert!(rotated.fence > lease.fence);
+    assert!(
+        guard(&hub, home, winner, Some(lease.clone()), false)
+            .await
+            .is_err()
+    );
+    assert!(hub.finish_resources(lease).await.is_err());
+    let lease = rotated;
     assert!(hub.finish_resources(lease.clone()).await.is_err());
     assert!(guard(&hub, home, loser, None, false).await.is_err());
     let mut cfg: Value = serde_json::from_slice(&fs::read(home.join("resources.json"))?)?;
@@ -95,10 +105,16 @@ async fn overlapping_paths_pause_and_release() -> TestResult {
         cfg["capacity"][slot] = json!(4);
     }
     write(home, &cfg)?;
-    guard(&hub, home, &third, None, false).await?;
+    let (independent, _) = guard(&hub, home, &third, None, false).await?;
     state(&hub, winner, "completed").await?;
     hub.finish_resources(lease).await?;
-    guard(&hub, home, loser, None, false).await?;
+    let (replacement, _) = guard(&hub, home, loser, None, false).await?;
+    assert_eq!(replacement.run_id, loser.run_id);
+    assert_eq!(hub.scoped_owner(winner.run_id.clone()).await?, None);
+    assert_eq!(
+        hub.scoped_owner(third.run_id.clone()).await?,
+        Some(independent)
+    );
     Ok(())
 }
 
@@ -113,6 +129,10 @@ async fn capacity_disk_mount_budget_and_lock() -> TestResult {
     let file = File::create(&lock)?;
     req["build_lock"] = json!(lock);
     let config = inventory(home, json!({"repo":req}))?;
+    assert!(file.try_lock_exclusive()?);
+    assert!(guard(&hub, home, &b, None, false).await.is_err());
+    assert_eq!(hub.scoped_owner(b.run_id.clone()).await?, None);
+    fs4::fs_std::FileExt::unlock(&file)?;
     let (lease, handle) = guard(&hub, home, &b, None, false).await?;
     assert!(!file.try_lock_exclusive()?);
     drop(handle);
@@ -236,6 +256,13 @@ async fn landed_evidence_and_pin_must_stay_current() -> TestResult {
     let mut req = demand(home, &consumer);
     req["prerequisites"] = json!([proof]);
     let mut config = inventory(home, json!({"consumer":req}))?;
+    for path in [prod.join("fixture"), consumer.join("pin")] {
+        let original = fs::read(&path)?;
+        fs::write(&path, "changed before admission")?;
+        assert!(guard(&hub, home, &b, None, false).await.is_err());
+        assert_eq!(hub.scoped_owner(b.run_id.clone()).await?, None);
+        fs::write(path, original)?;
+    }
     let lease = guard(&hub, home, &b, None, false).await?.0;
     let renew = || guard(&hub, home, &b, Some(lease.clone()), false);
     for path in [
