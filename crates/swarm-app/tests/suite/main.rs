@@ -7,6 +7,7 @@ mod client_token_reload;
 mod common;
 mod controls_authority_drills;
 mod env_and_landing;
+mod execution;
 #[cfg(unix)]
 mod failure_routing;
 mod http_api;

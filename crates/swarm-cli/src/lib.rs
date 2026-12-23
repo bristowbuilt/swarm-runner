@@ -95,7 +95,9 @@ async fn dispatch(cli: &Cli) -> Result<Option<Value>, AppError> {
             local::run_in_process(g, run).await
         }
         command => {
-            let conn = Conn::open(g, drives_runs(command)).await?;
+            let scoped =
+                matches!(command, Command::HubMcp) && HubMcpTarget::execution_session()?.is_some();
+            let conn = Conn::open(g, drives_runs(command), scoped).await?;
             let result = match command {
                 Command::HubMcp => swarm_app::run_hub_mcp_stdio(conn.target.clone())
                     .await
@@ -141,7 +143,11 @@ impl Conn {
     /// A running Hub at `--hub-url` (default `127.0.0.1:7742` unless only `--hub-home` is
     /// given), else the Hub home opened in-process (resuming unfinished runs only when
     /// `resume_runs`).
-    pub(crate) async fn open(g: &Global, resume_runs: bool) -> Result<Self, AppError> {
+    pub(crate) async fn open(
+        g: &Global,
+        resume_runs: bool,
+        scoped: bool,
+    ) -> Result<Self, AppError> {
         let url = match (&g.hub_url, &g.hub_home) {
             (Some(url), _) => Some(url.clone()),
             (None, None) => Some(loopback_base_url(DEFAULT_HUB_PORT)),
@@ -149,7 +155,12 @@ impl Conn {
         };
         if let Some(url) = url {
             let home = engine_options(g)?.hub_home;
-            if let Some(client) = HubHttpClient::connect_for_home(&url, &home).await? {
+            let connected = if scoped {
+                HubHttpClient::connect_scoped(&url, &home).await?
+            } else {
+                HubHttpClient::connect_for_home(&url, &home).await?
+            };
+            if let Some(client) = connected {
                 return Ok(Self {
                     target: HubMcpTarget::Http(client),
                     local: None,

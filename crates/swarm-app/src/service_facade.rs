@@ -291,6 +291,17 @@ async fn land_completed_runs(
         if !(repo.github_enabled && repo.auto_land_pr) {
             continue;
         }
+        // An unknown binding is unsafe for unattended publication.
+        let id = run_id.clone();
+        if !matches!(
+            engine
+                .hub()
+                .execution_read(move |reader| reader.by_run(&id))
+                .await,
+            Ok(None)
+        ) {
+            continue;
+        }
         let landed = match pr_summary(&engine, run_id).await {
             Ok(summary) => landing
                 .handle_domain_event(&event, &summary, false)

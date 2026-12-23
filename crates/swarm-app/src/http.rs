@@ -48,6 +48,10 @@ type R<T> = Result<Json<T>, AppError>;
 /// Every Hub route over `service`, behind the loopback guard.
 pub fn build_router(service: Arc<AppService>) -> Router {
     Router::new()
+        .route(
+            "/api/execution/{tool}",
+            get(crate::execution::discover).post(crate::execution::invoke),
+        )
         .route("/health", get(health))
         .route("/auth", get(auth::auth_get).post(auth::auth_post))
         .route("/api/repos", get(list_repos).post(register_repo))
