@@ -1,5 +1,7 @@
 //! `EngineManager`: the engine control surface the CLI, desktop app and Hub call.
 
+mod admission;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -53,6 +55,7 @@ pub struct EngineManager {
     pub(crate) shared: Arc<Shared>,
     pub(crate) runs: Mutex<HashMap<RunId, RunRuntime>>,
     /// Released by `shutdown` (or drop), so the same home can be opened again.
+    admissions: admission::Locks,
     hub_lock: std::sync::Mutex<Option<HubLock>>,
 }
 
@@ -133,6 +136,7 @@ impl EngineManager {
         Ok(Self {
             shared,
             runs: Mutex::new(runs),
+            admissions: admission::Locks::default(),
             hub_lock: std::sync::Mutex::new(Some(hub_lock)),
         })
     }
@@ -219,7 +223,7 @@ impl EngineManager {
             cli_override_reason,
             actor,
         };
-        let runtime = launch::launch(&self.shared, req).await?;
+        let runtime = launch::launch(&self.shared, req, None).await?;
         let run_id = runtime.ctx.run_id.clone();
         self.runs.lock().await.insert(run_id.clone(), runtime);
         Ok(run_id)
@@ -374,6 +378,7 @@ impl EngineManager {
     /// Stops every run loop (runs stay resumable from `run.db`), shuts the driver pools
     /// down and releases `hub.lock`.
     pub async fn shutdown(&self) {
+        let _exclusive = self.admissions.lifecycle.write().await;
         let runs: Vec<RunRuntime> = self.runs.lock().await.drain().map(|(_, r)| r).collect();
         for runtime in runs {
             runtime.ctx.cancel.send_replace(true);

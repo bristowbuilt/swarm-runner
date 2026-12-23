@@ -1,5 +1,7 @@
 //! `HubStore`: the global `hub.db` (repos, runs, decision cards, PR babysitters).
 
+mod admission;
+
 use std::path::Path;
 
 use rusqlite::{Connection, Row, params};

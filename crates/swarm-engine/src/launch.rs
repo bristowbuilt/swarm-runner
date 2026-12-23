@@ -1,5 +1,7 @@
 //! Launch preflights and per-run context assembly (shared by a fresh launch and a restart).
 
+mod discard;
+use crate::execution::{Admission, AdmissionPermit};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -212,6 +214,7 @@ async fn record_run(
     req: &LaunchRequest,
     workspaces: &RunWorkspaces,
     snapshot: &RunSnapshot,
+    reserved: Option<(&AdmissionPermit, &dyn Admission)>,
 ) -> Result<(), EngineError> {
     let now = now_utc();
     let base_branch = gitx::current_branch(Path::new(&req.repo.path))
@@ -239,7 +242,31 @@ async fn record_run(
         finished_at_utc: None,
         applied_at_utc: None,
     };
+    if let Some((permit, guard)) = reserved {
+        guard.revalidate(permit).await?;
+        if *workspaces.base_sha() != permit.context.base_sha
+            || swarm_git::tree::rev_parse_head(Path::new(&req.repo.path)).await?
+                != permit.context.base_sha
+        {
+            return Err(EngineError::Conflict("approved base changed".into()));
+        }
+    }
     Ok(shared.hub.create_run(&entry).await?)
+}
+
+async fn check_floor(repo: &Path, base_sha: &CommitSha, rigour: Rigour) -> Result<(), EngineError> {
+    let floor = load_repo_config_at_base(repo, base_sha)
+        .await?
+        .project
+        .rigour;
+    if let Some(floor) = floor.filter(|f| rigour < *f) {
+        return Err(preflight(format!(
+            "this repository requires rigour '{}' or higher (asked for '{}')",
+            floor.as_str(),
+            rigour.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Every preflight, then the run root, both stores, and `RunLaunched`. A failure after the
@@ -247,6 +274,7 @@ async fn record_run(
 pub(crate) async fn launch(
     shared: &Arc<Shared>,
     req: LaunchRequest,
+    reserved: Option<(&AdmissionPermit, &dyn Admission)>,
 ) -> Result<RunRuntime, EngineError> {
     gitx::require_git().await?;
     let max_cost_usd = validate_cost_cap(req.spec.max_cost_usd)?;
@@ -261,21 +289,21 @@ pub(crate) async fn launch(
     let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
-    let floor = load_repo_config_at_base(repo, &base_sha)
-        .await?
-        .project
-        .rigour;
-    if let Some(floor) = floor.filter(|f| rigour < *f) {
-        return Err(preflight(format!(
-            "this repository requires rigour '{}' or higher (asked for '{}')",
-            floor.as_str(),
-            rigour.as_str()
-        )));
+    if reserved.is_some_and(|(permit, _)| permit.context.base_sha != base_sha) {
+        return Err(EngineError::Conflict(
+            "approved base differs from HEAD".into(),
+        ));
     }
+    check_floor(repo, &base_sha, rigour).await?;
     let verify_override = shared.opts.verify_sandbox_override;
     let (prepared, resolved_models, families) =
         prepare_launch(shared, repo, &base_sha, &req.spec, verify_override).await?;
-    let run_id = RunId::parse(&format!("run-{}", short_uuid(12)))?;
+    let run_id = if let Some((permit, guard)) = reserved {
+        guard.revalidate(permit).await?;
+        permit.binding.run_id.clone()
+    } else {
+        RunId::parse(&format!("run-{}", short_uuid(12)))?
+    };
     let workspaces = RunWorkspaces::init_run_root(
         shared.opts.workspace_root.clone(),
         repo,
@@ -313,14 +341,18 @@ pub(crate) async fn launch(
             None
         };
         let parts = RunParts::new(shared, &run_id, prepared, workspaces, store, snapshot).await?;
-        record_run(shared, &req, &parts.workspaces, &parts.snapshot).await?;
+        record_run(shared, &req, &parts.workspaces, &parts.snapshot, reserved).await?;
         Ok::<_, EngineError>((parts, pre_split))
     }
     .await;
     let (parts, pre_split) = match launched {
         Ok(done) => done,
         Err(err) => {
-            discard_run(shared, repo, &req.repo.id, &run_id, &base_sha).await;
+            // An uncertain writer reply must never destroy an accepted run.
+            if reserved.is_some() && shared.hub.get_run(&run_id).await?.is_some() {
+                return Err(err);
+            }
+            discard::discard_run(shared, repo, &req.repo.id, &run_id, &base_sha).await;
             return Err(err);
         }
     };
@@ -403,30 +435,6 @@ fn resolve_launch_budget(
         budget.max_cost_usd = requested_cost;
     }
     Ok(budget)
-}
-
-/// Best-effort removal of a launch that failed after its run root was created.
-async fn discard_run(
-    shared: &Shared,
-    repo: &Path,
-    repo_id: &RepoId,
-    run_id: &RunId,
-    base_sha: &CommitSha,
-) {
-    let layout = shared.opts.workspace_root.clone();
-    let removed =
-        match RunWorkspaces::open_existing(layout, repo, repo_id, run_id, base_sha.clone()).await {
-            Ok(ws) => ws.remove_run_workspaces().await,
-            Err(err) => Err(err),
-        };
-    if let Err(err) = removed {
-        tracing::warn!(run = %run_id, %err, "cannot remove the failed launch's workspaces");
-    }
-    if let Err(err) = tokio::fs::remove_dir_all(shared.run_db_dir(run_id)).await
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(run = %run_id, %err, "cannot remove the failed launch's run.db");
-    }
 }
 
 /// Restart path: reconcile `hub.db` from `run.db` and resume a live run (`None` if finished).
