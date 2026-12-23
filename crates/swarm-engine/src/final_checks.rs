@@ -172,7 +172,9 @@ pub(crate) async fn run(
     let Some(results) = results else {
         return Ok(());
     };
-    ctx.send(SchedulerEvent::FinalChecksCompleted { results });
+    ctx.submit(SchedulerEvent::FinalChecksCompleted { results })
+        .await?;
+    ctx.refresh_progress().await;
     Ok(())
 }
 
@@ -357,3 +359,4 @@ mod tests {
         Ok(())
     }
 }
+pub(crate) mod receipt;
