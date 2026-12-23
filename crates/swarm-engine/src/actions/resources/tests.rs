@@ -10,10 +10,13 @@ fn policy() -> Value {
     json!({"policy_version":"v1","max_retries":1,"actions":[],"max_concurrent":5})
 }
 fn demand(home: &Path, path: &Path) -> TestResult<Value> {
+    let meta = home.metadata()?;
+    if !meta.is_dir() {
+        return Err("resource mount must be a directory".into());
+    }
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt as _;
-        let meta = home.metadata()?;
         (meta.dev(), meta.ino())
     };
     #[cfg(not(unix))]
@@ -22,6 +25,28 @@ fn demand(home: &Path, path: &Path) -> TestResult<Value> {
         json!({"policy":policy(),"slots":{"provider":1,"xcode":1,"simulator":1},
         "paths":[path],"mount":home,"mount_identity":identity,"max_cost_usd":10.0,"large_build":false,"prerequisites":[]}),
     )
+}
+#[test]
+fn demand_requires_mount_directory() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mount = home.join("mount");
+    assert!(demand(&mount, home).is_err());
+    fs::write(&mount, "")?;
+    assert!(demand(&mount, home).is_err());
+    fs::remove_file(&mount)?;
+    fs::create_dir(&mount)?;
+    let bundle: Bundle = serde_json::from_value(demand(&mount, home)?)?;
+    assert_eq!(bundle.mount, mount);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = mount.metadata()?;
+        assert_eq!(bundle.mount_identity, (meta.dev(), meta.ino()));
+    }
+    #[cfg(not(unix))]
+    assert_eq!(bundle.mount_identity, (0, 0));
+    Ok(())
 }
 fn inventory(home: &Path, repos: Value) -> TestResult<Value> {
     let mut config = json!({"capacity":{"xcode":4,"simulator":4,"provider":4}});
@@ -51,6 +76,7 @@ async fn claim(hub: &HubStore, repo: &str, path: &Path, base: &str) -> TestResul
     .await?;
     Ok(b)
 }
+#[cfg(unix)]
 async fn state(hub: &HubStore, b: &Binding, state: &'static str) -> TestResult {
     let copy = b.clone();
     hub.execution_write(move |w| {
