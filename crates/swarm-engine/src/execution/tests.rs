@@ -53,52 +53,70 @@ fn event() -> Value {
 }
 
 fn snapshot() -> Value {
-    let mut reply = context();
-    reply["run_id"] = json!("run-1");
-    reply["state"] = json!("admitting");
-    reply["cursor"] = json!(0);
-    reply["leases"] = json!([{"resource":"build","fence":2,"expires_at":42000}]);
-    reply["pending"] = json!([]);
-    reply["receipt"] = Value::Null;
-    reply
+    json!({
+        "run_id":"run-1","state":"held","cursor":0,
+        "leases":["build"],
+        "decisions":[{"decision_id":"d-1","action":"retry","revision":"b".repeat(40)}],
+        "receipt":null
+    })
+}
+
+fn receipt() -> Value {
+    json!({"base_sha":"a".repeat(40),"result_sha":"b".repeat(64),
+        "checks":[{"name":"tests","status":"passed"}],
+        "verdicts":[{"name":"review","status":"approved"}],
+        "links":["https://example.com/1"],"landed":false,"approved":true})
 }
 
 #[test]
 fn five_flat_tools_and_invalid_inputs() -> serde_json::Result<()> {
     let mut admit = context();
-    admit["request_id"] = json!(REQUEST_ID);
+    admit["title"] = json!("Build release");
     admit["goal"] = json!("build");
-    let mut reply = snapshot();
-    example::<AdmitRunRequest>("admit_run_v1", &admit, &reply)?;
+    example::<AdmitRunRequest>(
+        "admit_run_v1",
+        &admit,
+        &json!({"run_id":"run-1","state":"admitting"}),
+    )?;
+    admit["request_id"] = json!(REQUEST_ID);
+    assert!(serde_json::from_value::<AdmitRunRequest>(admit).is_err());
     let mut read = context();
     read["run_id"] = json!("run-1");
-    reply["state"] = json!("held");
-    reply["pending"] = json!([{"decision_id":"d-1","action":"retry","revision":2}]);
-    example::<ExecutionSnapshotRequest>("execution_snapshot_v1", &read, &reply)?;
+    example::<ExecutionSnapshotRequest>("execution_snapshot_v1", &read, &snapshot())?;
+    let mut completed = snapshot();
+    completed["state"] = json!("completed");
+    completed["decisions"] = json!([]);
+    completed["leases"] = json!([]);
+    completed["receipt"] = receipt();
+    roundtrip::<ExecutionSnapshotReply>(&completed)?;
     let mut page = read.clone();
     page["after_cursor"] = json!(0);
     page["limit"] = json!(100);
     example::<ExecutionEventsRequest>(
         "execution_events_v1",
         &page,
-        &json!({"run_id":"run-1","events":[event()],"next_cursor":1,"gap":false}),
+        &json!({"events":[event()],"next_cursor":1,"gap":false}),
     )?;
     let mut recover = read;
     recover["request_id"] = json!(REQUEST_ID);
     recover["decision_id"] = json!("d-1");
-    recover["revision"] = json!(2);
+    recover["revision"] = json!("b".repeat(40));
     recover["action"] = json!("retry");
-    reply["state"] = json!("running");
-    reply["pending"] = json!([]);
-    example::<RecoverRunRequest>("recover_run_v1", &recover, &reply)?;
-    let mut relay = recover;
+    example::<RecoverRunRequest>(
+        "recover_run_v1",
+        &recover,
+        &json!({"run_id":"run-1","state":"running"}),
+    )?;
+    let mut relay = recover.clone();
+    recover["revision"] = json!(2);
+    assert!(serde_json::from_value::<RecoverRunRequest>(recover).is_err());
     relay["approved"] = json!(true);
     relay["decision_ref"] = json!("ref-1");
-    reply["state"] = json!("completed");
-    reply["receipt"] = json!({"base_sha":"a".repeat(40),"result_sha":"b".repeat(64),
-        "checks":["tests"],"verdicts":["pass"],"links":["https://example.com/1"],
-        "landed":false,"approved":true});
-    example::<RelayDecisionRequest>("relay_decision_v1", &relay, &reply)?;
+    example::<RelayDecisionRequest>(
+        "relay_decision_v1",
+        &relay,
+        &json!({"run_id":"run-1","state":"completed"}),
+    )?;
     for name in [
         "retry",
         "repair",
@@ -145,6 +163,9 @@ fn invalid_relay(relay: &Value) {
         ("base_sha", json!("abc123")),
         ("base_sha", json!("z".repeat(40))),
         ("revision", json!(1.5)),
+        ("revision", json!(2)),
+        ("revision", json!("abc123")),
+        ("revision", json!("z".repeat(40))),
         ("approved", json!("true")),
         ("approved", json!(1)),
         ("decision_ref", json!("")),
@@ -160,6 +181,42 @@ fn invalid_relay(relay: &Value) {
             "{field}"
         );
     }
+}
+
+#[test]
+fn rejects_non_contract_replies() {
+    for (key, value) in [
+        ("pending", json!([])),
+        ("workspace_id", json!("ws-1")),
+        (
+            "leases",
+            json!([{"resource":"build","fence":2,"expires_at":42000}]),
+        ),
+        (
+            "decisions",
+            json!([{"decision_id":"d-1","action":"retry","revision":2}]),
+        ),
+        ("state", json!("failed")),
+    ] {
+        let mut invalid = snapshot();
+        invalid[key] = value;
+        assert!(
+            serde_json::from_value::<ExecutionSnapshotReply>(invalid).is_err(),
+            "{key}"
+        );
+    }
+    for key in ["checks", "verdicts"] {
+        let mut invalid = receipt();
+        invalid[key] = json!(["pass"]);
+        assert!(serde_json::from_value::<Receipt>(invalid).is_err());
+    }
+    assert!(serde_json::from_value::<RunReply>(snapshot()).is_err());
+    assert!(
+        serde_json::from_value::<ExecutionEventsReply>(
+            json!({"run_id":"run-1","events":[],"next_cursor":0,"gap":false})
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -194,6 +251,19 @@ async fn progress_deduplicates_after_reopen() -> Result<(), Box<dyn std::error::
     assert!(matches!(
         hub.write(&binding, "runtime", 3, wrong, projection.clone())
             .await,
+        Err(crate::EngineError::Conflict(_))
+    ));
+    let mut wrong_correlation = record.clone();
+    wrong_correlation.correlation_id = serde_json::from_value(json!("corr-2"))?;
+    assert!(matches!(
+        hub.write(
+            &binding,
+            "runtime",
+            3,
+            wrong_correlation,
+            projection.clone()
+        )
+        .await,
         Err(crate::EngineError::Conflict(_))
     ));
     hub.write(&binding, "runtime", 3, record.clone(), projection.clone())

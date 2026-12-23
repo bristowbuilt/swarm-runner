@@ -148,7 +148,7 @@ macro_rules! request {
 }
 
 request!("admit_run_v1", AdmitRunRequest => AdmitRunReply {
-    request_id: Uuid,
+    title: String,
     goal: String,
 });
 request!("execution_snapshot_v1", ExecutionSnapshotRequest => ExecutionSnapshotReply {
@@ -164,14 +164,14 @@ request!("recover_run_v1", RecoverRunRequest => RecoverRunReply {
     request_id: Uuid,
     decision_id: DecisionCardId,
     action: Action,
-    revision: NonZeroU32,
+    revision: CommitSha,
 });
 request!("relay_decision_v1", RelayDecisionRequest => RelayDecisionReply {
     run_id: RunId,
     request_id: Uuid,
     decision_id: DecisionCardId,
     action: Action,
-    revision: NonZeroU32,
+    revision: CommitSha,
     approved: bool,
     decision_ref: Identifier,
 });
@@ -187,7 +187,6 @@ pub enum ExecutionState {
     FinalVerification,
     BlindCouncil,
     Completed,
-    Failed,
     Cancelled,
 }
 
@@ -196,7 +195,14 @@ pub enum ExecutionState {
 pub struct Pending {
     pub decision_id: DecisionCardId,
     pub action: Action,
-    pub revision: NonZeroU32,
+    pub revision: CommitSha,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedStatus {
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,8 +210,8 @@ pub struct Pending {
 pub struct Receipt {
     pub base_sha: CommitSha,
     pub result_sha: CommitSha,
-    pub checks: Vec<String>,
-    pub verdicts: Vec<String>,
+    pub checks: Vec<NamedStatus>,
+    pub verdicts: Vec<NamedStatus>,
     pub links: Vec<String>,
     pub landed: bool,
     pub approved: bool,
@@ -225,34 +231,30 @@ pub struct Event {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Lease {
-    pub resource: Identifier,
-    pub fence: u64,
-    pub expires_at: i64,
+pub struct RunReply {
+    pub run_id: RunId,
+    pub state: ExecutionState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionSnapshotReply {
-    #[serde(flatten)]
-    pub context: C,
     pub run_id: RunId,
     pub state: ExecutionState,
     pub cursor: Cursor,
-    pub leases: Vec<Lease>,
-    pub pending: Vec<Pending>,
+    pub leases: Vec<String>,
+    pub decisions: Vec<Pending>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub receipt: Option<Receipt>,
 }
 
-pub type AdmitRunReply = ExecutionSnapshotReply;
-pub type RecoverRunReply = ExecutionSnapshotReply;
-pub type RelayDecisionReply = ExecutionSnapshotReply;
+pub type AdmitRunReply = RunReply;
+pub type RecoverRunReply = RunReply;
+pub type RelayDecisionReply = RunReply;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionEventsReply {
-    pub run_id: RunId,
     pub events: Vec<Event>,
     pub next_cursor: Cursor,
     pub gap: bool,

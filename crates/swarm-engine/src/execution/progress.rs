@@ -23,9 +23,12 @@ impl Progress for HubStore {
         projection: ExecutionSnapshotReply,
     ) -> Call<'a, ()> {
         Box::pin(async move {
-            check(binding, &projection.run_id, &projection.context)?;
+            let context: C = serde_json::from_value(binding.identity.clone())?;
+            if binding.run_id != projection.run_id {
+                return Err(EngineError::Conflict("projection run mismatch".into()));
+            }
             if event.run_id != projection.run_id
-                || event.correlation_id != projection.context.correlation_id
+                || event.correlation_id != context.correlation_id
                 || event.state != projection.state
             {
                 return Err(EngineError::Conflict("inconsistent execution event".into()));
@@ -91,7 +94,6 @@ impl Progress for HubStore {
                 events.push(event);
             }
             Ok(ExecutionEventsReply {
-                run_id: page.run_id.clone(),
                 events,
                 next_cursor,
                 gap,
