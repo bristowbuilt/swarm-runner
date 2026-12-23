@@ -2,8 +2,7 @@
 //! transports deserialize the same flat argument object for each tool.
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
-use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId, TreeOid};
-use swarm_core::scheduler::RunState;
+use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId};
 
 mod hooks;
 mod progress;
@@ -13,8 +12,8 @@ mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
-pub struct RequestId(String);
-impl TryFrom<String> for RequestId {
+pub struct Uuid(String);
+impl TryFrom<String> for Uuid {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
         let id = uuid::Uuid::parse_str(&value).map_err(|_err| "invalid UUID")?;
@@ -24,7 +23,7 @@ impl TryFrom<String> for RequestId {
         Ok(Self(value))
     }
 }
-impl RequestId {
+impl Uuid {
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -66,103 +65,195 @@ impl Limit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "String")]
 pub enum Action {
-    Approve,
-    Reject,
     Retry,
-    Cancel,
+    Repair,
+    Reassign,
+    ExtraFixRound,
+    RevisePlan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct C {
-    pub repo_id: RepoId,
-    pub base_sha: CommitSha,
-    pub attempt: NonZeroU32,
-}
-
-macro_rules! request {
-    ($name:ident {$($field:ident:$ty:ty),* $(,)?})=>{
-        #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name{
-            #[serde(flatten)]
-            pub context:C,
-            $(pub $field:$ty,)*
+impl TryFrom<String> for Action {
+    type Error = &'static str;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        match raw.as_str() {
+            "retry" => Ok(Self::Retry),
+            "repair" => Ok(Self::Repair),
+            "reassign" => Ok(Self::Reassign),
+            "extra_fix_round" => Ok(Self::ExtraFixRound),
+            "revise_plan" => Ok(Self::RevisePlan),
+            _ => Err("unknown execution action"),
         }
     }
 }
 
-request!(StartRequest {
-    request_id: RequestId,
-    goal: String
+/// Opaque external identifiers and version labels, distinct from Git object IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Identifier(String);
+impl TryFrom<String> for Identifier {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !value.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        {
+            return Err("invalid execution identifier");
+        }
+        Ok(Self(value))
+    }
+}
+impl Identifier {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Immutable correlation fields, flattened into every request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct C {
+    pub workspace_id: Identifier,
+    pub repo_id: RepoId,
+    pub issue_uuid: Uuid,
+    pub brief_revision: Identifier,
+    pub base_sha: CommitSha,
+    pub attempt: NonZeroU32,
+    pub correlation_id: Identifier,
+    pub policy_version: Identifier,
+}
+
+/// Shared method and response association for both transports.
+pub trait Tool: Serialize + serde::de::DeserializeOwned {
+    const NAME: &'static str;
+    type Reply: Serialize + serde::de::DeserializeOwned;
+}
+
+macro_rules! request {
+    ($method:literal, $name:ident => $reply:ident { $($field:ident:$ty:ty),* $(,)? }) => {
+        #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            #[serde(flatten)]
+            pub context:C,
+            $(pub $field:$ty,)*
+        }
+        impl Tool for $name {
+            const NAME:&'static str=$method;
+            type Reply=$reply;
+        }
+    }
+}
+
+request!("admit_run_v1", AdmitRunRequest => AdmitRunReply {
+    request_id: Uuid,
+    goal: String,
 });
-request!(StatusRequest { run_id: RunId });
-request!(EventsRequest {
+request!("execution_snapshot_v1", ExecutionSnapshotRequest => ExecutionSnapshotReply {
     run_id: RunId,
-    cursor: Cursor,
-    limit: Limit
 });
-request!(DecideRequest {
+request!("execution_events_v1", ExecutionEventsRequest => ExecutionEventsReply {
     run_id: RunId,
-    request_id: RequestId,
+    after_cursor: Cursor,
+    limit: Limit,
+});
+request!("recover_run_v1", RecoverRunRequest => RecoverRunReply {
+    run_id: RunId,
+    request_id: Uuid,
     decision_id: DecisionCardId,
-    code_tree_oid: TreeOid,
-    action: Action
+    action: Action,
+    revision: NonZeroU32,
 });
-request!(CancelRequest {
+request!("relay_decision_v1", RelayDecisionRequest => RelayDecisionReply {
     run_id: RunId,
-    request_id: RequestId
+    request_id: Uuid,
+    decision_id: DecisionCardId,
+    action: Action,
+    revision: NonZeroU32,
+    approved: bool,
+    decision_ref: Identifier,
 });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionState {
+    Admitting,
+    Planning,
+    Running,
+    Held,
+    Paused,
+    FinalVerification,
+    BlindCouncil,
+    Completed,
+    Failed,
+    Cancelled,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pending {
     pub decision_id: DecisionCardId,
-    pub code_tree_oid: TreeOid,
-    pub attempt: NonZeroU32,
-    pub actions: Vec<Action>,
+    pub action: Action,
+    pub revision: NonZeroU32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
-    pub request_id: RequestId,
-    pub run_id: RunId,
-    pub action: Action,
-    pub cursor: Cursor,
+    pub base_sha: CommitSha,
+    pub result_sha: CommitSha,
+    pub checks: Vec<String>,
+    pub verdicts: Vec<String>,
+    pub links: Vec<String>,
+    pub landed: bool,
+    pub approved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     pub cursor: Cursor,
-    pub kind: String,
-    pub message: String,
+    pub event_id: Identifier,
+    pub run_id: RunId,
+    pub correlation_id: Identifier,
+    pub kind: Identifier,
+    pub state: ExecutionState,
+    pub actor: Identifier,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StatusReply {
+pub struct Lease {
+    pub resource: Identifier,
+    pub fence: u64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSnapshotReply {
     #[serde(flatten)]
     pub context: C,
     pub run_id: RunId,
-    pub state: RunState,
+    pub state: ExecutionState,
     pub cursor: Cursor,
+    pub leases: Vec<Lease>,
     pub pending: Vec<Pending>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub receipt: Option<Receipt>,
 }
 
-pub type StartReply = StatusReply;
-pub type DecideReply = StatusReply;
-pub type CancelReply = StatusReply;
+pub type AdmitRunReply = ExecutionSnapshotReply;
+pub type RecoverRunReply = ExecutionSnapshotReply;
+pub type RelayDecisionReply = ExecutionSnapshotReply;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EventsReply {
+pub struct ExecutionEventsReply {
     pub run_id: RunId,
     pub events: Vec<Event>,
     pub next_cursor: Cursor,
+    pub gap: bool,
 }

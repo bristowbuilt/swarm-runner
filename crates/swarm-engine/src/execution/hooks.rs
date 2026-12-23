@@ -1,7 +1,7 @@
 //! Required, object-safe runtime ports. No default grant or no-op observer.
 use super::{
-    Action, C, DecideRequest, Event, EventsReply, EventsRequest, Pending, Receipt, StartRequest,
-    StatusReply,
+    Action, AdmitRunRequest, C, Event, ExecutionEventsReply, ExecutionEventsRequest,
+    ExecutionSnapshotReply, Pending, RelayDecisionReply, RelayDecisionRequest,
 };
 use crate::EngineError;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ pub type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Sen
 /// Supplied by the authenticated transport, never decoded from tool arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedScope {
+    pub workspace_id: super::Identifier,
     pub principal: String,
     pub repo_id: RepoId,
     pub actions: Vec<Action>,
@@ -22,6 +23,7 @@ pub struct AuthenticatedScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    pub policy_version: super::Identifier,
     pub max_retries: u32,
     pub actions: Vec<Action>,
     pub max_concurrent: std::num::NonZeroU32,
@@ -39,7 +41,7 @@ pub trait Admission: Send + Sync {
     fn reserve<'a>(
         &'a self,
         scope: &'a AuthenticatedScope,
-        request: &'a StartRequest,
+        request: &'a AdmitRunRequest,
     ) -> Call<'a, AdmissionPermit>;
     fn revalidate<'a>(&'a self, permit: &'a AdmissionPermit) -> Call<'a, ()>;
     fn release<'a>(&'a self, permit: &'a AdmissionPermit) -> Call<'a, ()>;
@@ -57,9 +59,13 @@ pub trait Progress: Send + Sync {
         source: &'a str,
         offset: u64,
         event: Event,
-        projection: StatusReply,
+        projection: ExecutionSnapshotReply,
     ) -> Call<'a, ()>;
-    fn read<'a>(&'a self, binding: &'a Binding, page: &'a EventsRequest) -> Call<'a, EventsReply>;
+    fn read<'a>(
+        &'a self,
+        binding: &'a Binding,
+        page: &'a ExecutionEventsRequest,
+    ) -> Call<'a, ExecutionEventsReply>;
 }
 
 pub trait Decisions: Send + Sync {
@@ -67,8 +73,8 @@ pub trait Decisions: Send + Sync {
     fn consume<'a>(
         &'a self,
         scope: &'a AuthenticatedScope,
-        request: &'a DecideRequest,
-    ) -> Call<'a, Receipt>;
+        request: &'a RelayDecisionRequest,
+    ) -> Call<'a, RelayDecisionReply>;
 }
 
 pub trait RuntimeObserver: Send + Sync {
@@ -79,10 +85,16 @@ pub trait RuntimeControl: Send + Sync {
     fn start<'a>(
         &'a self,
         permit: &'a AdmissionPermit,
-        request: &'a StartRequest,
+        request: &'a AdmitRunRequest,
         observer: Arc<dyn RuntimeObserver>,
     ) -> Call<'a, RunId>;
-    fn apply<'a>(&'a self, binding: &'a Binding, request: &'a DecideRequest) -> Call<'a, ()>;
+    fn apply<'a>(&'a self, binding: &'a Binding, request: &'a RelayDecisionRequest)
+    -> Call<'a, ()>;
+    fn recover<'a>(
+        &'a self,
+        binding: &'a Binding,
+        request: &'a super::RecoverRunRequest,
+    ) -> Call<'a, ()>;
     fn cancel<'a>(&'a self, binding: &'a Binding) -> Call<'a, ()>;
 }
 

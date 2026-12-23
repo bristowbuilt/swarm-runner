@@ -1,5 +1,8 @@
 //! Projection, source watermark and event commit as one writer transaction.
-use super::{C, Call, Cursor, Event, EventsReply, EventsRequest, Progress, StatusReply};
+use super::{
+    C, Call, Cursor, Event, ExecutionEventsReply, ExecutionEventsRequest, ExecutionSnapshotReply,
+    Progress,
+};
 use crate::EngineError;
 use swarm_store::{HubStore, StoreError, execution::Binding};
 
@@ -17,10 +20,16 @@ impl Progress for HubStore {
         source: &'a str,
         offset: u64,
         event: Event,
-        projection: StatusReply,
+        projection: ExecutionSnapshotReply,
     ) -> Call<'a, ()> {
         Box::pin(async move {
             check(binding, &projection.run_id, &projection.context)?;
+            if event.run_id != projection.run_id
+                || event.correlation_id != projection.context.correlation_id
+                || event.state != projection.state
+            {
+                return Err(EngineError::Conflict("inconsistent execution event".into()));
+            }
             let binding = binding.clone();
             let source = source.to_owned();
             let mut projection = projection;
@@ -53,29 +62,39 @@ impl Progress for HubStore {
         })
     }
 
-    fn read<'a>(&'a self, binding: &'a Binding, page: &'a EventsRequest) -> Call<'a, EventsReply> {
+    fn read<'a>(
+        &'a self,
+        binding: &'a Binding,
+        page: &'a ExecutionEventsRequest,
+    ) -> Call<'a, ExecutionEventsReply> {
         Box::pin(async move {
             check(binding, &page.run_id, &page.context)?;
             let binding = binding.clone();
-            let after = page.cursor;
+            let after = page.after_cursor;
             let limit = page.limit;
             let rows = self
                 .execution_read(move |reader| reader.replay(&binding, after.get(), limit.get()))
                 .await?;
             let mut events = Vec::with_capacity(rows.len());
             let mut next_cursor = after;
+            let mut gap = false;
             for row in rows {
                 let event: Event = serde_json::from_value(row.event)?;
-                if event.cursor.get() != row.seq {
+                if event.cursor.get() != row.seq
+                    || event.run_id != page.run_id
+                    || event.correlation_id != page.context.correlation_id
+                {
                     return Err(EngineError::Conflict("inconsistent replay cursor".into()));
                 }
+                gap |= row.seq != next_cursor.get() + 1;
                 next_cursor = event.cursor;
                 events.push(event);
             }
-            Ok(EventsReply {
+            Ok(ExecutionEventsReply {
                 run_id: page.run_id.clone(),
                 events,
                 next_cursor,
+                gap,
             })
         })
     }
