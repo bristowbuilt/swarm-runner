@@ -20,6 +20,8 @@ use crate::dto::{ErrorBody, OkResponse};
 use crate::error::AppError;
 use crate::service_facade::AppService;
 
+mod execution;
+
 const TOKEN_FILE: &str = "hub.token";
 /// Fixed temp name so the sandbox read-deny list (`HUB_SECRETS`) can name it.
 const TOKEN_TMP_FILE: &str = "hub.token.tmp";
@@ -138,10 +140,23 @@ pub(crate) async fn require_token(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    if let Some(tool) = path.strip_prefix("/api/execution/") {
+        return execution::guard(&s, tool.to_owned(), req, next).await;
+    }
+    let headers = req.headers();
+    if headers.get_all(AUTHORIZATION).iter().count() > 1
+        || headers
+            .get(AUTHORIZATION)
+            .is_some_and(|_| bearer(headers).is_none())
+        || headers.keys().any(|key| {
+            key.as_str().starts_with("x-swarm-") && key != crate::http_guards::AGENT_ACTOR_HEADER
+        })
+    {
+        return unauthorized();
+    }
     if !is_protected(path) {
         return next.run(req).await;
     }
-    let headers = req.headers();
     let ws_query = (path == "/ws")
         .then(|| query_token(req.uri().query()))
         .flatten();
@@ -161,7 +176,7 @@ fn session_cookie(token: &str) -> String {
     format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct AuthRequest {
     token: String,
 }
