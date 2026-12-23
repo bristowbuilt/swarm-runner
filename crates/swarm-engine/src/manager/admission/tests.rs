@@ -18,7 +18,7 @@ struct Fixture {
     driver: Arc<MockDriverExecutor>,
     request: AdmitRunRequest,
     policy: Policy,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     calls: AtomicUsize,
     stop: AtomicBool,
     denied: AtomicBool,
@@ -90,7 +90,7 @@ impl Fixture {
             driver,
             request,
             policy,
-            _dir: dir,
+            dir,
             calls: AtomicUsize::default(),
             stop: AtomicBool::default(),
             denied: AtomicBool::default(),
@@ -340,4 +340,128 @@ async fn denied_capacity_can_retry_same_binding() -> ResultTest {
     assert_eq!(f.hub().list_runs(None).await?.len(), 1);
     f.engine.shutdown().await;
     Ok(())
+}
+
+async fn parked(f: &Fixture) -> ResultTest<RunId> {
+    let id = f.admit(&f.request).await?.run_id;
+    f.engine.pause_run(&id, Actor::Owner).await?;
+    assert_eq!(f.engine.snapshot(&id).await?.state, RunState::Paused);
+    Ok(id)
+}
+
+#[tokio::test]
+async fn delayed_release_cannot_drop_restarted_owner() -> ResultTest {
+    use crate::runtime::fence;
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    let old = f.engine.live(&id).await?;
+    let prior = fence::lease(&old)?;
+    f.restart().await?;
+    let current = f.engine.live(&id).await?;
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(token) = fence::lease(&current) {
+                break token;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(next.fence > prior.fence);
+    f.hub()
+        .update_run_state(&id, RunState::Cancelled, "terminal")
+        .await?;
+    assert!(fence::release(&old).await.is_err());
+    assert_eq!(f.hub().scoped_owner(id.clone()).await?, Some(next));
+    fence::release(&current).await?;
+    assert!(f.hub().scoped_owner(id).await?.is_none());
+    f.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_heartbeat_retries_after_mirror_recovers() -> ResultTest {
+    use crate::runtime::fence;
+    let f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    let ctx = f.engine.live(&id).await?;
+    let before = f.hub().scoped_owner(id.clone()).await?.ok_or("lease")?;
+    let mut reported = None;
+    f.hub()
+        .update_run_state(&id, RunState::Running, "lagging")
+        .await?;
+    fence::heartbeat(&ctx, &mut reported).await;
+    assert_eq!(reported, Some(before.fence));
+    f.hub()
+        .update_run_state(&id, RunState::Paused, "caught up")
+        .await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fence::heartbeat(&ctx, &mut reported).await;
+    let after = f.hub().scoped_owner(id).await?.ok_or("lease")?;
+    assert_eq!(after.fence, before.fence);
+    assert!(after.expires_at > before.expires_at);
+    f.engine.shutdown().await;
+    Ok(())
+}
+
+async fn verify_capacity(f: &Fixture, id: RunId) -> ResultTest {
+    assert!(f.hub().scoped_owner(id).await?.is_none());
+    let mut next = f.request.clone();
+    next.context.attempt = 2.try_into()?;
+    assert_ne!(f.admit(&next).await?.state, ExecutionState::Held);
+    f.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_cancel_releases_after_failed_resume() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    f.engine.shutdown().await;
+    let repo = f.dir.path().join("repo");
+    let offline = f.dir.path().join("offline");
+    std::fs::rename(&repo, &offline)?;
+    f.restart().await?;
+    assert!(f.engine.live(&id).await.is_err());
+    assert!(f.hub().scoped_owner(id.clone()).await?.is_some());
+    f.engine.cancel_run(&id, Actor::Owner).await?;
+    std::fs::rename(offline, repo)?;
+    verify_capacity(&f, id).await
+}
+
+#[tokio::test]
+async fn startup_reclaims_after_terminal_snapshot_reconciliation() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    f.engine.shutdown().await;
+    let store = f.engine.run_store(&id).await?;
+    let mut snap = store.load_snapshot().await?.ok_or("snapshot")?;
+    snap.state = RunState::Cancelled;
+    store.save_snapshot(&snap).await?;
+    assert_eq!(f.engine.get_run(&id).await?.state, RunState::Paused);
+    f.restart().await?;
+    assert_eq!(f.engine.get_run(&id).await?.state, RunState::Cancelled);
+    verify_capacity(&f, id).await
+}
+
+#[tokio::test]
+async fn failed_restart_validation_allows_only_cleanup() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    f.engine.shutdown().await;
+    let path = f.engine.options().hub_home.join("resources.json");
+    let inventory = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    f.restart().await?;
+    let ctx = f.engine.live(&id).await?;
+    f.engine.cancel_run(&id, Actor::Owner).await?;
+    assert!(crate::runtime::fence::lease(&ctx).is_err());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.engine.live(&id).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    std::fs::write(path, inventory)?;
+    verify_capacity(&f, id).await
 }

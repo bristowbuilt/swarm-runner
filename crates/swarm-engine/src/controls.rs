@@ -39,6 +39,17 @@ macro_rules! forward_event {
     };
 }
 
+/// Only for terminal snapshots without a runtime, while holding hub.lock.
+pub(crate) async fn release_stored(
+    hub: &swarm_store::HubStore,
+    id: &RunId,
+) -> Result<(), EngineError> {
+    if let Some(token) = hub.scoped_owner(id.clone()).await? {
+        hub.finish_resources(token).await?;
+    }
+    Ok(())
+}
+
 impl EngineManager {
     /// Applies `event` directly to a stored (non-live) run snapshot, reconciles `hub.db`,
     /// and appends resulting domain events.
@@ -62,6 +73,9 @@ impl EngineManager {
         WorkflowScheduler::advance(&mut snap, event.clone())?;
         store.save_snapshot(&snap).await?;
         crate::sync::reconcile(&self.shared.hub, &snap).await?;
+        if snap.state.is_terminal() {
+            release_stored(&self.shared.hub, run_id).await?;
+        }
         if let SchedulerEvent::RunSteered {
             channel,
             message,

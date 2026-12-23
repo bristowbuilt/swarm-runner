@@ -122,6 +122,7 @@ impl EngineManager {
         });
         let mut runs = HashMap::new();
         let resume = shared.opts.resume_runs;
+        let mut stopped = Vec::new();
         for entry in shared.hub.list_runs(None).await? {
             if !resume || entry.state.is_terminal() {
                 continue;
@@ -130,16 +131,25 @@ impl EngineManager {
                 Ok(Some(runtime)) => {
                     runs.insert(entry.id.clone(), runtime);
                 }
-                Ok(None) => {}
+                Ok(None) => stopped.push(entry.id),
                 Err(err) => tracing::warn!(run = %entry.id, %err, "cannot resume run"),
             }
         }
-        Ok(Self {
+        let manager = Self {
             shared,
             runs: Mutex::new(runs),
             admissions: admission::Locks::default(),
             hub_lock: std::sync::Mutex::new(Some(hub_lock)),
-        })
+        };
+        // Only reclaim runs reconciled to terminal without starting a loop.
+        // Resumed loops own their bundles until teardown completes.
+        for id in stopped {
+            if let Err(err) = crate::controls::release_stored(&manager.shared.hub, &id).await {
+                manager.shutdown().await;
+                return Err(err);
+            }
+        }
+        Ok(manager)
     }
 
     /// Registers (or returns the existing entry for) the git checkout at `path`; `name`
@@ -261,6 +271,10 @@ impl EngineManager {
     ) -> Result<(), EngineError> {
         if let Ok(ctx) = self.live(run_id).await {
             return ctx.submit(event).await;
+        }
+        let _active = self.admissions.lifecycle.read().await;
+        if lock(&self.hub_lock).is_none() {
+            return Err(EngineError::run_closed(run_id));
         }
         self.advance_stored(run_id, event).await
     }
