@@ -12,6 +12,28 @@ fn held() -> StoreError {
     StoreError::ConstraintViolation("held: stale resource owner".into())
 }
 
+// The generic writer can reclaim expired reservations via UPDATE OF run_id.
+// Scoped ownership must survive that path, including same-run takeover.
+// Reconciliation changes only the fence. Terminal cleanup deletes the bundle
+// first in the same transaction, so a failed release rolls both changes back.
+const BUNDLE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS execution_bundles(
+        run_id TEXT PRIMARY KEY REFERENCES execution_claims(run_id),
+        bundle TEXT NOT NULL, deadline INTEGER NOT NULL) STRICT;
+    CREATE TRIGGER IF NOT EXISTS protect_scoped_owner
+    BEFORE UPDATE OF run_id ON execution_reservations
+    WHEN OLD.resource='scope:'||OLD.run_id AND EXISTS(
+        SELECT 1 FROM execution_bundles WHERE run_id=OLD.run_id)
+    BEGIN
+        SELECT RAISE(ABORT,'held: scoped reservation requires reconciliation');
+    END;
+    CREATE TRIGGER IF NOT EXISTS sync_scoped_expiry
+    AFTER UPDATE OF deadline ON execution_bundles
+    BEGIN
+        UPDATE execution_reservations SET expires_at=NEW.deadline
+        WHERE run_id=NEW.run_id AND resource='scope:'||NEW.run_id;
+    END;";
+
 impl HubStore {
     /// None acquires, Some renews the exact generation. A reconciled renewal
     /// rotates the fence even when the previous heartbeat is still fresh.
@@ -26,11 +48,7 @@ impl HubStore {
         self.db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS execution_bundles(
-                        run_id TEXT PRIMARY KEY REFERENCES execution_claims(run_id),
-                        bundle TEXT NOT NULL, deadline INTEGER NOT NULL) STRICT;",
-                )?;
+                tx.execute_batch(BUNDLE_SCHEMA)?;
                 let id = binding.run_id.as_str();
                 let resource = format!("scope:{id}");
                 let valid: bool = tx.query_row(
@@ -62,7 +80,7 @@ impl HubStore {
                 validate(others)?;
                 let now = chrono::Utc::now().timestamp_millis();
                 let expires_at = now + 60_000;
-                let fence = if let Some(old) = previous {
+                let (fence, expires_at) = if let Some(old) = previous {
                     if old.resource != resource || old.run_id != binding.run_id {
                         return Err(held());
                     }
@@ -76,9 +94,9 @@ impl HubStore {
                     }
                     tx.query_row(
                         "UPDATE execution_reservations SET fence=fence+?
-                         WHERE resource=? AND run_id=? AND fence=? RETURNING fence",
+                         WHERE resource=? AND run_id=? AND fence=? RETURNING fence,expires_at",
                         params![reconciled, resource, id, old.fence],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .ok_or_else(held)?
@@ -90,9 +108,9 @@ impl HubStore {
                     tx.query_row(
                         "INSERT INTO execution_reservations VALUES(?1,?2,1,?3)
                          ON CONFLICT(resource) DO UPDATE SET run_id=?2,fence=fence+1,expires_at=?3
-                         WHERE run_id IS NULL RETURNING fence",
-                        params![resource, id, i64::MAX],
-                        |r| r.get(0),
+                         WHERE run_id IS NULL RETURNING fence,expires_at",
+                        params![resource, id, expires_at],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .ok_or_else(held)?
@@ -168,7 +186,9 @@ impl HubStore {
             .write(move |c| {
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let id = lease.run_id.as_str();
-                if lease.resource != format!("scope:{id}") {
+                if lease.resource != format!("scope:{id}")
+                    || tx.execute("DELETE FROM execution_bundles WHERE run_id=?", [id])? != 1
+                {
                     return Err(held());
                 }
                 let changed = tx.execute(
@@ -180,9 +200,7 @@ impl HubStore {
                         IN ('completed','cancelled'))))",
                     params![lease.resource, id, lease.fence, id],
                 )?;
-                if changed != 1
-                    || tx.execute("DELETE FROM execution_bundles WHERE run_id=?", [id])? != 1
-                {
+                if changed != 1 {
                     return Err(held());
                 }
                 tx.commit()?;
@@ -220,9 +238,17 @@ mod tests {
                 |_| Ok(()),
             )
         };
+        let check = |token: Reservation| {
+            hub.execution_write(move |w| {
+                w.revalidate(&token, chrono::Utc::now().timestamp_millis())
+            })
+        };
         let initial = guard(None, false).await?;
+        check(initial.clone()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let renewed = guard(Some(initial.clone()), false).await?;
+        check(renewed.clone()).await?;
+        assert!(check(initial.clone()).await.is_err());
         assert!(renewed.expires_at > initial.expires_at);
         assert_eq!(initial.fence, renewed.fence);
         hub.db
@@ -231,9 +257,18 @@ mod tests {
                 Ok(())
             })
             .await?;
+        assert!(check(renewed.clone()).await.is_err());
+        let copy = b.clone();
+        let resource = renewed.resource.clone();
+        assert!(
+            hub.execution_write(move |w| w.reserve(&copy, &resource, 1, 100))
+                .await
+                .is_err()
+        );
         assert!(guard(None, false).await.is_err());
         assert!(guard(Some(renewed.clone()), false).await.is_err());
         let next = guard(Some(renewed.clone()), true).await?;
+        check(next.clone()).await?;
         assert!(next.fence > initial.fence);
         assert!(guard(Some(renewed.clone()), false).await.is_err());
         assert!(guard(Some(renewed.clone()), true).await.is_err());

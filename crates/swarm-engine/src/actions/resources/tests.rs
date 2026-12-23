@@ -1,4 +1,5 @@
-use super::*;
+use super::{Binding, Bundle, File, HubStore, Path, guard};
+use fs4::fs_std::FileExt as _;
 use serde_json::{Value, json};
 use std::fs;
 use swarm_core::scheduler::RunState;
@@ -160,6 +161,12 @@ async fn capacity_disk_mount_budget_and_lock() -> TestResult {
     hub.update_run_state(&b.run_id, RunState::Paused, "paused")
         .await?;
     hub.retain_paused_resources(lease.clone()).await?;
+    let parked = hub
+        .scoped_owner(b.run_id.clone())
+        .await?
+        .ok_or("missing parked lease")?;
+    hub.execution_write(move |w| w.revalidate(&parked, chrono::Utc::now().timestamp_millis()))
+        .await?;
     assert!(hub.finish_resources(lease.clone()).await.is_err());
     hub.update_run_state(&b.run_id, RunState::Running, "resume")
         .await?;
