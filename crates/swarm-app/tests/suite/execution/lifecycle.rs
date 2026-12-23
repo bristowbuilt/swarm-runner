@@ -115,42 +115,30 @@ async fn bounded_private_decision_replay() -> Res<()> {
         for (sender, recipient, approved) in [
             ("a", "b", true),
             ("b", "a", false),
+            ("b", "a", true),
             ("dispatcher", "", true),
         ] {
-            exercise_decision(sender, recipient, approved, http).await?;
+            Box::pin(exercise_decision(sender, recipient, approved, http)).await?;
         }
     }
     Ok(())
 }
 
 async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: bool) -> Res<()> {
-    let (h, service, driver, binding) = paused_run().await?;
-    let id = binding.run_id.clone();
-    let snap = service.engine().snapshot(&id).await?;
-    let mut args = binding.identity.clone();
-    let mut settings = config(snap.repo_id.as_str());
+    let Fixture {
+        h,
+        service,
+        driver,
+        target,
+        server,
+        mut args,
+        mut settings,
+        binding,
+        view,
+    } = paused_run(http, sender == "dispatcher").await?;
     let engine = service.engine();
-    let listener = swarm_app::bind_loopback(0).await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(swarm_app::serve_loopback(Arc::clone(&service), listener));
-    let target = if http {
-        HubMcpTarget::Http(
-            swarm_app::HubHttpClient::connect_scoped(&url, &h.home)
-                .await?
-                .ok_or("Hub unavailable")?,
-        )
-    } else {
-        HubMcpTarget::Local(Arc::clone(&service))
-    };
-    save(&h, &settings)?;
-    args["run_id"] = json!(id);
-    let view: ExecutionSnapshotReply =
-        serde_json::from_value(rpc(&target, "execution_snapshot_v1", args.clone()).await?)?;
+    let id = binding.run_id.clone();
     let pending = view.decisions.first().ok_or("pending action")?;
-    assert_eq!(
-        pending.decision_id,
-        snap.pending_card().ok_or("no card")?.id
-    );
     args["request_id"] = json!("12345678-1234-4321-8123-123456789abc");
     args["decision_id"] = json!(pending.decision_id);
     args["revision"] = json!(pending.revision);
@@ -180,6 +168,9 @@ async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: 
     }
     save(&h, &settings)?;
     let count = driver.requests().len();
+    if sender == "dispatcher" {
+        reject_drift(&h, &target, &args, &settings).await?;
+    }
     let mut stale = args.clone();
     stale["revision"] = json!("f".repeat(40));
     assert!(stream(&target, name, stale, &token).await?.is_null());
@@ -195,7 +186,7 @@ async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: 
     );
     let result = stream(&target, name, args.clone(), &token).await?;
     assert_eq!(result["run_id"], json!(id));
-    assert_eq!(stream(&target, name, args, &token).await?, result);
+    assert_eq!(stream(&target, name, args.clone(), &token).await?, result);
     if approved {
         wait_snapshot(&service, &id, |s| {
             s.state == RunState::Paused
@@ -213,8 +204,21 @@ async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: 
         ledger.retries.get("requested").copied().unwrap_or_default(),
         u32::from(approved)
     );
+    reject_conflict(&h, &target, name, &args, &token, &settings).await?;
+    let lease = engine
+        .hub()
+        .scoped_owner(id.clone())
+        .await?
+        .ok_or("lease")?;
     server.abort();
     service.shutdown().await;
+    let restarted = reopen(&h, Arc::clone(&driver)).await?;
+    let local = HubMcpTarget::Local(Arc::clone(&restarted));
+    assert_eq!(stream(&local, name, args, &token).await?, result);
+    assert_eq!(driver.requests().len(), count + usize::from(approved));
+    wait_for_rotation(&restarted, &lease).await?;
+    assert_eq!(driver.requests().len(), count + usize::from(approved));
+    restarted.shutdown().await;
     Ok(())
 }
 
@@ -273,8 +277,20 @@ async fn restore(
     ))
 }
 
-async fn paused_run() -> Res<(Hub, Arc<AppService>, Arc<MockDriverExecutor>, Binding)> {
-    let mut h = Hub::new().await?;
+struct Fixture {
+    h: Hub,
+    service: Arc<AppService>,
+    driver: Arc<MockDriverExecutor>,
+    target: HubMcpTarget,
+    server: tokio::task::AbortHandle,
+    args: Value,
+    settings: Value,
+    binding: Binding,
+    view: ExecutionSnapshotReply,
+}
+
+async fn paused_run(http: bool, with_proof: bool) -> Res<Fixture> {
+    let h = Hub::new().await?;
     h.shutdown().await;
     let driver = Arc::new(MockDriverExecutor::with_handler(|_| {
         let mut answer = MockDriverExecutor::quota_exhausted();
@@ -282,32 +298,140 @@ async fn paused_run() -> Res<(Hub, Arc<AppService>, Arc<MockDriverExecutor>, Bin
         Ok(answer)
     }));
     let service = reopen(&h, Arc::clone(&driver)).await?;
-    let id = register_and_launch(
-        &service,
-        &h.repo,
-        false,
-        "Recovery",
-        Rigour::Standard,
-        Some(10.0),
-    )
-    .await?
-    .run_id;
+    let engine = service.engine();
+    let repo = engine.register_repo(&h.repo, None).await?.id;
+    super::inventory(&h, repo.as_str())?;
+    if with_proof {
+        install_proof(&h, &service, repo.as_str()).await?;
+    }
+    let settings = config(repo.as_str());
+    let mut args = context(&h, repo.as_str())?;
+    let listener = swarm_app::bind_loopback(0).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(swarm_app::serve_loopback(Arc::clone(&service), listener));
+    let target = if http {
+        HubMcpTarget::Http(
+            swarm_app::HubHttpClient::connect_scoped(&url, &h.home)
+                .await?
+                .ok_or("Hub unavailable")?,
+        )
+    } else {
+        HubMcpTarget::Local(Arc::clone(&service))
+    };
+    save(&h, &settings)?;
+    let mut admit = args.clone();
+    admit["title"] = json!("Synthetic");
+    admit["goal"] = json!("Recovery");
+    let reply = rpc(&target, "admit_run_v1", admit).await?;
+    let id = swarm_core::ids::RunId::parse(reply["run_id"].as_str().ok_or("admission")?)?;
     let snap = wait_snapshot(&service, &id, |s| s.state == RunState::Paused)
         .await?
         .snapshot;
-    let repo = snap.repo_id.as_str();
-    let args = context(&h, repo)?;
-    let settings = config(repo);
-    // Exercise the engine's recovery-format claim on a real paused scheduler.
-    let mut policy = settings["policy"].clone();
-    policy["recovery"] = json!({"models":["anthropic/claude-sonnet"],"owned_paths":["src/**"],"max_cost_usd":10,
- "direct_principal":"dispatcher","private_inbound":"a","private_outbound":"b"});
-    let binding = Binding {
-        claim_key: "fixture".into(),
-        run_id: id.clone(),
-        identity: args.clone(),
-        policy,
-    };
-    let service = restore(&mut h, &service, &binding, Arc::clone(&driver)).await?;
-    Ok((h, service, driver, binding))
+    let run = id.clone();
+    let binding = engine
+        .hub()
+        .execution_read(move |r| r.by_run(&run))
+        .await?
+        .ok_or("binding")?
+        .binding;
+    assert_ne!(driver.requests().len(), 0);
+    args["run_id"] = json!(id);
+    let view: ExecutionSnapshotReply =
+        serde_json::from_value(rpc(&target, "execution_snapshot_v1", args.clone()).await?)?;
+    assert_eq!(
+        view.decisions.first().ok_or("pending action")?.decision_id,
+        snap.pending_card().ok_or("no card")?.id
+    );
+    Ok(Fixture {
+        h,
+        service,
+        driver,
+        target,
+        server: server.abort_handle(),
+        args,
+        settings,
+        binding,
+        view,
+    })
+}
+
+async fn reject_conflict(
+    h: &Hub,
+    target: &HubMcpTarget,
+    name: &str,
+    args: &Value,
+    token: &str,
+    settings: &Value,
+) -> Res<()> {
+    let mut conflict = args.clone();
+    conflict["request_id"] = json!("12345678-1234-4321-8123-123456789abd");
+    if name == "relay_decision_v1" {
+        conflict["approved"] = json!(args["approved"] == false);
+        let mut changed = settings.clone();
+        changed["proofs"][0]["request"] = conflict.clone();
+        save(h, &changed)?;
+    }
+    assert!(stream(target, name, conflict, token).await?.is_null());
+    save(h, settings)?;
+    Ok(())
+}
+
+async fn install_proof(h: &Hub, service: &AppService, repo: &str) -> Res<()> {
+    let producer = h.home.join("producer");
+    crate::common::init_git_repo(&producer, None)?;
+    std::fs::write(producer.join("contract"), "v1")?;
+    std::fs::write(producer.join("fixture"), "fixture")?;
+    git(&producer, &["add", "contract", "fixture"])?;
+    git(&producer, &["commit", "-qm", "land"])?;
+    let id = service.engine().register_repo(&producer, None).await?.id;
+    let proof = json!({"producer":id,"sha":git(&producer,&["rev-parse","HEAD"])?,"contract":"contract","version":"v1",
+        "fixtures":{"fixture":git(&producer,&["rev-parse","HEAD:fixture"])?},"pin":"pin"});
+    std::fs::write(h.repo.join("pin"), proof.to_string())?;
+    git(&h.repo, &["add", "pin"])?;
+    git(&h.repo, &["commit", "-qm", "pin"])?;
+    let path = h.home.join("resources.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    cfg["repos"][repo]["prerequisites"] = json!([proof]);
+    std::fs::write(path, cfg.to_string())?;
+    Ok(())
+}
+
+async fn reject_drift(h: &Hub, target: &HubMcpTarget, args: &Value, settings: &Value) -> Res<()> {
+    for path in [
+        h.home.join("producer/fixture"),
+        h.home.join("producer/contract"),
+        h.repo.join("pin"),
+    ] {
+        let original = std::fs::read(&path)?;
+        std::fs::write(&path, "changed")?;
+        assert!(rpc(target, "recover_run_v1", args.clone()).await?.is_null());
+        std::fs::write(path, original)?;
+    }
+    let mut changed = settings.clone();
+    changed["policy"]["max_retries"] = json!(2);
+    save(h, &changed)?;
+    assert!(rpc(target, "recover_run_v1", args.clone()).await?.is_null());
+    save(h, settings)
+}
+
+async fn wait_for_rotation(
+    restarted: &AppService,
+    lease: &swarm_store::execution::Reservation,
+) -> Res<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let next = restarted
+                .engine()
+                .hub()
+                .scoped_owner(lease.run_id.clone())
+                .await?
+                .ok_or("reconnected")?;
+            if next.fence > lease.fence {
+                return Res::Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
 }

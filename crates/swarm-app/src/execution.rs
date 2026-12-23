@@ -57,7 +57,7 @@ impl AppService {
             .execution_read(move |r| r.by_run(&id))
             .await?
             .ok_or_else(denied)?;
-        if record.binding.policy.get("recovery").is_none() {
+        if record.binding.policy["recovery"].is_null() {
             return Ok(view);
         }
         let mut choices = view.decisions.clone();
@@ -86,6 +86,25 @@ impl AppService {
         Ok(view)
     }
 
+    async fn check_policy(
+        &self,
+        id: &swarm_core::ids::RunId,
+        policy: &Policy,
+    ) -> Result<(), AppError> {
+        let id = id.clone();
+        let binding = self
+            .engine()
+            .hub()
+            .execution_read(move |r| r.by_run(&id))
+            .await?
+            .ok_or_else(denied)?
+            .binding;
+        if binding.policy["policy"] != json!(policy) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         name: &str,
@@ -97,18 +116,20 @@ impl AppService {
             AdmitRunRequest::NAME => {
                 let r = decode::<AdmitRunRequest>(body)?;
                 let guard = guard::Guard {
-                    hub: e.hub(),
+                    engine: e,
                     policy: &policy,
                 };
+                let inventory: Value = serde_json::from_slice(
+                    &std::fs::read(e.options().hub_home.join("resources.json"))
+                        .map_err(|_err| denied())?,
+                )
+                .map_err(|_err| denied())?;
+                let bundle = &inventory["repos"][scope.repo_id.as_str()];
+                if bundle["policy"] != json!(policy) {
+                    return Err(denied());
+                }
                 let reply = e
-                    .admit_run_v1(
-                        &scope,
-                        &r,
-                        &policy,
-                        &format!("repo:{}", scope.repo_id),
-                        &json!({"lifecycle":"hub-mcp-v1","dependencies":[]}),
-                        (&guard, &guard),
-                    )
+                    .admit_run_v1(&scope, &r, &policy, "scope", bundle, (&guard, e.as_ref()))
                     .await?;
                 (r.context, reply)
             }
@@ -120,11 +141,13 @@ impl AppService {
             }
             RecoverRunRequest::NAME => {
                 let r = decode::<RecoverRunRequest>(body)?;
+                self.check_policy(&r.run_id, &policy).await?;
                 let reply = e.recover_run_v1(&scope, &r).await?;
                 (r.context, reply)
             }
             RelayDecisionRequest::NAME => {
                 let r = decode::<RelayDecisionRequest>(body)?;
+                self.check_policy(&r.run_id, &policy).await?;
                 let reply = e.relay_decision_v1(&scope, &r).await?;
                 (r.context, reply)
             }

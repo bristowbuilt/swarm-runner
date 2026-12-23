@@ -1,7 +1,7 @@
 //! The run loop's action table: each action's in-flight key, what it works on, and the
 //! flow that runs it.
 
-mod resources;
+pub(crate) mod resources;
 use std::sync::Arc;
 
 use swarm_core::council::CouncilRound;

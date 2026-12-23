@@ -182,6 +182,15 @@ impl HubStore {
 
     /// Called by the stopped observer after termination, never by a timeout.
     pub async fn finish_resources(&self, lease: Reservation) -> Result<(), StoreError> {
+        self.release_bundle(lease, false).await
+    }
+
+    /// Only the admitting writer can abandon a failed launch before a run exists.
+    pub async fn abandon_resources(&self, lease: Reservation) -> Result<(), StoreError> {
+        self.release_bundle(lease, true).await
+    }
+
+    async fn release_bundle(&self, lease: Reservation, abandoned: bool) -> Result<(), StoreError> {
         self.db
             .write(move |c| {
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -195,10 +204,10 @@ impl HubStore {
                     "UPDATE execution_reservations SET run_id=NULL
                  WHERE resource=? AND run_id=? AND fence=? AND EXISTS(
                     SELECT 1 FROM execution_claims LEFT JOIN runs ON runs.id=execution_claims.run_id
-                    WHERE run_id=? AND (runs.state IN ('completed','cancelled') OR
+                    WHERE run_id=? AND ((? AND runs.id IS NULL) OR runs.state IN ('completed','cancelled') OR
                     (runs.id IS NULL AND json_extract(state_json,'$.projection.state')
                         IN ('completed','cancelled'))))",
-                    params![lease.resource, id, lease.fence, id],
+                    params![lease.resource, id, lease.fence, id,abandoned],
                 )?;
                 if changed != 1 {
                     return Err(held());

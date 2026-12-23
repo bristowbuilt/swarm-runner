@@ -42,7 +42,7 @@ pub(super) fn policy(b: &Binding, c: &C, action: Action) -> Result<Bounds, Engin
     if let Some(fields) = raw.as_object_mut() {
         fields.entry("max_retries").or_insert(json!(1));
     }
-    let base: Policy = serde_json::from_value(raw)?;
+    let base: Policy = serde_json::from_value(raw.get("policy").cloned().unwrap_or(raw))?;
     if b.identity != serde_json::to_value(c)?
         || base.policy_version != c.policy_version
         || !base.actions.contains(&action)
@@ -213,6 +213,7 @@ impl EngineManager {
         {
             return Err(denied());
         }
+        crate::actions::resources::validate(&ctx, b).await?;
         let view = self.controls_view(&b.run_id).await?;
         let mut models = view
             .role_models

@@ -10,7 +10,7 @@
 //! a Hub restart and after a halt. A failed task, or an active run with nothing left in
 //! flight, is reported and paused rather than left hanging.
 
-mod fence;
+pub(crate) mod fence;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -87,6 +87,9 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
         rederive,
         stall_rederived: false,
     };
+    if let Err(err) = fence::attach(&ctx, rederive).await {
+        lp.halt(err.to_string()).await;
+    }
     lp.tasks.spawn(fence::monitor(Arc::clone(&ctx)));
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -158,7 +161,7 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
     ctx.shared.driver.release_run(&ctx.run_id).await;
     ctx.mcp.shutdown().await;
     if ctx.snap().state.is_terminal() {
-        if let Err(err) = fence::check(&ctx, true).await {
+        if let Err(err) = fence::release(&ctx).await {
             tracing::warn!(%err,"execution release pending");
         }
         ctx.refresh_progress().await;
@@ -187,6 +190,9 @@ impl RunLoop {
         let mut next = prev.clone();
         match WorkflowScheduler::advance(&mut next, event.clone()) {
             Ok(actions) => {
+                if prev.state == RunState::Paused && is_active(next.state) {
+                    fence::resume(&self.ctx).await?;
+                }
                 self.commit(&prev, next).await?;
                 self.stall_rederived = false;
                 match &event {
@@ -338,12 +344,7 @@ impl RunLoop {
             self.inflight.insert(key.clone(), (id, action.clone()));
             let ctx = Arc::clone(&self.ctx);
             self.tasks.spawn(async move {
-                if let Err(err) = async {
-                    fence::check(&ctx, false).await?;
-                    run_action(&ctx, action).await
-                }
-                .await
-                {
+                if let Err(err) = run_action(&ctx, action).await {
                     let msg = Msg::Failed {
                         message: format!("{key}: {err}"),
                     };

@@ -12,6 +12,17 @@ fn config(repo: &str) -> Value {
 "dispatcher":{"principal":"dispatcher","token":TOKEN},
 "responders":[{"principal":"a","token":"a".repeat(40)},{"principal":"b","token":"b".repeat(40)}],"proofs":[]})
 }
+fn inventory(h: &Hub, repo: &str) -> Res<()> {
+    let slots = json!({"provider":1,"xcode":0,"simulator":0});
+    let bundle = json!({"policy":config(repo)["policy"],"paths":["."],"slots":slots,"max_cost_usd":10,"mount":h.home,"large_build":false,"prerequisites":[],
+        "recovery":{"models":["anthropic/claude-sonnet"],"owned_paths":["src/**"],"max_cost_usd":10,
+ "direct_principal":"dispatcher","private_inbound":"a","private_outbound":"b"}});
+    std::fs::write(
+        h.home.join("resources.json"),
+        json!({"capacity":slots,"repos":{repo:bundle}}).to_string(),
+    )?;
+    Ok(())
+}
 fn save(h: &Hub, v: &Value) -> Res<()> {
     let path = h.home.join("secrets.json");
     std::fs::write(&path, v.to_string())?;
@@ -68,6 +79,7 @@ async fn isolated_reconnect_and_replay() -> Res<()> {
             HubMcpTarget::Local(Arc::clone(&h.service))
         };
         isolation(&h, &t, &repo).await?;
+        inventory(&h, &repo)?;
         let mut c = json!({"workspace_id":"ws","repo_id":repo,"policy_version":"v1","attempt":1,"issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301","brief_revision":"rev","base_sha":git(&h.repo,&["rev-parse","HEAD"])?,"correlation_id":"c"});
         let mut admit = c.clone();
         admit["title"] = json!("Synthetic");

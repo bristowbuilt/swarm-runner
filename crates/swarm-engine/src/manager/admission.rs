@@ -90,7 +90,7 @@ impl EngineManager {
             claim_key,
             run_id: RunId::parse(&format!("run-{}", crate::time::short_uuid(32)))?,
             identity: serde_json::to_value(c)?,
-            policy: json!({"title":request.title,"goal":request.goal,"policy":policy,"resource":resource,"prerequisites":prerequisites}),
+            policy: json!({"title":request.title,"goal":request.goal,"policy":policy,"resource":resource,"prerequisites":prerequisites,"recovery":prerequisites.get("recovery")}),
         };
         let (binding, fresh) =
             self.shared
@@ -107,7 +107,12 @@ impl EngineManager {
                 if permit.context != *c
                     || permit.binding != binding
                     || permit.policy != *policy
-                    || permit.reservation.resource != resource
+                    || permit.reservation.resource
+                        != if resource == "scope" {
+                            format!("scope:{}", binding.run_id)
+                        } else {
+                            resource.to_owned()
+                        }
                     || permit.reservation.run_id != binding.run_id
                 {
                     return Err(EngineError::Conflict("invalid admission permit".into()));
@@ -150,7 +155,7 @@ impl EngineManager {
                 title: request.title.clone(),
                 goal: request.goal.clone(),
                 rigour: Rigour::Standard,
-                max_cost_usd: None,
+                max_cost_usd: permit.binding.policy["prerequisites"]["max_cost_usd"].as_f64(),
                 opt_in_flags: std::collections::BTreeSet::new(),
                 models: None,
             },

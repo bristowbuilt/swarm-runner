@@ -157,6 +157,8 @@ impl Operation {
                 if approved && op.pending.action == crate::execution::Action::Retry {
                     let max = b
                         .policy
+                        .get("policy")
+                        .unwrap_or(&b.policy)
                         .get("max_retries")
                         .and_then(Value::as_u64)
                         .unwrap_or(1);

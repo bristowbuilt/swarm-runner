@@ -52,6 +52,7 @@ struct Bundle {
     large_build: bool,
     build_lock: Option<PathBuf>,
     prerequisites: Vec<evidence::Proof>,
+    recovery: Option<serde_json::Value>,
 }
 
 impl Bundle {
@@ -171,14 +172,23 @@ async fn guard(
             .ok_or_else(|| held("repository"))?
             .path,
     );
-    let mut inventory: Inventory =
-        serde_json::from_slice(&std::fs::read(home.join("resources.json"))?)?;
+    let bytes = std::fs::read(home.join("resources.json"))?;
+    let mut inventory: Inventory = serde_json::from_slice(&bytes)?;
+    if binding.policy["resource"] == "scope" {
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if raw["repos"][c.repo_id.as_str()] != binding.policy["prerequisites"]
+            || swarm_git::tree::rev_parse_head(&root).await? != c.base_sha
+        {
+            return Err(held("approved resources or head changed"));
+        }
+    }
     let mut bundle = inventory
         .repos
         .remove(c.repo_id.as_str())
         .ok_or_else(|| held("inventory"))?;
     if bundle.policy.policy_version != c.policy_version
-        || serde_json::to_value(&bundle.policy)? != binding.policy
+        || serde_json::to_value(&bundle.policy)?
+            != *binding.policy.get("policy").unwrap_or(&binding.policy)
     {
         return Err(held("policy"));
     }
@@ -265,7 +275,8 @@ impl ResourceLifecycle for EngineManager {
     fn prepare<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
         Box::pin(async move {
             if context(&p.binding)? != p.context
-                || serde_json::to_value(&p.policy)? != p.binding.policy
+                || serde_json::to_value(&p.policy)?
+                    != *p.binding.policy.get("policy").unwrap_or(&p.binding.policy)
             {
                 return Err(held("binding"));
             }
@@ -292,37 +303,41 @@ impl ResourceLifecycle for EngineManager {
             if p.reservation.run_id != p.binding.run_id {
                 return Err(held("binding"));
             }
-            Ok(self
-                .shared
-                .hub
-                .finish_resources(p.reservation.clone())
-                .await?)
+            let hub = &self.shared.hub;
+            if hub.admission_run(&p.binding).await?.is_none() {
+                if hub.scoped_owner(p.binding.run_id.clone()).await?.is_some() {
+                    hub.abandon_resources(p.reservation.clone()).await?;
+                }
+            } else {
+                hub.finish_resources(p.reservation.clone()).await?;
+            }
+            Ok(())
         })
     }
 }
 
-// Pausing can park every action. Retain only the existing generation and
-// still require a full evidence and capacity check on the next dispatch.
-async fn retain_paused(owner: Weak<RunCtx>, lease: Reservation) {
-    use swarm_core::scheduler::RunState;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        let Some(ctx) = owner.upgrade() else { return };
-        let state = *ctx.state.borrow();
-        match state {
-            RunState::Completed | RunState::Cancelled => return,
-            RunState::Paused => {
-                if let Err(err) = ctx.shared.hub.retain_paused_resources(lease.clone()).await {
-                    tracing::warn!(%err,run=%lease.run_id,"paused lease requires reconciliation");
-                    return;
-                }
-            }
-            _ => {}
-        }
-    }
+pub(crate) async fn renew(
+    ctx: &RunCtx,
+    b: &Binding,
+    lease: Reservation,
+    restart: bool,
+) -> Result<Reservation, EngineError> {
+    Ok(guard(
+        &ctx.shared.hub,
+        &ctx.shared.opts.hub_home,
+        b,
+        Some(lease),
+        restart,
+    )
+    .await?
+    .0)
 }
 
-static OWNERS: Mutex<Vec<(Weak<RunCtx>, u64)>> = Mutex::new(Vec::new());
+pub(crate) async fn validate(ctx: &Arc<RunCtx>, b: &Binding) -> Result<(), EngineError> {
+    renew(ctx, b, crate::runtime::fence::lease(ctx)?, false).await?;
+    Ok(())
+}
+
 pub(super) async fn dispatch(
     ctx: &Arc<RunCtx>,
     work: impl Future<Output = Result<(), EngineError>>,
@@ -337,25 +352,7 @@ pub(super) async fn dispatch(
     if c.repo_id != ctx.repo_id || c.base_sha != ctx.base_sha {
         return Err(held("runtime identity"));
     }
-    let lease = hub
-        .scoped_owner(ctx.run_id.clone())
-        .await?
-        .ok_or_else(|| held("missing reservation"))?;
-    // A resumed task on the same runtime cannot silently adopt a new fence.
-
-    {
-        let mut owners = crate::context::lock(&OWNERS);
-        owners.retain(|(owner, _)| owner.strong_count() > 0);
-        let current = Arc::downgrade(ctx);
-        if let Some((_, generation)) = owners.iter().find(|(owner, _)| owner.ptr_eq(&current)) {
-            if *generation != lease.fence {
-                return Err(held("stale runtime"));
-            }
-        } else {
-            owners.push((Weak::clone(&current), lease.fence));
-            tokio::spawn(retain_paused(current, lease.clone()));
-        }
-    }
+    let lease = crate::runtime::fence::lease(ctx)?;
     let mut active_lock = None;
     tokio::pin!(work);
     loop {

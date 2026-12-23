@@ -75,6 +75,8 @@ impl Fixture {
         let policy = serde_json::from_value(
             json!({"policy_version":"v1","max_retries":2,"actions":[],"max_concurrent":4}),
         )?;
+        let slots = json!({"provider":1,"xcode":0,"simulator":0});
+        std::fs::write(engine.options().hub_home.join("resources.json"),json!({"capacity":slots,"repos":{entry.id.as_str():{"policy":policy,"paths":["."],"slots":slots,"max_cost_usd":10,"mount":repo,"large_build":false,"prerequisites":[]}}}).to_string())?;
         Ok(Self {
             engine,
             driver,
@@ -105,7 +107,11 @@ impl Fixture {
     }
 
     async fn admit(&self, r: &AdmitRunRequest) -> Result<RunReply, EngineError> {
-        self.approve(r, "build", json!(["lint"])).await
+        let raw: Value = serde_json::from_slice(&std::fs::read(
+            self.engine.options().hub_home.join("resources.json"),
+        )?)?;
+        let requirements = raw["repos"][self.request.context.repo_id.as_str()].clone();
+        self.approve(r, "scope", requirements).await
     }
 
     async fn approve(
@@ -142,18 +148,13 @@ impl Admission for Fixture {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let key = r.claim_key()?;
-            let (binding, reservation) = self
+            let binding = self
                 .hub()
-                .execution_write(move |w| {
-                    let b = w
-                        .reader()
-                        .by_key(&key)?
-                        .ok_or_else(|| StoreError::ConstraintViolation("missing claim".into()))?
-                        .binding;
-                    let lease = w.reserve(&b, "build", 1, 100)?;
-                    Ok((b, lease))
-                })
-                .await?;
+                .execution_read(move |reader| reader.by_key(&key))
+                .await?
+                .ok_or_else(|| StoreError::ConstraintViolation("no claim".into()))?
+                .binding;
+            let reservation = self.engine.reserve_resources(&binding).await?;
             Ok(AdmissionPermit {
                 binding,
                 reservation,
@@ -163,22 +164,10 @@ impl Admission for Fixture {
         })
     }
     fn revalidate<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
-        let lease = p.reservation.clone();
-        Box::pin(async move {
-            Ok(self
-                .hub()
-                .execution_write(move |w| w.revalidate(&lease, 2))
-                .await?)
-        })
+        self.engine.prepare(p)
     }
     fn release<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
-        let lease = p.reservation.clone();
-        Box::pin(async move {
-            Ok(self
-                .hub()
-                .execution_write(move |w| w.release(&lease))
-                .await?)
-        })
+        self.engine.cleanup(p)
     }
 }
 impl ResourceLifecycle for Fixture {
@@ -223,7 +212,7 @@ async fn concurrent_standard_launch_binds_approval() -> ResultTest {
         ));
     }
     assert!(f.approve(r, "other", json!(["lint"])).await.is_err());
-    assert!(f.approve(r, "build", json!([])).await.is_err());
+    assert!(f.approve(r, "scope", json!([])).await.is_err());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     tokio::time::timeout(Duration::from_secs(30), async {
         while f.driver.requests().is_empty() {
