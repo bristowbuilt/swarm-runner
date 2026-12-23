@@ -62,8 +62,16 @@ fn remember(ctx: &Arc<RunCtx>, token: Reservation, cleanup_only: bool) {
 }
 
 pub(crate) async fn release(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
-    if let Some(token) = cached(ctx, true) {
-        ctx.shared.hub.finish_resources(token).await?;
+    let hub = &ctx.shared.hub;
+    // Startup may have failed before reading the owner. Only reconcile at
+    // terminal teardown under hub.lock. Never replace a known stale fence.
+    let token = match cached(ctx, true) {
+        Some(token) => Some(token),
+        None if ctx.snap().state.is_terminal() => hub.scoped_owner(ctx.run_id.clone()).await?,
+        None => None,
+    };
+    if let Some(token) = token {
+        hub.finish_resources(token).await?;
     }
     Ok(())
 }

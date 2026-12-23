@@ -444,6 +444,16 @@ async fn startup_reclaims_after_terminal_snapshot_reconciliation() -> ResultTest
     verify_capacity(&f, id).await
 }
 
+async fn wait_for_stop(f: &Fixture, id: &RunId) -> ResultTest {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.engine.live(id).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_restart_validation_allows_only_cleanup() -> ResultTest {
     let mut f = Fixture::new().await?;
@@ -456,12 +466,34 @@ async fn failed_restart_validation_allows_only_cleanup() -> ResultTest {
     let ctx = f.engine.live(&id).await?;
     f.engine.cancel_run(&id, Actor::Owner).await?;
     assert!(crate::runtime::fence::lease(&ctx).is_err());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.engine.live(&id).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    wait_for_stop(&f, &id).await?;
     std::fs::write(path, inventory)?;
+    verify_capacity(&f, id).await
+}
+
+#[tokio::test]
+async fn live_cancel_releases_after_restart_owner_read_error() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    f.engine.shutdown().await;
+    let db = f.engine.options().hub_home.join("hub.db");
+    let rename = |columns: &str| -> ResultTest {
+        let sql = format!("ALTER TABLE execution_bundles RENAME COLUMN {columns}");
+        let status = Command::new("sqlite3").arg(&db).arg(sql).status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    rename("deadline TO offline")?;
+    f.restart().await?;
+    let ctx = f.engine.live(&id).await?;
+    assert!(f.hub().scoped_owner(id.clone()).await.is_err());
+    // Wait for the loop to process an event after its failed attach.
+    f.engine.pause_run(&id, Actor::Owner).await?;
+    assert!(crate::runtime::fence::lease(&ctx).is_err());
+    rename("offline TO deadline")?;
+    assert!(f.hub().scoped_owner(id.clone()).await?.is_some());
+    f.engine.cancel_run(&id, Actor::Owner).await?;
+    wait_for_stop(&f, &id).await?;
+    assert_eq!(ctx.snap().state, RunState::Cancelled);
     verify_capacity(&f, id).await
 }
