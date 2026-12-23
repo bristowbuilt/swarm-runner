@@ -19,6 +19,7 @@ mod council_brief;
 mod council_fix;
 mod env_driver;
 mod error;
+pub mod execution;
 mod final_checks;
 mod flow_build;
 mod flow_spec;
