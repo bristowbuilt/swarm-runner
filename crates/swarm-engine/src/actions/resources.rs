@@ -46,8 +46,6 @@ struct Bundle {
     slots: Slots,
     max_cost_usd: f64,
     mount: PathBuf,
-    #[cfg(unix)]
-    #[serde(default)]
     mount_identity: (u64, u64),
     large_build: bool,
     build_lock: Option<PathBuf>,
@@ -106,7 +104,9 @@ impl Bundle {
         {
             use std::os::unix::fs::MetadataExt as _;
             let meta = self.mount.metadata()?;
-            self.mount_identity = (meta.dev(), meta.ino());
+            if self.mount_identity != (meta.dev(), meta.ino()) {
+                return Err(held("mount identity"));
+            }
         }
         for path in &mut self.paths {
             *path = root.join(&path).canonicalize()?;
@@ -242,29 +242,6 @@ impl EngineManager {
             binding,
             None,
             false,
-        )
-        .await?
-        .0)
-    }
-
-    /// Only reconcile with the prior runtime stopped under the exclusive Hub lock.
-    pub async fn reconcile_resources(
-        &self,
-        permit: &AdmissionPermit,
-    ) -> Result<Reservation, EngineError> {
-        let runs = self.runs.lock().await;
-        if runs
-            .get(&permit.binding.run_id)
-            .is_some_and(|r| !r.task.is_finished())
-        {
-            return Err(held("runtime still present"));
-        }
-        Ok(guard(
-            &self.shared.hub,
-            &self.shared.opts.hub_home,
-            &permit.binding,
-            Some(permit.reservation.clone()),
-            true,
         )
         .await?
         .0)

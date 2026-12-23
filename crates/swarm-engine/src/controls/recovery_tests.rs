@@ -159,6 +159,15 @@ async fn transient_is_durable_and_run_local() -> Res {
     drop(hub);
     let hub = HubStore::open(path).await?;
     assert!(!ledger::permit_supervisor_retry(&hub, &s, "openai/gpt", error).await?);
+    let (_, request, paused) = fixture(Action::Retry)?;
+    let op = Operation::new(&request, None, "service");
+    let guard =
+        recovery::policy(&b, &request.context, Action::Retry)?.guard(&b, &paused, &op.pending)?;
+    assert!(
+        ledger::issue(&hub, &b, op.pending.clone(), guard)
+            .await
+            .is_err()
+    );
     b.claim_key = "other".into();
     b.run_id = RunId::parse("other")?;
     s.run_id = b.run_id.clone();
@@ -455,3 +464,5 @@ async fn pending_rejects_replaced_rerun_after_progress() -> Res {
     op.reserve(&hub, &binding, &original, true).await?;
     Ok(())
 }
+
+mod choices;

@@ -75,8 +75,16 @@ impl Fixture {
         let policy = serde_json::from_value(
             json!({"policy_version":"v1","max_retries":2,"actions":[],"max_concurrent":4}),
         )?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = repo.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0);
         let slots = json!({"provider":1,"xcode":0,"simulator":0});
-        std::fs::write(engine.options().hub_home.join("resources.json"),json!({"capacity":slots,"repos":{entry.id.as_str():{"policy":policy,"paths":["."],"slots":slots,"max_cost_usd":10,"mount":repo,"large_build":false,"prerequisites":[]}}}).to_string())?;
+        std::fs::write(engine.options().hub_home.join("resources.json"),json!({"capacity":slots,"repos":{entry.id.as_str():{"policy":policy,"paths":["."],"slots":slots,"max_cost_usd":10,"mount":repo,"mount_identity":identity,"large_build":false,"prerequisites":[]}}}).to_string())?;
         Ok(Self {
             engine,
             driver,
@@ -243,6 +251,13 @@ async fn interrupted_claim_and_accepted_restart() -> ResultTest {
     let held = f.admit(&f.request).await?;
     assert_eq!(held.state, ExecutionState::Held);
     assert_eq!(held.run_id, before.binding.run_id);
+    assert!(f.hub().scoped_owner(held.run_id.clone()).await?.is_none());
+    let view = f
+        .engine
+        .refresh_execution(&f.request.context, &held.run_id)
+        .await?;
+    assert_eq!(view.state, ExecutionState::Held);
+    assert_eq!(view.leases.len(), 0);
     assert_eq!(f.hub().list_runs(None).await?.len(), 0);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.engine.shutdown().await;
@@ -297,6 +312,31 @@ async fn lost_reply_and_failed_preconditions() -> ResultTest {
     let runs = f.hub().list_runs(None).await?;
     assert_eq!(runs.len(), 1);
     assert_eq!(f.admit(&f.request).await?.run_id, runs[0].id);
+    assert_eq!(f.hub().list_runs(None).await?.len(), 1);
+    f.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_capacity_can_retry_same_binding() -> ResultTest {
+    let f = Fixture::new().await?;
+    let path = f.engine.options().hub_home.join("resources.json");
+    let bytes = std::fs::read(&path)?;
+    let mut config: Value = serde_json::from_slice(&bytes)?;
+    config["capacity"]["provider"] = json!(0);
+    std::fs::write(&path, config.to_string())?;
+    assert!(f.admit(&f.request).await.is_err());
+    let key = f.request.claim_key()?;
+    let record = f
+        .hub()
+        .execution_read(move |r| r.by_key(&key))
+        .await?
+        .ok_or("binding")?;
+    assert_eq!(f.hub().list_runs(None).await?.len(), 0);
+    std::fs::write(path, bytes)?;
+    let accepted = f.admit(&f.request).await?;
+    assert_eq!(accepted.run_id, record.binding.run_id);
+    assert_ne!(accepted.state, ExecutionState::Held);
     assert_eq!(f.hub().list_runs(None).await?.len(), 1);
     f.engine.shutdown().await;
     Ok(())

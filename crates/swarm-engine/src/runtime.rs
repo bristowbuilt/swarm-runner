@@ -88,7 +88,12 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
         stall_rederived: false,
     };
     if let Err(err) = fence::attach(&ctx, rederive).await {
-        lp.halt(err.to_string()).await;
+        if ctx.snap().state == RunState::Paused {
+            // Keep the original decision. Every resume rechecks the lease.
+            tracing::warn!(run = %ctx.run_id, %err, "paused execution awaiting resources");
+        } else {
+            lp.halt(err.to_string()).await;
+        }
     }
     lp.tasks.spawn(fence::monitor(Arc::clone(&ctx)));
     while let Some(msg) = rx.recv().await {

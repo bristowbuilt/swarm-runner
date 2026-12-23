@@ -46,7 +46,7 @@ impl HubStore {
                 query_all(
                     conn,
                     "SELECT resource FROM execution_reservations
-                 WHERE run_id=?1 AND expires_at>?2 ORDER BY resource",
+                 WHERE run_id=?1 AND expires_at>?2 AND resource NOT GLOB 'execution-request:*' ORDER BY resource",
                     rusqlite::params![run, now_ms],
                     |r| Ok(r.get(0)?),
                 )

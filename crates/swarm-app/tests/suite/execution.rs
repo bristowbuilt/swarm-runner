@@ -13,8 +13,16 @@ fn config(repo: &str) -> Value {
 "responders":[{"principal":"a","token":"a".repeat(40)},{"principal":"b","token":"b".repeat(40)}],"proofs":[]})
 }
 fn inventory(h: &Hub, repo: &str) -> Res<()> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = h.home.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0, 0);
     let slots = json!({"provider":1,"xcode":0,"simulator":0});
-    let bundle = json!({"policy":config(repo)["policy"],"paths":["."],"slots":slots,"max_cost_usd":10,"mount":h.home,"large_build":false,"prerequisites":[],
+    let bundle = json!({"policy":config(repo)["policy"],"paths":["."],"slots":slots,"max_cost_usd":10,"mount":h.home,"mount_identity":identity,"large_build":false,"prerequisites":[],
         "recovery":{"models":["anthropic/claude-sonnet"],"owned_paths":["src/**"],"max_cost_usd":10,
  "direct_principal":"dispatcher","private_inbound":"a","private_outbound":"b"}});
     std::fs::write(
@@ -182,3 +190,35 @@ async fn isolation(h: &Hub, t: &HubMcpTarget, repo: &str) -> Res<()> {
     Ok(())
 }
 mod lifecycle;
+
+async fn check_events(target: &HubMcpTarget, mut args: Value, approved: bool) -> Res<()> {
+    let snapshot = rpc(target, "execution_snapshot_v1", args.clone()).await?;
+    assert_eq!(
+        snapshot["leases"],
+        json!([format!("scope:{}", args["run_id"].as_str().ok_or("id")?)])
+    );
+    args["limit"] = json!(10);
+    let mut cursor = 0;
+    let mut kinds = vec![];
+    while cursor < snapshot["cursor"].as_u64().ok_or("cursor")? {
+        args["after_cursor"] = json!(cursor);
+        let page = rpc(target, "execution_events_v1", args.clone()).await?;
+        assert_eq!(page["gap"], false);
+        for event in page["events"].as_array().ok_or("events")? {
+            cursor += 1;
+            assert_eq!(event["cursor"], cursor);
+            if event["actor"] == "execution" {
+                kinds.push(event["kind"].clone());
+            }
+        }
+        assert_ne!(page["events"], json!([]));
+    }
+    assert!(kinds.contains(&json!("decision_pending")));
+    if approved {
+        assert!(kinds.contains(&json!("recovery_claimed")));
+        assert!(kinds.contains(&json!("recovery_applied")));
+    } else {
+        assert!(kinds.contains(&json!("decision_refused")));
+    }
+    Ok(())
+}

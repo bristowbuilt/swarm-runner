@@ -41,6 +41,10 @@ impl EngineManager {
         if record.binding.identity != to_value(context)? {
             return Err(conflict());
         }
+        if record.binding.policy["resource"] == "scope" && self.hub().get_run(run).await?.is_none()
+        {
+            return empty(self.hub(), run).await;
+        }
         match self.run_store(run).await {
             Ok(store) => reconcile(self.hub(), &store, record).await,
             Err(EngineError::NotFound(_))
@@ -114,7 +118,7 @@ async fn empty(hub: &HubStore, run: &RunId) -> Result<ExecutionSnapshotReply, En
     }
     Ok(ExecutionSnapshotReply {
         run_id: run.clone(),
-        state: ExecutionState::Admitting,
+        state: ExecutionState::Held,
         cursor: Cursor::try_from(0).map_err(|_err| conflict())?,
         leases,
         decisions: vec![],
@@ -148,7 +152,20 @@ async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineEr
         && crate::gitx::is_ancestor(path, head, &tip).await?)
 }
 
-fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending> {
+pub(crate) fn repairable(card: &swarm_core::gates::DecisionCard) -> bool {
+    use swarm_core::scheduler::SchedulerAction;
+    !card.reruns.is_empty()
+        && card.reruns.iter().all(|r| {
+            matches!(
+                r.action,
+                SchedulerAction::DispatchBuilder { .. }
+                    | SchedulerAction::RunBaselineCheck { .. }
+                    | SchedulerAction::StartCouncilFixRound { .. }
+            )
+        })
+}
+
+pub(crate) fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending> {
     let Some(head) = &s.run_root_head else {
         return Vec::new();
     };
@@ -166,19 +183,25 @@ fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending> {
         {
             continue;
         }
-        if let Some(value) = record.state.pending.get(card.id.as_str()) {
-            if let Ok(p) = serde_json::from_value::<Pending>(value.clone())
-                && p.decision_id == card.id
-                && p.revision == *head
-            {
-                result.push(p);
-            }
+        if record
+            .state
+            .outcomes
+            .contains_key(&format!("decision:{}", card.id))
+        {
             continue;
         }
         for option in &card.options {
             let action = match (card.kind, option.as_str()) {
-                (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_RERUN)
-                | (DecisionKind::CouncilEscalation, "Re-run Judges") => Action::Retry,
+                (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_RERUN) => {
+                    if repairable(card) {
+                        result.push(Pending {
+                            decision_id: card.id.clone(),
+                            action: Action::Repair,
+                            revision: head.clone(),
+                        });
+                    }
+                    Action::Retry
+                }
                 (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_REASSIGN) => {
                     Action::Reassign
                 }
@@ -196,6 +219,9 @@ fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending> {
                 revision: head.clone(),
             });
         }
+    }
+    if let Some(actions) = record.binding.policy["policy"]["actions"].as_array() {
+        result.retain(|p| actions.contains(&serde_json::json!(p.action)));
     }
     result
 }

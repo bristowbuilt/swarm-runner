@@ -131,15 +131,7 @@ impl Bounds {
         match (p.action, card.kind) {
             (Action::Retry, DecisionKind::EnvironmentFault) if !card.reruns.is_empty() => (),
             (Action::Repair, DecisionKind::EnvironmentFault)
-                if !card.reruns.is_empty()
-                    && card.reruns.iter().all(|r| {
-                        matches!(
-                            r.action,
-                            SchedulerAction::DispatchBuilder { .. }
-                                | SchedulerAction::RunBaselineCheck { .. }
-                                | SchedulerAction::StartCouncilFixRound { .. }
-                        )
-                    }) => {}
+                if crate::manager_read::progress::repairable(card) => {}
             (Action::Reassign, DecisionKind::EnvironmentFault)
                 if card.reruns.len() == 1
                     && card.reruns[0].step.starts_with("turn-")
@@ -213,7 +205,7 @@ impl EngineManager {
         {
             return Err(denied());
         }
-        crate::actions::resources::validate(&ctx, b).await?;
+        crate::runtime::fence::resume(&ctx).await?;
         let view = self.controls_view(&b.run_id).await?;
         let mut models = view
             .role_models
@@ -293,9 +285,15 @@ impl EngineManager {
         if let Some(reply) = op.replay(&record.state)? {
             return Ok(reply);
         }
-        if record.state.outcomes.contains_key(r.request_id.as_str()) {
+        let prior = record.state.outcomes.get(r.request_id.as_str());
+        if prior.is_some() {
             let snap = self.snapshot(&b.run_id).await?;
-            return op.reconcile(hub, &b, &snap).await;
+            if snap
+                .pending_card()
+                .is_none_or(|card| card.id != r.decision_id)
+            {
+                return op.reconcile(hub, &b, &snap).await;
+            }
         }
         let guard = self.checked_guard(&b, &op.pending, &limits).await?;
         let approved = relay.is_none_or(|v| v.approved);
@@ -338,7 +336,13 @@ impl EngineManager {
                 return Err(denied());
             }
         }
-        op.reserve(hub, &b, &guard, approved).await?;
+        if let Some(entry) = prior {
+            if !approved || entry["guard"] != guard {
+                return Err(denied());
+            }
+        } else {
+            op.reserve(hub, &b, &guard, approved).await?;
+        }
         if !approved {
             return Ok(op.refusal());
         }

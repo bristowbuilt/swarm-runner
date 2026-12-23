@@ -138,6 +138,7 @@ async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: 
     } = paused_run(http, sender == "dispatcher").await?;
     let engine = service.engine();
     let id = binding.run_id.clone();
+    let snapshot_args = args.clone();
     let pending = view.decisions.first().ok_or("pending action")?;
     args["request_id"] = json!("12345678-1234-4321-8123-123456789abc");
     args["decision_id"] = json!(pending.decision_id);
@@ -196,6 +197,7 @@ async fn exercise_decision(sender: &str, recipient: &str, approved: bool, http: 
         .await?;
     }
     assert_eq!(driver.requests().len(), count + usize::from(approved));
+    super::check_events(&target, snapshot_args, approved).await?;
     let ledger = engine
         .hub()
         .execution_read(move |r| r.checked(&binding))
@@ -453,6 +455,10 @@ async fn resource_denial_preserves_fresh_recovery_until_capacity_returns() -> Re
     let mut config: Value = serde_json::from_slice(&original)?;
     config["capacity"]["provider"] = json!(0);
     std::fs::write(&path, config.to_string())?;
+    let blocked = rpc(&f.target, "execution_snapshot_v1", f.args.clone()).await?;
+    assert_eq!(blocked["state"], "paused");
+    assert_eq!(blocked["decisions"], json!([]));
+    assert_eq!(blocked["leases"], json!(f.view.leases));
     assert!(
         rpc(&f.target, "recover_run_v1", args.clone())
             .await?
@@ -482,3 +488,5 @@ async fn resource_denial_preserves_fresh_recovery_until_capacity_returns() -> Re
     f.service.shutdown().await;
     Ok(())
 }
+
+mod interruption;

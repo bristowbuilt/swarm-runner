@@ -35,6 +35,27 @@ const BUNDLE_SCHEMA: &str = "
     END;";
 
 impl HubStore {
+    /// Called under the exclusive Hub lock before any admission or runtime starts.
+    pub async fn reclaim_stopped_resources(&self) -> Result<(), StoreError> {
+        self.db
+            .write(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(BUNDLE_SCHEMA)?;
+                tx.execute_batch(
+                    "DELETE FROM execution_bundles WHERE NOT EXISTS (
+                    SELECT 1 FROM runs WHERE id=execution_bundles.run_id
+                    AND state NOT IN ('completed','cancelled'));
+                UPDATE execution_reservations SET run_id=NULL
+                WHERE resource='scope:'||run_id AND NOT EXISTS (
+                    SELECT 1 FROM runs WHERE id=execution_reservations.run_id
+                    AND state NOT IN ('completed','cancelled'));",
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     /// None acquires, Some renews the exact generation. A reconciled renewal
     /// rotates the fence even when the previous heartbeat is still fresh.
     pub async fn guard_resources(

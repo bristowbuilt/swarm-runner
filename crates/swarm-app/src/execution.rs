@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use swarm_engine::execution::{
     AdmitRunRequest, AuthenticatedScope, Decisions, ExecutionEventsRequest, ExecutionSnapshotReply,
-    ExecutionSnapshotRequest, ExecutionState, Pending, Policy, RecoverRunRequest,
-    RelayDecisionRequest, Tool,
+    ExecutionSnapshotRequest, ExecutionState, Policy, RecoverRunRequest, RelayDecisionRequest,
+    Tool,
 };
 mod guard;
 
@@ -40,7 +40,7 @@ fn decode<T: Tool>(body: &[u8]) -> Result<T, AppError> {
 }
 impl AppService {
     // Only publish a recovery capability when the trusted claim and live
-    // scheduler agree on a single permitted action. Never resolve it on read.
+    // scheduler agree on each permitted action. Never resolve it on read.
     async fn scoped_snapshot(
         &self,
         request: &ExecutionSnapshotRequest,
@@ -57,31 +57,18 @@ impl AppService {
             .execution_read(move |r| r.by_run(&id))
             .await?
             .ok_or_else(denied)?;
-        if record.binding.policy["recovery"].is_null() {
-            return Ok(view);
-        }
-        let mut choices = view.decisions.clone();
-        for guard in record.state.pending.values() {
-            let p: Pending =
-                serde_json::from_value(guard["pending"].clone()).map_err(|_err| denied())?;
-            if !choices.contains(&p) {
-                choices.push(p);
+        let candidates = std::mem::take(&mut view.decisions);
+        let mut issued = Vec::new();
+        for p in candidates {
+            if policy.actions.contains(&p.action)
+                && engine.issue(&record.binding, p.clone()).await.is_ok()
+            {
+                issued.push(p);
             }
         }
-        choices.retain(|p| {
-            policy.actions.contains(&p.action)
-                && !record
-                    .state
-                    .outcomes
-                    .contains_key(&format!("decision:{}", p.decision_id))
-        });
-        view.decisions.clear();
-        if let [p] = choices.as_slice() {
-            engine.issue(&record.binding, p.clone()).await?;
+        if !issued.is_empty() {
             view = engine.execution_snapshot_v1(request).await?;
-            if view.state == ExecutionState::Paused {
-                view.decisions = vec![p.clone()];
-            }
+            view.decisions.retain(|p| issued.contains(p));
         }
         Ok(view)
     }
@@ -115,10 +102,7 @@ impl AppService {
         let (context, reply) = match name {
             AdmitRunRequest::NAME => {
                 let r = decode::<AdmitRunRequest>(body)?;
-                let guard = guard::Guard {
-                    engine: e,
-                    policy: &policy,
-                };
+
                 let inventory: Value = serde_json::from_slice(
                     &std::fs::read(e.options().hub_home.join("resources.json"))
                         .map_err(|_err| denied())?,
@@ -128,10 +112,29 @@ impl AppService {
                 if bundle["policy"] != json!(policy) {
                     return Err(denied());
                 }
-                let reply = e
-                    .admit_run_v1(&scope, &r, &policy, "scope", bundle, (&guard, e.as_ref()))
-                    .await?;
-                (r.context, reply)
+                let engine = Arc::clone(e);
+                let context = r.context.clone();
+                let bundle = bundle.clone();
+                // Transport cancellation drops only the join handle.
+                let reply = tokio::spawn(async move {
+                    let guard = guard::Guard {
+                        engine: &engine,
+                        policy: &policy,
+                    };
+                    engine
+                        .admit_run_v1(
+                            &scope,
+                            &r,
+                            &policy,
+                            "scope",
+                            &bundle,
+                            (&guard, engine.as_ref()),
+                        )
+                        .await
+                })
+                .await
+                .map_err(|_err| denied())??;
+                (context, reply)
             }
             ExecutionSnapshotRequest::NAME => {
                 return Ok(json!(self.scoped_snapshot(&decode(body)?, &policy).await?));

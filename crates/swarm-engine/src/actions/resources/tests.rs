@@ -9,9 +9,19 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn policy() -> Value {
     json!({"policy_version":"v1","max_retries":1,"actions":[],"max_concurrent":5})
 }
-fn demand(home: &Path, path: &Path) -> Value {
-    json!({"policy":policy(),"slots":{"provider":1,"xcode":1,"simulator":1},
-        "paths":[path],"mount":home,"max_cost_usd":10.0,"large_build":false,"prerequisites":[]})
+fn demand(home: &Path, path: &Path) -> TestResult<Value> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = home.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0, 0);
+    Ok(
+        json!({"policy":policy(),"slots":{"provider":1,"xcode":1,"simulator":1},
+        "paths":[path],"mount":home,"mount_identity":identity,"max_cost_usd":10.0,"large_build":false,"prerequisites":[]}),
+    )
 }
 fn inventory(home: &Path, repos: Value) -> TestResult<Value> {
     let mut config = json!({"capacity":{"xcode":4,"simulator":4,"provider":4}});
@@ -72,7 +82,7 @@ async fn overlapping_paths_pause_and_release() -> TestResult {
     let third = claim(&hub, "third", &c, &sha).await?;
     inventory(
         home,
-        json!({"first":demand(home,&alias),"second":demand(home,&b),"third":demand(home,&c)}),
+        json!({"first":demand(home,&alias)?,"second":demand(home,&b)?,"third":demand(home,&c)?}),
     )?;
     let (left, right) = tokio::join!(
         guard(&hub, home, &first, None, false),
@@ -124,7 +134,15 @@ async fn capacity_disk_mount_budget_and_lock() -> TestResult {
     let home = dir.path();
     let hub = HubStore::open(home.join("hub.db")).await?;
     let b = claim(&hub, "repo", home, &"a".repeat(40)).await?;
-    let mut req = demand(home, home);
+    let mut req = demand(home, home)?;
+    #[cfg(unix)]
+    {
+        let mut unmounted = req.clone();
+        unmounted["mount_identity"] = json!([0, 0]);
+        inventory(home, json!({"repo":unmounted}))?;
+        assert!(guard(&hub, home, &b, None, false).await.is_err());
+        assert!(hub.scoped_owner(b.run_id.clone()).await?.is_none());
+    }
     let lock = home.join("lock");
     let file = File::create(&lock)?;
     req["build_lock"] = json!(lock);
@@ -253,7 +271,7 @@ async fn landed_evidence_and_pin_must_stay_current() -> TestResult {
     let base = landed(&consumer, &[("pin", &proof.to_string())])?;
     claim(&hub, "producer", &prod, &sha).await?;
     let b = claim(&hub, "consumer", &consumer, &base).await?;
-    let mut req = demand(home, &consumer);
+    let mut req = demand(home, &consumer)?;
     req["prerequisites"] = json!([proof]);
     let mut config = inventory(home, json!({"consumer":req}))?;
     for path in [prod.join("fixture"), consumer.join("pin")] {

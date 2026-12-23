@@ -2,7 +2,7 @@ use super::{HubRunEntry, HubStore, StoreError};
 use crate::execution::{Binding, ExecutionState};
 
 impl HubStore {
-    /// Only the transaction inserting the immutable approval owns dispatch.
+    /// Only a new claim or a confirmed reservation denial permits dispatch.
     /// Existing keys ignore the caller's fresh candidate id.
     pub async fn claim_admission(&self, candidate: Binding) -> Result<(Binding, bool), StoreError> {
         self.execution_write(move |writer| {
@@ -13,7 +13,12 @@ impl HubStore {
                         "admission payload changed".into(),
                     ));
                 }
-                return Ok((stored, false));
+                let retry =
+                    writer.update(&stored, |s| {
+                        Ok(s.outcomes.remove("admission:denied")
+                            == Some(serde_json::Value::Bool(true)))
+                    })?;
+                return Ok((stored, retry));
             }
             writer.claim(&candidate, &ExecutionState::default())?;
             Ok((candidate, true))

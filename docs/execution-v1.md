@@ -38,6 +38,7 @@ could use the following inventory after replacing the paths and IDs.
       "slots": {"provider": 1, "xcode": 0, "simulator": 0},
       "max_cost_usd": 10,
       "mount": "/absolute/workspace",
+      "mount_identity": [123, 456],
       "large_build": false,
       "prerequisites": [],
       "recovery": {
@@ -55,7 +56,10 @@ could use the following inventory after replacing the paths and IDs.
 
 List existing paths relative to the checkout or as absolute paths. Canonical
 overlap blocks concurrent work even across repositories. Set `mount` to the
-actual build volume. A missing directory blocks admission. For a large build,
+actual build volume. On Unix replace the sample `mount_identity` with the
+device number and inode of that directory while the expected volume is mounted
+(`stat -f '%d %i' /absolute/workspace` on macOS). Missing or mismatched identity
+blocks admission. For a large build,
 set `large_build` to true and supply `build_lock` pointing to an existing
 writable lock file. At least 50,000,000,000 bytes must be available there
 on the configured volume. An expired lease continues occupying capacity.
@@ -76,7 +80,7 @@ Match the recovery principals to the dispatcher and two responders in
 `secrets.json`. Either responder may send a verified private reply to the
 other. Use `private_only` in recovery to restrict listed actions to private
 approval. Read the paused snapshot to obtain the current decision, action and
-revision. An approved retry spends one requested retry. Refusal consumes the
+revision. Automatic and requested retries share `max_retries`. Refusal consumes the
 decision while leaving the scheduler paused. Silence leaves it pending.
 For a lost reply reuse the complete original request, including its ID.
 

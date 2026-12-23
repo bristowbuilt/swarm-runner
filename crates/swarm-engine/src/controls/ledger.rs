@@ -14,6 +14,13 @@ fn conflict() -> StoreError {
     StoreError::ConstraintViolation("decision already claimed or mismatched".into())
 }
 
+fn retry_available(b: &Binding, state: &ExecutionState) -> bool {
+    let max = b.policy.get("policy").unwrap_or(&b.policy)["max_retries"]
+        .as_u64()
+        .unwrap_or(1);
+    state.retries.values().map(|n| u64::from(*n)).sum::<u64>() < max
+}
+
 fn publish(
     w: &ExecutionWriter<'_>,
     b: &Binding,
@@ -56,14 +63,28 @@ pub(super) async fn issue(
             if s.outcomes.contains_key(&format!("decision:{key}")) {
                 return Err(conflict());
             }
-            if let Some(old) = s.pending.get(&key) {
+            if p.action == crate::execution::Action::Retry && !retry_available(&b, s) {
+                return Err(conflict());
+            }
+            s.pending
+                .retain(|_, v| v["pending"]["decision_id"] == json!(p.decision_id));
+            if let Some(old) = s
+                .pending
+                .values()
+                .find(|v| v["pending"]["action"] == json!(p.action))
+            {
                 return if old == &guard {
                     Ok(false)
                 } else {
                     Err(conflict())
                 };
             }
-            s.pending.insert(key, guard);
+            let slot = if s.pending.is_empty() {
+                key
+            } else {
+                format!("{key}:{:?}", p.action)
+            };
+            s.pending.insert(slot, guard);
             Ok(true)
         })?;
         if new {
@@ -142,7 +163,10 @@ impl Operation {
                 let consumed = format!("decision:{key}");
                 if s.outcomes.contains_key(&op.id)
                     || s.outcomes.contains_key(&consumed)
-                    || s.pending.get(&key) != Some(&guard)
+                    || !s
+                        .pending
+                        .values()
+                        .any(|v| v == &guard && v["pending"] == json!(op.pending))
                 {
                     return Err(conflict());
                 }
@@ -155,24 +179,16 @@ impl Operation {
                     return Err(conflict());
                 }
                 if approved && op.pending.action == crate::execution::Action::Retry {
-                    let max = b
-                        .policy
-                        .get("policy")
-                        .unwrap_or(&b.policy)
-                        .get("max_retries")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1);
-                    let used = s.retries.entry("requested".into()).or_default();
-                    if u64::from(*used) >= max {
+                    if !retry_available(&b, s) {
                         return Err(conflict());
                     }
-                    *used += 1;
+                    *s.retries.entry("requested".into()).or_default() += 1;
                 }
                 let mut entry = json!({"identity":op.identity,"guard":guard});
                 if !approved {
                     entry["reply"] = json!(op.refusal());
                 }
-                s.pending.remove(&key);
+                s.pending.clear();
                 s.outcomes.insert(consumed, json!(op.id));
                 s.outcomes.insert(op.id, entry);
                 Ok(())
@@ -274,7 +290,10 @@ pub(super) async fn permit_supervisor_retry(
     Ok(hub
         .execution_write(move |w| {
             let first = w.update(&b, |s| {
-                if !s.pending.is_empty() || s.retries.contains_key("transient") {
+                if !s.pending.is_empty()
+                    || s.retries.contains_key("transient")
+                    || !retry_available(&b, s)
+                {
                     return Ok(false);
                 }
                 s.retries.insert("transient".into(), 1);

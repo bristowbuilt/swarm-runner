@@ -85,6 +85,7 @@ impl EngineManager {
             Err(err) => return Err(err.into()),
         }
         let hub = HubStore::open(opts.hub_home.join("hub.db")).await?;
+        hub.reclaim_stopped_resources().await?;
         let run_envs = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let driver: Arc<dyn DriverExecutor> = Arc::new(crate::env_driver::EnvInjectingDriver::new(
             driver,

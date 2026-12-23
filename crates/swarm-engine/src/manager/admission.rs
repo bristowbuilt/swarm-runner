@@ -102,7 +102,14 @@ impl EngineManager {
                     other => other.into(),
                 })?;
         if fresh {
-            let permit = guard.reserve(scope, request).await?;
+            let permit = match guard.reserve(scope, request).await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    self.retryable_denial(binding).await?;
+                    return Err(error);
+                }
+            };
+            let mut launching = false;
             let result = async {
                 if permit.context != *c
                     || permit.binding != binding
@@ -118,7 +125,8 @@ impl EngineManager {
                     return Err(EngineError::Conflict("invalid admission permit".into()));
                 }
                 guard.revalidate(&permit).await?;
-                self.dispatch(request, &permit, guard, lifecycle).await
+                self.dispatch(request, &permit, guard, lifecycle, &mut launching)
+                    .await
             }
             .await;
             if let Err(err) = result {
@@ -126,6 +134,9 @@ impl EngineManager {
                 if self.shared.hub.admission_run(&binding).await?.is_none() {
                     if permit.binding == binding && permit.reservation.run_id == binding.run_id {
                         guard.release(&permit).await?;
+                        if !launching {
+                            self.retryable_denial(binding).await?;
+                        }
                     }
                     return Err(err);
                 }
@@ -134,12 +145,26 @@ impl EngineManager {
         self.read_admission(&binding, request).await
     }
 
+    async fn retryable_denial(&self, binding: Binding) -> Result<(), EngineError> {
+        self.shared
+            .hub
+            .execution_write(move |w| {
+                w.update(&binding, |s| {
+                    s.outcomes.insert("admission:denied".into(), json!(true));
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn dispatch(
         &self,
         request: &AdmitRunRequest,
         permit: &AdmissionPermit,
         guard: &dyn Admission,
         lifecycle: &dyn ResourceLifecycle,
+        launching: &mut bool,
     ) -> Result<(), EngineError> {
         let repo = self.repo(&request.context.repo_id).await?;
         if swarm_git::tree::rev_parse_head(std::path::Path::new(&repo.path)).await?
@@ -166,6 +191,7 @@ impl EngineManager {
         self.reap().await;
         let launched = async {
             lifecycle.prepare(permit).await?;
+            *launching = true;
             launch::launch(&self.shared, req, Some((permit, guard))).await
         }
         .await;

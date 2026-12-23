@@ -5,6 +5,16 @@ use super::{
 use swarm_store::{StoredEvent, execution::ExecutionWriter};
 
 pub(super) fn safe(event: &Event) -> bool {
+    if event.actor.as_str() == "execution" {
+        return matches!(
+            event.kind.as_str(),
+            "decision_pending"
+                | "recovery_claimed"
+                | "recovery_applied"
+                | "decision_refused"
+                | "transient_retry"
+        );
+    }
     event.actor.as_str() == "engine"
         && matches!(
             event.kind.as_str(),
@@ -76,7 +86,14 @@ impl Batch {
         if gap {
             events.push(("gap", view.state));
         }
-        if old.as_ref().and_then(|s| s.receipt.as_ref()) != view.receipt.as_ref() {
+        // Completion can establish delivery even if the proof set did not change.
+        let delivered = view.receipt.as_ref().is_some_and(|r| {
+            view.verified_delivery(&r.base_sha, &r.result_sha)
+                && !old
+                    .as_ref()
+                    .is_some_and(|prev| prev.verified_delivery(&r.base_sha, &r.result_sha))
+        });
+        if delivered || old.as_ref().and_then(|s| s.receipt.as_ref()) != view.receipt.as_ref() {
             events.push(("verification", view.state));
         } else if state != view.state || (events.is_empty() && old.as_ref() != Some(&view)) {
             events.push(("progress", view.state));
@@ -135,6 +152,10 @@ impl Batch {
             if self.gap {
                 stored.source_offsets.insert(GAP.into(), n);
             }
+            stored.pending.retain(|_, guard| {
+                serde_json::from_value(guard["pending"].clone())
+                    .is_ok_and(|p| self.view.decisions.contains(&p))
+            });
             stored.projection = to_value(&self.view).map_err(|_err| invalid())?;
             Ok(())
         })?;
