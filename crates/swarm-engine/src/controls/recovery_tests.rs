@@ -299,6 +299,21 @@ async fn private_orientations_require_exact_reply() -> Res {
             .await?;
         assert_eq!(silent.projection["state"], "paused");
         assert_eq!(silent.projection["decisions"], json!([op.pending]));
+        // Another task parks after the request was published. Its progress
+        // must survive approval and must not invalidate either private reply.
+        let parked = SchedulerAction::DispatchSpecAuthor {
+            ticket_id: swarm_core::ids::TicketId::parse("sibling")?,
+        };
+        WorkflowScheduler::advance(
+            &mut s,
+            SchedulerEvent::ActionParked {
+                action: parked.clone(),
+            },
+        )?;
+        s.tickets[0].handoff_summary = Some("finished".into());
+        assert!(s.held.contains(&parked));
+        let guard = limits.guard(&b, &s, &op.pending)?;
+        ledger::issue(&hub, &b, op.pending.clone(), guard.clone()).await?;
         op.reserve(&hub, &b, &guard, approved).await?;
         if approved {
             let work = WorkflowScheduler::advance(
@@ -309,7 +324,10 @@ async fn private_orientations_require_exact_reply() -> Res {
                 work.iter()
                     .any(|a| matches!(a, SchedulerAction::DispatchBuilder { .. }))
             );
+            assert!(work.contains(&parked));
             op.reconcile(&hub, &b, &s).await?;
+        } else {
+            assert!(s.held.contains(&parked));
         }
         let binding = b.clone();
         let state = hub
@@ -413,5 +431,27 @@ fn delegated_revision_cannot_widen_returned_plan() -> Res {
     assert_eq!(snap.state, RunState::Planning);
     WorkflowScheduler::advance(&mut snap, SchedulerEvent::PlanSubmitted { tickets })?;
     assert_eq!(snap.state, RunState::Running);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_rejects_replaced_rerun_after_progress() -> Res {
+    let dir = tempfile::tempdir()?;
+    let hub = HubStore::open(dir.path().join("hub.db")).await?;
+    let (binding, request, mut snap) = fixture(Action::Retry)?;
+    claim(&hub, &binding).await?;
+    let limits = recovery::policy(&binding, &request.context, request.action)?;
+    let op = Operation::new(&request, None, "service");
+    let original = limits.guard(&binding, &snap, &op.pending)?;
+    ledger::issue(&hub, &binding, op.pending.clone(), original.clone()).await?;
+    snap.decisions[0].reruns[0].step = "turn-2".into();
+    let changed = limits.guard(&binding, &snap, &op.pending)?;
+    assert!(
+        ledger::issue(&hub, &binding, op.pending.clone(), changed.clone())
+            .await
+            .is_err()
+    );
+    assert!(op.reserve(&hub, &binding, &changed, true).await.is_err());
+    op.reserve(&hub, &binding, &original, true).await?;
     Ok(())
 }

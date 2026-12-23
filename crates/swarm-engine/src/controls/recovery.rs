@@ -151,7 +151,13 @@ impl Bounds {
             | (Action::RevisePlan, DecisionKind::PlanReview) => (),
             _ => return Err(denied()),
         }
-        // Keep fault messages, card copy and raw private text out of the ledger.
+        // The writer checks the immutable binding (context, run and policy).
+        // Bind work inputs here. In-flight tasks can still settle while paused.
+        let scopes = s
+            .tickets
+            .iter()
+            .map(|t| (&t.id, &t.owned_paths))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let steps = card
             .reruns
             .iter()
@@ -159,9 +165,9 @@ impl Bounds {
             .collect::<Vec<_>>();
         Ok(json!({
             "pending":p, "kind":card.kind, "tree":card.code_tree_oid,
-            "gate":card.gate_id, "steps":steps, "tickets":s.tickets,
-            "budget":s.budget, "models":s.models_override,
-            "changes":s.model_reassignments, "council":s.council, "held":s.held
+            "gate":card.gate_id, "steps":steps, "owned_paths":scopes,
+            "max_cost_usd":s.budget.max_cost_usd,
+            "max_turns":s.budget.max_turns_per_worker, "models":s.models_override
         }))
     }
 }
@@ -225,7 +231,19 @@ impl EngineManager {
         }
         let snap = ctx.snap();
         let mut guard = limits.guard(b, &snap, p)?;
-        guard["effective"] = json!([view.role_models, view.member_models, view.lens_models]);
+        // Validate every live member above, but only explicit member pins
+        // define routing. The roster itself can grow as other turns finish.
+        let pins = snap
+            .model_reassignments
+            .iter()
+            .filter_map(|change| {
+                let super::ModelTarget::Member(name) = &change.target else {
+                    return None;
+                };
+                view.member_models.get(name).map(|model| (name, model))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        guard["effective"] = json!([view.role_models, pins, view.lens_models]);
         Ok(guard)
     }
 
