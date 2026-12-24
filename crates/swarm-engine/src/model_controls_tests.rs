@@ -328,3 +328,85 @@ fn effective_lens_and_member_models_honor_member_over_lens_over_role() -> R {
     assert!(!builder.reassigned);
     Ok(())
 }
+
+#[test]
+fn plan_conflicts_follow_kickoff_and_coordinator_pin_precedence() -> R {
+    let mut cfg = multi_cfg();
+    cfg.role_models.insert(
+        RoleId::SpecAuthor,
+        ov(DriverKind::CodexCli, "openai", "gpt-plan"),
+    );
+    let mut s = snap(Rigour::Standard, three_fams())?;
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let gemini = choice(DriverKind::Acp, "antigravity", "gemini-pro");
+    let openai = choice(DriverKind::CodexCli, "openai", "gpt-plan");
+    let coord = ModelTarget::Role(RoleId::Coordinator);
+    let author = ModelTarget::Role(RoleId::SpecAuthor);
+    let member = ModelTarget::Member(MemberName::coordinator());
+    let lens = ModelTarget::Lens(VerifierLens::PlanReview);
+    let reviewer = ModelTarget::Member(MemberName::parse("plan-review")?);
+    let conflicts = |s: &RunSnapshot, target: &ModelTarget, c: &ModelChoice| {
+        find_family_rule_conflict(&cfg, &DRIVERS, s, &[], target, c).is_some()
+    };
+    for target in [&lens, &reviewer, &ModelTarget::Role(RoleId::Verifier)] {
+        assert!(conflicts(&s, target, &openai));
+    }
+    assert!(!conflicts(&s, &lens, &claude));
+    for target in [&coord, &author, &member] {
+        assert!(conflicts(&s, target, &gemini));
+    }
+    s.model_reassignments.push(pin(author.clone(), &claude));
+    assert!(conflicts(&s, &lens, &claude));
+    s.model_reassignments.push(pin(coord.clone(), &openai));
+    assert!(!conflicts(&s, &author, &gemini));
+    assert!(conflicts(&s, &reviewer, &openai));
+    s.model_reassignments.push(pin(member, &claude));
+    assert!(!conflicts(&s, &lens, &openai));
+    assert!(conflicts(&s, &lens, &claude));
+    assert!(!conflicts(&s, &coord, &gemini));
+    Ok(())
+}
+
+#[test]
+fn kickoff_fallback_and_member_permissions() -> R {
+    use crate::model_router::RouteRequest;
+    let mut cfg = multi_cfg();
+    let s = snap(Rigour::Standard, three_fams())?;
+    let req = RouteRequest::author(RoleId::Coordinator, None);
+    assert_eq!(
+        req.route_kickoff(&cfg, &DRIVERS, &s)?.model,
+        "claude-default"
+    );
+    cfg.role_models.insert(
+        RoleId::Coordinator,
+        ov(DriverKind::ClaudeCli, "anthropic", "claude-ops"),
+    );
+    cfg.role_models.insert(
+        RoleId::SpecAuthor,
+        ov(DriverKind::CodexCli, "openai", "gpt-plan"),
+    );
+    let planner = req.route_kickoff(&cfg, &DRIVERS, &s)?;
+    assert_eq!(planner.model, "gpt-plan");
+    let record = member_row(
+        "coordinator",
+        req.role,
+        None,
+        &planner.provider,
+        &planner.model,
+    )?;
+    let tools = crate::mcp_tools::allowed_tools(&record);
+    assert!(tools.contains(&"submit_spec_brief") && tools.contains(&"submit_plan"));
+    assert!(!tools.contains(&"submit_spec"));
+    assert_eq!(
+        req.route_kickoff(&cfg, &DRIVERS[..2], &s)?.model,
+        "claude-ops"
+    );
+    cfg.role_models.insert(
+        RoleId::Builder,
+        ov(DriverKind::CodexCli, "openai", "gpt-build"),
+    );
+    assert_eq!(req.route_kickoff(&cfg, &DRIVERS, &s)?.model, "claude-ops");
+    let pinned = RouteRequest::author(RoleId::Coordinator, Some(&planner));
+    assert_eq!(pinned.route_kickoff(&cfg, &DRIVERS, &s)?, planner);
+    Ok(())
+}

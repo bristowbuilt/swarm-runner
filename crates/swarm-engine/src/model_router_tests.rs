@@ -273,3 +273,27 @@ fn trace_audit_avoids_builder_and_judge_families_with_one_and_two_family_fallbac
     assert_eq!(route(&config, &one, &r)?.family, ModelFamily::Claude);
     Ok(())
 }
+
+#[test]
+fn authors_degrade_to_the_only_healthy_family_and_zero_config_defaults()
+-> Result<(), crate::EngineError> {
+    let cfg = EffectiveConfig::default();
+    let one = [DriverKind::ClaudeCli];
+    let both = [DriverKind::Acp, DriverKind::ClaudeCli];
+    for role in [RoleId::Builder, RoleId::SpecAuthor, RoleId::Coordinator] {
+        let r = req(role, None, Some(&ModelFamily::Claude), None);
+        assert_eq!(route(&cfg, &one, &r)?.family, ModelFamily::Claude);
+        assert_eq!(route(&cfg, &both, &r)?.family, ModelFamily::Gemini);
+        assert!(route(&cfg, &[], &r).is_err());
+    }
+    let claude = route(&cfg, &one, &RouteRequest::author(RoleId::Builder, None))?;
+    let mut review = req(
+        RoleId::Verifier,
+        Some(VerifierLens::PlanReview),
+        Some(&claude.family),
+        None,
+    );
+    review.override_choice = Some(&claude);
+    assert_eq!(route(&cfg, &one, &review)?, claude);
+    Ok(())
+}
