@@ -285,3 +285,107 @@ fn lens_models_merge_across_layers_and_reject_untrusted_repo_commands() -> R {
     }
     Ok(())
 }
+
+const MODELS_EXAMPLE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../models.example.toml"
+));
+
+#[test]
+fn example_profile_resolves_all_routes_and_four_families() -> R {
+    use swarm_core::ports::{DriverKind, RoleModelOverride};
+    use swarm_core::types::{ModelFamily, RoleId, classify_model_family};
+
+    let global = toml::from_str::<ConfigLayer>(MODELS_EXAMPLE)?;
+    let config = merge_config_layers(
+        &EffectiveConfig::default(),
+        &global,
+        &ConfigLayer::default(),
+    )?;
+    let route = |driver, provider: &str, model: &str| RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    };
+    let medium = route(DriverKind::Acp, "antigravity", "gemini-4-neon-medium");
+    let high = route(DriverKind::Acp, "antigravity", "gemini-4-neon-high");
+    assert_eq!(config.default_model.as_ref(), Some(&medium));
+    assert_eq!(
+        config.role_models,
+        [
+            (RoleId::Coordinator, medium),
+            (RoleId::SpecAuthor, high.clone()),
+            (
+                RoleId::Builder,
+                route(DriverKind::CodexCli, "openai", "gpt-6.3-astra")
+            ),
+            (
+                RoleId::Verifier,
+                route(DriverKind::PiRpc, "deepseek", "deepseek/deepseek-flash")
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(
+        config.lens_models,
+        [
+            (VerifierLens::BlindJudge, high),
+            (
+                VerifierLens::TraceAudit,
+                route(DriverKind::ClaudeCli, "anthropic", "claude-opus-5-6")
+            ),
+        ]
+        .into()
+    );
+
+    for (model, family) in [
+        (
+            &config.role_models[&RoleId::Coordinator],
+            ModelFamily::Gemini,
+        ),
+        (&config.role_models[&RoleId::Builder], ModelFamily::OpenAi),
+        (
+            &config.role_models[&RoleId::Verifier],
+            ModelFamily::DeepSeek,
+        ),
+        (
+            &config.lens_models[&VerifierLens::TraceAudit],
+            ModelFamily::Claude,
+        ),
+    ] {
+        assert_eq!(classify_model_family(&model.provider, &model.model), family);
+    }
+    Ok(())
+}
+
+#[test]
+fn example_failover_opt_in_is_owner_only() -> R {
+    let base = EffectiveConfig::default();
+    let empty = ConfigLayer::default();
+    let profile = toml::from_str::<ConfigLayer>(MODELS_EXAMPLE)?;
+    assert!(!merge_config_layers(&base, &profile, &empty)?.auto_failover);
+    let enabled = MODELS_EXAMPLE.replace("# auto_failover = true", "auto_failover = true");
+    let owner = toml::from_str::<ConfigLayer>(&enabled)?;
+    assert!(merge_config_layers(&base, &owner, &empty)?.auto_failover);
+    assert!(matches!(
+        merge_config_layers(&base, &empty, &owner),
+        Err(CoreError::InvalidConfig(msg)) if msg.contains("models.auto_failover")
+    ));
+    Ok(())
+}
+
+#[test]
+fn example_documents_kickoff_permissions_and_council_seating() {
+    let (before_spec, _) = MODELS_EXAMPLE
+        .split_once("[models.roles.spec_author]")
+        .unwrap_or_default();
+    assert!(before_spec.ends_with("# Kickoff architecture turns also use roles.spec_author and retain coordinator permissions.\n"));
+    let (before_judge, _) = MODELS_EXAMPLE
+        .split_once("[models.lenses.blind_judge]")
+        .unwrap_or_default();
+    assert!(
+        before_judge
+            .contains("# lenses.blind_judge is a preference within exact-family council seating.")
+    );
+}
