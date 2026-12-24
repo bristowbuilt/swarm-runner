@@ -180,6 +180,12 @@ pub enum SchedulerEvent {
     FinalChecksCompleted {
         results: Vec<FinalCheckResult>,
     },
+    CouncilJudgeFamilyRotated {
+        round_id: String,
+        judge: MemberName,
+        from_family: ModelFamily,
+        to_family: ModelFamily,
+    },
     CouncilJudgeSubmitted {
         round_id: String,
         judge: MemberName,

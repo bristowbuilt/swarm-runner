@@ -10,6 +10,34 @@ use crate::scheduler_types::{RunSnapshot, RunState};
 use crate::types::ModelFamily;
 
 impl CouncilRound {
+    /// Replace an unsubmitted seat only if its family still matches the dispatch.
+    pub fn rotate_judge_family(
+        &mut self,
+        judge: &MemberName,
+        from: &ModelFamily,
+        to: ModelFamily,
+    ) -> Result<(), CoreError> {
+        let reject = |reason| {
+            CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "CouncilJudgeFamilyRotated",
+                reason,
+            )
+        };
+        if self.status != CouncilStatus::Judging || self.submitted_judges.contains(judge) {
+            return Err(reject("judge seat is no longer pending"));
+        }
+        if &self.require_expected_judge(judge, "CouncilJudgeFamilyRotated")? != from {
+            return Err(reject("judge family has changed"));
+        }
+        if self.expected_judges.iter().any(|(_, family)| family == &to) {
+            return Err(reject("target family already occupies a council seat"));
+        }
+        self.set_judge_family(judge, to)?;
+        self.sync_degraded_single_family();
+        Ok(())
+    }
+
     /// Updates one expected judge's model family (used after runtime reassignment).
     pub fn set_judge_family(
         &mut self,
@@ -29,15 +57,10 @@ impl CouncilRound {
 
     /// Recomputes `degraded_single_family` from the current distinct families in `expected_judges`.
     pub(crate) fn sync_degraded_single_family(&mut self) {
-        let mut unique = Vec::new();
-        for (_, fam) in &self.expected_judges {
-            if !unique.contains(fam) {
-                unique.push(fam.clone());
-            }
-        }
-        if unique.len() <= 1 {
-            self.degraded_single_family = true;
-        }
+        self.degraded_single_family = self
+            .expected_judges
+            .windows(2)
+            .all(|pair| pair[0].1 == pair[1].1);
     }
 
     /// Whether a judge slot may be reset for re-run: allowed while `Judging`, `Auditing`, or
@@ -50,7 +73,11 @@ impl CouncilRound {
             && matches!(self.evaluate(), CouncilOutcome::IncompleteCoverage { .. }))
     }
 
-    fn require_expected_judge(&self, judge: &MemberName) -> Result<ModelFamily, CoreError> {
+    fn require_expected_judge(
+        &self,
+        judge: &MemberName,
+        event: &str,
+    ) -> Result<ModelFamily, CoreError> {
         if let Some((_, family)) = self.expected_judges.iter().find(|(m, _)| m == judge) {
             return Ok(family.clone());
         }
@@ -67,7 +94,7 @@ impl CouncilRound {
         };
         Err(CoreError::invalid_transition(
             format!("{:?}", self.status),
-            "reset_judge",
+            event,
             reason,
         ))
     }
@@ -89,7 +116,7 @@ impl CouncilRound {
             ));
         }
         let prev_status = self.status;
-        let family = self.require_expected_judge(judge)?;
+        let family = self.require_expected_judge(judge, "reset_judge")?;
         self.submitted_judges.remove(judge);
         self.judge_coverage.remove(judge);
         self.findings.retain(|f| &f.judge_member != judge);
@@ -244,7 +271,7 @@ pub(crate) fn prepare_council_rerun(
                 )));
             }
             for (judge, _) in &judges {
-                round.require_expected_judge(judge)?;
+                round.require_expected_judge(judge, "reset_judge")?;
             }
             let any_submitted = judges
                 .iter()

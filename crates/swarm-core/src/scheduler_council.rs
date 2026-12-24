@@ -10,8 +10,8 @@ use crate::ids::{CommitSha, MemberName};
 use crate::ports::{Fault, RunRootState};
 use crate::scheduler_controls::prepare_many_reruns;
 use crate::scheduler_council_cards::{
-    bounce_without_environment_fault, incomplete_judge_drop_warning, open_single_family_card,
-    open_surviving_findings_card,
+    Escalation, bounce_without_environment_fault, incomplete_judge_drop_warning,
+    open_single_family_card, open_surviving_findings_card,
 };
 use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
@@ -106,6 +106,17 @@ fn active_round_mut<'a>(
     }
 }
 
+pub(crate) fn handle_council_judge_rotated(
+    snapshot: &mut RunSnapshot,
+    round_id: &str,
+    judge: &MemberName,
+    from: &ModelFamily,
+    to: ModelFamily,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    active_round_mut(snapshot, round_id)?.rotate_judge_family(judge, from, to)?;
+    Ok(Vec::new())
+}
+
 pub(crate) fn handle_council_judge(
     snapshot: &mut RunSnapshot,
     round_id: &str,
@@ -162,12 +173,16 @@ pub(crate) fn apply_council_outcome(
         }
         CouncilOutcome::TriggerFixRound {
             confirmed_finding_ids,
-        } => Ok(vec![SchedulerAction::StartCouncilFixRound {
-            round_id,
-            confirmed_finding_ids,
-            head: None,
-            bounce_feedback: None,
-        }]),
+        } => {
+            if let Some(detail) = crate::council_oscillation::escalation_detail(snapshot, round) {
+                return open_surviving_findings_card(
+                    snapshot,
+                    &confirmed_finding_ids,
+                    Escalation::Oscillation(detail),
+                );
+            }
+            Ok(start_fix(round_id, confirmed_finding_ids))
+        }
         CouncilOutcome::Passed {
             degraded_single_family: true,
             ..
@@ -175,14 +190,21 @@ pub(crate) fn apply_council_outcome(
         CouncilOutcome::Passed { .. } => try_complete_run(snapshot),
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
-        } => open_surviving_findings_card(snapshot, &surviving_finding_ids, None),
+        } => open_surviving_findings_card(snapshot, &surviving_finding_ids, Escalation::Exhausted),
         CouncilOutcome::IncompleteCoverage { .. } => open_incomplete_coverage_card(snapshot),
     }
 }
 
-/// Grants one additional council fix round on an escalated surviving-findings round (raising
-/// `max_council_fix_rounds` for this run within `MAX_COUNCIL_FIX_ROUNDS_LIMIT` and triggering
-/// the existing `StartCouncilFixRound` flow).
+fn start_fix(round_id: String, confirmed_finding_ids: Vec<u64>) -> Vec<SchedulerAction> {
+    vec![SchedulerAction::StartCouncilFixRound {
+        round_id,
+        confirmed_finding_ids,
+        head: None,
+        bounce_feedback: None,
+    }]
+}
+
+/// Owner approval bypasses the oscillation check for this attempt only.
 pub(crate) fn grant_council_fix_round(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
@@ -193,22 +215,21 @@ pub(crate) fn grant_council_fix_round(
             "no active blind council round to grant a fix round for",
         ));
     };
-    if round.status != CouncilStatus::Escalated
-        || !matches!(round.evaluate(), CouncilOutcome::EscalateToOwner { .. })
-    {
+    let (
+        CouncilStatus::Escalated,
+        CouncilOutcome::EscalateToOwner {
+            surviving_finding_ids,
+        },
+    ) = (round.status, round.evaluate())
+    else {
         return Err(CoreError::invalid_transition(
             format!("{:?}", round.status),
             "DecisionResolved",
             "granting one more fix round applies only to a blind council escalated with \
                      surviving confirmed findings",
         ));
-    }
-    let prev_status = round.status;
-    let next_max = round
-        .fix_round
-        .saturating_add(1)
-        .max(round.max_fix_rounds.saturating_add(1));
-    if next_max > MAX_COUNCIL_FIX_ROUNDS_LIMIT {
+    };
+    if round.fix_round >= MAX_COUNCIL_FIX_ROUNDS_LIMIT {
         return Err(CoreError::invalid_transition(
             format!("{:?}", round.status),
             "DecisionResolved",
@@ -219,11 +240,12 @@ pub(crate) fn grant_council_fix_round(
             ),
         ));
     }
-    round.max_fix_rounds = next_max;
-    snapshot.budget.max_council_fix_rounds = Some(next_max);
-    let outcome = round.evaluate();
-    round.sync_status(&outcome);
-    apply_council_outcome(snapshot, prev_status, outcome)
+    if round.fix_round >= round.max_fix_rounds {
+        round.max_fix_rounds = round.fix_round + 1;
+        snapshot.budget.max_council_fix_rounds = Some(round.max_fix_rounds);
+    }
+    round.status = CouncilStatus::Fixing;
+    Ok(start_fix(round.id.clone(), surviving_finding_ids))
 }
 
 /// Re-runs either the incomplete judge(s) listed on an incomplete-coverage escalation card, or
@@ -236,7 +258,8 @@ pub(crate) fn rerun_escalated_council(
     if !reruns.is_empty() {
         return prepare_many_reruns(snapshot, reruns, true);
     }
-    let is_surviving_escalation = snapshot.council.as_ref().is_some_and(|round| {
+    // evaluate preserves early escalations even when automatic fix attempts remain.
+    let can_rejudge = snapshot.council.as_ref().is_some_and(|round| {
         round.status == CouncilStatus::Escalated
             && matches!(
                 round.evaluate(),
@@ -247,7 +270,7 @@ pub(crate) fn rerun_escalated_council(
                     }
             )
     });
-    if !is_surviving_escalation {
+    if !can_rejudge {
         return Err(CoreError::invalid_transition(
             snapshot.stage().as_str(),
             "DecisionResolved",

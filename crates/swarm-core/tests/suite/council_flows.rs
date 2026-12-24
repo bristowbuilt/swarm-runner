@@ -126,7 +126,8 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
     assert_eq!(Rigour::Standard.max_council_fix_rounds(), 1);
     assert_eq!(Rigour::Formal.max_council_fix_rounds(), 3);
     snap.budget.max_council_fix_rounds = Some(3);
-    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let paths = ["src/a.rs", "src/b.rs", "src/c.rs"];
+    launch(&mut snap, vec![ticket("t1", &paths, &[])?])?;
     finish_ticket(&mut snap, "t1", "unused", '1')?;
     let started = pass_final_checks(&mut snap)?;
     let Some(SchedulerAction::StartBlindCouncil { plan, judges, .. }) = started.first() else {
@@ -148,9 +149,10 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
         )
     };
 
-    for (round_num, seed) in [(1u32, '5'), (2, '6'), (3, '7')] {
+    // Each fix moves the remaining blocker to a different file until the budget runs out.
+    for ((round_num, seed), path) in [(1u32, '5'), (2, '6'), (3, '7')].into_iter().zip(paths) {
         let rid = format!("council-{round_num}");
-        judge(&mut snap, 0, vec![finding(FindingSeverity::P0, "src/a.rs")])?;
+        judge(&mut snap, 0, vec![finding(FindingSeverity::P0, path)])?;
         judge(&mut snap, 1, vec![])?;
         judge(&mut snap, 2, vec![])?;
         let fix = audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
