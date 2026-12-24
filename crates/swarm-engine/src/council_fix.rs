@@ -1,11 +1,13 @@
 //! Bounded council fix round: one builder fixes confirmed findings in a fresh worktree off
 //! the round's head, subject to the path fence, and lands through the speculative merge train.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use swarm_core::council::{CouncilFinding, CouncilRound};
+use swarm_core::council::{
+    CouncilFinding, CouncilRound, CouncilStatus, confirmed_blocking_blind_summary,
+};
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
@@ -138,6 +140,9 @@ async fn fix_round(
         .unwrap_or_default();
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
     turn.brief = format_fix_brief(&ctx.goal, &non_goals, &findings, bounce_feedback);
+    let history = ctx.store.list_council_rounds().await?;
+    turn.brief
+        .push_str(&format_fix_history(&history, &round.id, &findings));
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
     let Some(reply) = ctx.run_turn(&turn).await? else {
         return Ok(None);
@@ -179,9 +184,8 @@ fn format_fix_brief(
     bounce_feedback: Option<&str>,
 ) -> String {
     let mut brief = format!(
-        "Fix each confirmed defect below with the smallest correct change, and sweep sibling \
-         modules/screens for other instances of the same bug class so the next blind council \
-         round converges cleanly. Stay within the path fence (do not edit locked spec test files \
+        "Fix each confirmed defect below with the smallest correct change. Change nothing the \
+         defects do not require: every added line is reviewed again. Stay within the path fence (do not edit locked spec test files \
          or protected swarm config) and keep every touched file within the project's line \
          limits:\n{}",
         describe(findings)
@@ -210,6 +214,56 @@ fn format_fix_brief(
         );
     }
     brief
+}
+
+/// What earlier landed fixes of this run already addressed, so a fresh fixer neither undoes
+/// them nor patches the same spot again. Empty on the first fix.
+fn format_fix_history(
+    rounds: &[CouncilRound],
+    current: &str,
+    findings: &[&CouncilFinding],
+) -> String {
+    let mut out = String::new();
+    let mut fixed_paths = BTreeSet::new();
+    // A round stays `Fixing` in history only when its fix landed.
+    for round in rounds
+        .iter()
+        .filter(|r| r.id != current && r.status == CouncilStatus::Fixing)
+    {
+        let _ = writeln!(out, "\n### Fix round {}", round.fix_round + 1);
+        for item in confirmed_blocking_blind_summary(round) {
+            let _ = writeln!(
+                out,
+                "- [{:?}] `{}`: {}",
+                item.severity, item.file_path, item.summary
+            );
+            fixed_paths.insert(item.file_path);
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let mut history = format!(
+        "\n\n## Defects earlier fix rounds already addressed\n\
+         Your fix must not bring any of these back.\n{out}"
+    );
+    let repeated: BTreeSet<&str> = findings
+        .iter()
+        .map(|f| f.file_path.trim())
+        .filter(|path| fixed_paths.contains(*path))
+        .collect();
+    if !repeated.is_empty() {
+        history.push_str("\n## Failing again after a fix\n");
+        for path in repeated {
+            let _ = writeln!(history, "- `{path}`");
+        }
+        history.push_str(
+            "Patching did not hold here. Do not add another special case to the failing logic: \
+             remove it or replace it with a simpler approach that settles both the earlier \
+             defects and the current ones, while still meeting the run goal.\n",
+        );
+    }
+    history
 }
 
 /// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
@@ -253,7 +307,7 @@ mod tests {
     use super::format_fix_brief;
 
     #[test]
-    fn fix_brief_requests_bug_class_sweep_respects_fences_and_includes_audit_notes()
+    fn fix_brief_asks_for_the_smallest_change_respects_fences_and_includes_audit_notes()
     -> Result<(), Box<dyn std::error::Error>> {
         let f = CouncilFinding {
             id: 4,
@@ -272,8 +326,8 @@ mod tests {
             &[&f],
             None,
         );
-        assert!(brief.contains("sibling modules/screens"));
-        assert!(brief.contains("same bug class"));
+        assert!(brief.contains("smallest correct change"));
+        assert!(!brief.contains("sibling"));
         assert!(brief.contains("path fence"));
         assert!(brief.contains("locked spec test files"));
         assert!(brief.contains("line limits"));

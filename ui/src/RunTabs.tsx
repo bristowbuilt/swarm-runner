@@ -224,6 +224,9 @@ export function ProofsTab({ data }: { data: RunSnapshotResponse }) {
             </span>
             <span className="muted mono">head {short(r.head_sha)}</span>
             {r.degraded_single_family && <Badge tone="amber">single family</Badge>}
+            {r.status === "passed" && r.findings.some((f) => f.audit_verdict === "confirmed" && f.severity !== "P2") && (
+              <Badge tone="amber">passed with follow-ups</Badge>
+            )}
           </div>
           {r.findings.length === 0 ? (
             <p className="muted">No findings.</p>

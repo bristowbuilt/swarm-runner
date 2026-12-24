@@ -29,7 +29,7 @@ fn rigour_dial_and_plan_review_lens_match_batch_council_contract() -> R {
 
     assert_eq!(Rigour::Tweak.max_council_fix_rounds(), 0);
     assert_eq!(Rigour::Fast.max_council_fix_rounds(), 0);
-    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 1);
+    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 3);
     assert_eq!(Rigour::Formal.max_council_fix_rounds(), 3);
 
     assert_eq!(VerifierLens::PlanReview.as_str(), "plan_review");
@@ -69,7 +69,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
     let global: ConfigLayer = toml::from_str(
         r#"
         [budget]
-        max_council_fix_rounds = 4
+        max_council_fix_rounds = 3
 
         [planning]
         integration_paths = ["ios/App/AppShell.swift"]
@@ -93,7 +93,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
         "#,
     )?;
     let merged = merge_config_layers(&base, &global, &repo)?;
-    assert_eq!(merged.budget.max_council_fix_rounds, Some(4));
+    assert_eq!(merged.budget.max_council_fix_rounds, Some(3));
     assert_eq!(
         merged.planning.integration_paths,
         vec!["ios/App/AppShell.swift", "ios/project.yml"]

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::council::{AuditVerdict, CouncilRound, FindingSeverity};
+use crate::council::{CouncilRound, FindingSeverity};
 use crate::paths::normalize_repo_path;
 
 /// Maximum confirmed blocking findings carried into a scoped `council-2+` re-verification brief.
@@ -31,9 +31,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 /// blocking (`P0` / `P1`, `AuditVerdict::Confirmed`) findings from `round`.
 pub fn confirmed_blocking_blind_summary(round: &CouncilRound) -> Vec<PriorCouncilFinding> {
     round
-        .findings
-        .iter()
-        .filter(|f| f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed))
+        .confirmed_blocking()
         .take(MAX_PRIOR_COUNCIL_FINDINGS)
         .map(|f| PriorCouncilFinding {
             severity: f.severity,

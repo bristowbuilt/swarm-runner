@@ -240,11 +240,7 @@ pub(crate) fn rerun_escalated_council(
         round.status == CouncilStatus::Escalated
             && matches!(
                 round.evaluate(),
-                CouncilOutcome::EscalateToOwner { .. }
-                    | CouncilOutcome::Passed {
-                        degraded_single_family: true,
-                        ..
-                    }
+                CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::Passed { .. }
             )
     });
     if !is_surviving_escalation {
@@ -385,7 +381,7 @@ pub(crate) fn handle_council_fix_merged(
 
 /// The council fix did not land. A speculative check that could not run is an environment
 /// fault (approving lands the same fix commit again); any other bounce retries with feedback
-/// up to `max_fix_rounds`, then escalates to the owner.
+/// while fix rounds remain, then ships leftover P1s or escalates to the owner.
 pub(crate) fn handle_council_fix_bounced(
     snapshot: &mut RunSnapshot,
     round_id: &str,

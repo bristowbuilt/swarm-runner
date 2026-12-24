@@ -121,7 +121,7 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
     assert_eq!(snap.completed_council_fix_rounds, 1);
     let round = snap.council.as_ref().ok_or("no council")?;
     assert_eq!(round.id, "council-2");
-    assert_eq!(round.max_fix_rounds, 1);
+    assert_eq!(round.max_fix_rounds, 3);
     assert_eq!(round.status, CouncilStatus::Passed);
     assert!(!round.degraded_single_family);
 

@@ -91,8 +91,8 @@ Submit with `submit_diff_signoff` or reply with only
 You see a `.git`-free export of the finished code, the goal, acceptance scenarios, mechanical
 check summaries, run facts, the changed-file manifest (hand-written first, generated named
 only), and unclipped diffs for hand-written files — nothing else: no authors, history, board
-or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security, crash,
-unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
+or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security
+including any credential or private-data exposure, crash, unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
 No style nits.
 
 **Tool restrictions (read-only, no shell):** Shell execution (`run_command`, `bash`, or any

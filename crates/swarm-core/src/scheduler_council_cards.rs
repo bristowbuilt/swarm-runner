@@ -5,6 +5,7 @@ use crate::controls::DecisionChoice;
 use crate::council::{CouncilOutcome, CouncilStatus};
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
+use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::open_pause_decision;
 use crate::scheduler_types::{PauseReason, RunSnapshot};
@@ -90,10 +91,10 @@ pub(crate) fn bounce_without_environment_fault(
     let Some(round) = snapshot.council.as_mut() else {
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
-    if round.fix_round < round.max_fix_rounds {
+    if round.has_fix_round_left() {
         round.fix_round += 1;
     }
-    if round.fix_round < round.max_fix_rounds {
+    if round.has_fix_round_left() {
         return Ok(vec![SchedulerAction::StartCouncilFixRound {
             round_id: round.id.clone(),
             confirmed_finding_ids: confirmed,
@@ -101,12 +102,14 @@ pub(crate) fn bounce_without_environment_fault(
             bounce_feedback: Some(detail),
         }]);
     }
-    round.status = CouncilStatus::Escalated;
-    let surviving = match round.evaluate() {
+    let outcome = round.evaluate();
+    round.sync_status(&outcome);
+    let surviving = match outcome {
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
         } => surviving_finding_ids,
-        _ => confirmed,
+        // Out of fix rounds with only P1s left: the reviewed tree ships without this fix.
+        other => return apply_council_outcome(snapshot, CouncilStatus::Fixing, other),
     };
     open_surviving_findings_card(snapshot, &surviving, Some(&detail))
 }
