@@ -239,7 +239,12 @@ fn rotation_validates_and_serializes_competing_seats_atomically() -> R {
     rejected(&mut snap, event.clone());
     snap.state = RunState::BlindCouncil;
     rejected(&mut snap, rotation("old", first, Claude)?);
-    rejected(&mut snap, rotation(id, "judge-1-9", Claude)?);
+    let before = snap.council.clone();
+    assert!(matches!(
+        adv(&mut snap, rotation(id, "judge-1-9", Claude)?),
+        Err(CoreError::InvalidTransition { event, .. }) if event == "CouncilJudgeFamilyRotated"
+    ));
+    assert_eq!(snap.council, before);
     rejected(&mut snap, rotation(id, first, Gemini)?);
     let mut submitted = snap.clone();
     judge(&mut submitted, 0, vec![])?;
