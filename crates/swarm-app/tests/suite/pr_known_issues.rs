@@ -27,7 +27,8 @@ async fn pr_body_lists_the_p1s_a_run_completed_with() -> Res<()> {
         .await?
         .run_id;
     let state = service.engine().wait_for_run(&run, WAIT).await?;
-    assert_eq!(state, RunState::Completed);
+    let decisions = service.run_snapshot(&run).await?.snapshot.decisions;
+    assert_eq!(state, RunState::Completed, "{decisions:?}");
     let request = PrLandRequest { draft: false };
     let pr = service.land_pr(&run, request, Owner).await?;
     let (_, body) = github.pr_text(pr.number).ok_or("PR body missing")?;
