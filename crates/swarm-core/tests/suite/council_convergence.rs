@@ -4,12 +4,12 @@
 use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity, ReviewCoverage};
 use swarm_core::gates::DecisionStatus;
 use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerAction, SchedulerEvent};
-use swarm_core::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, Rigour};
+use swarm_core::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily, Rigour};
 
 use crate::controls::approve_choice;
 use crate::support::{
-    R, adv, audit, finding, finish_ticket, judge, launch, opened_card, pass_final_checks, snapshot,
-    ticket, two_families,
+    R, adv, audit, finding, finish_ticket, judge, launch, locked_hashes, opened_card,
+    pass_final_checks, run_root, snapshot, ticket, two_families,
 };
 
 /// A council on its `fix_round`-th review with one finding per severity, all awaiting audit.
@@ -61,13 +61,8 @@ fn leftover_p1s_ship_only_after_the_last_fix_round() -> R {
         actions.as_slice(),
         [SchedulerAction::StartCouncilFixRound { .. }]
     ));
-    assert!(
-        early
-            .council
-            .ok_or("no council")?
-            .open_findings()
-            .is_empty()
-    );
+    let open = early.council.as_ref().map(|c| c.open_findings().len());
+    assert_eq!(open, Some(0));
 
     let two = [FindingSeverity::P1, FindingSeverity::P1];
     let mut last = reviewed(MAX_COUNCIL_FIX_ROUNDS_LIMIT, &two)?;
@@ -109,6 +104,44 @@ fn leftover_p1s_never_ship_past_files_nobody_reviewed() -> R {
     opened_card(&actions)?;
     let card = snap.pending_card().ok_or("no card")?;
     assert!(card.title.contains("incomplete"), "{}", card.title);
+    assert!(
+        card.body.contains("still open:\n- [P1] `src/a.rs`"),
+        "{}",
+        card.body
+    );
+    Ok(())
+}
+
+#[test]
+fn a_single_family_card_names_the_p1s_it_would_accept() -> R {
+    let mut snap = snapshot(Rigour::Standard, &[ModelFamily::Claude], &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    pass_final_checks(&mut snap)?;
+    snap.council.as_mut().ok_or("no council")?.fix_round = MAX_COUNCIL_FIX_ROUNDS_LIMIT;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    let actions = audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    opened_card(&actions)?;
+    let body = &snap.pending_card().ok_or("no card")?.body;
+    assert!(body.contains("- [P1] `src/a.rs`"), "{body}");
+    assert!(!body.contains("no confirmed P0/P1"), "{body}");
+    Ok(())
+}
+
+/// A fix that bounced before landing still counts, so a run never exceeds the cap in total.
+#[test]
+fn bounced_attempts_count_toward_the_run_total() -> R {
+    let mut snap = reviewed(0, &[FindingSeverity::P1])?;
+    audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    bounce(&mut snap)?;
+    bounce(&mut snap)?;
+    let landed = SchedulerEvent::CouncilFixMerged {
+        round_id: "council-1".to_owned(),
+        run_root: run_root('5', 0, 2, &locked_hashes(&snap))?,
+        check: None,
+    };
+    adv(&mut snap, landed)?;
+    assert_eq!(snap.completed_council_fix_rounds, 3);
     Ok(())
 }
 

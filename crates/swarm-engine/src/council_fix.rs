@@ -185,9 +185,9 @@ fn format_fix_brief(
 ) -> String {
     let mut brief = format!(
         "Fix each confirmed defect below with the smallest correct change. Change nothing the \
-         defects do not require: every added line is reviewed again. Stay within the path fence (do not edit locked spec test files \
-         or protected swarm config) and keep every touched file within the project's line \
-         limits:\n{}",
+         defects do not require: every added line is reviewed again. Stay within the path fence \
+         (do not edit locked spec test files or protected swarm config) and keep every touched \
+         file within the project's line limits:\n{}",
         describe(findings)
     );
     let clipped_goal = clip_chars(goal, MAX_FIX_GOAL_CHARS);

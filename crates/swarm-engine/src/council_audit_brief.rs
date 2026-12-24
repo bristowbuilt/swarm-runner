@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilRound};
+use swarm_core::council::{CouncilFinding, CouncilRound, FindingSeverity};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::{ModelFamily, RoleId};
 
@@ -35,12 +35,13 @@ pub(crate) fn trace_audit_avoid_families(
 /// Returns already-confirmed blocking finding IDs in `round` that may serve as canonical
 /// `duplicate_of` targets.
 pub(crate) fn blocking_confirmed_ids(round: &CouncilRound) -> BTreeSet<u64> {
-    round
-        .findings
-        .iter()
-        .filter(|f| f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed))
-        .map(|f| f.id)
-        .collect()
+    round.confirmed_blocking().map(|f| f.id).collect()
+}
+
+/// Every P0 finding of `round`, whatever its verdict.
+pub(crate) fn p0_finding_ids(round: &CouncilRound) -> BTreeSet<u64> {
+    let p0 = |f: &&CouncilFinding| f.severity == FindingSeverity::P0;
+    round.findings.iter().filter(p0).map(|f| f.id).collect()
 }
 
 /// Returns only findings from `findings` that have not yet received an audit verdict in `verdicts`.

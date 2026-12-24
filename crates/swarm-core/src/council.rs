@@ -418,7 +418,8 @@ impl CouncilRound {
         }
     }
 
-    pub(crate) fn confirmed_blocking(&self) -> impl Iterator<Item = &CouncilFinding> {
+    /// P0/P1 findings the trace audit confirmed.
+    pub fn confirmed_blocking(&self) -> impl Iterator<Item = &CouncilFinding> {
         self.findings.iter().filter(|f| {
             f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed)
         })

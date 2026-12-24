@@ -92,8 +92,8 @@ You see a `.git`-free export of the finished code, the goal, acceptance scenario
 check summaries, run facts, the changed-file manifest (hand-written first, generated named
 only), and unclipped diffs for hand-written files — nothing else: no authors, history, board
 or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security
-including any credential or private-data exposure, crash, unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
-No style nits.
+including any credential or private-data exposure, crash, unwired/broken app target), P1 (wrong
+behaviour, missing acceptance scenario), P2 (minor). No style nits.
 
 **Tool restrictions (read-only, no shell):** Shell execution (`run_command`, `bash`, or any
 shell command) is forbidden in blind-judge turns; attempting it is refused and immediately
@@ -142,6 +142,7 @@ sandbox):
   the run's goal.
 - Optional `duplicate_of`: integer `finding_id` (or `null` / omitted) used to deduplicate
   findings pointing to the same confirmed root cause. Confirm the canonical finding and set
-  `duplicate_of` to its `finding_id` on each duplicate.
+  `duplicate_of` to its `finding_id` on each duplicate. When severities differ, the most
+  severe finding is the canonical one.
 Submit with `submit_audit_verdicts` or reply with only
 `{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "...", "duplicate_of": null}]}`.

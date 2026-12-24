@@ -69,7 +69,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
     let global: ConfigLayer = toml::from_str(
         r#"
         [budget]
-        max_council_fix_rounds = 3
+        max_council_fix_rounds = 10
 
         [planning]
         integration_paths = ["ios/App/AppShell.swift"]

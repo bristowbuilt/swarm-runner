@@ -26,7 +26,7 @@ pub enum Rigour {
     /// Well-defined feature/bugfix: per-ticket diff review + full check on HEAD.
     Fast,
     /// Default production rigor (Batch Council): Diamond DAG + cross-family plan gate +
-    /// parallel builders + full check + multi-family blind council (up to 1 fix round).
+    /// parallel builders + full check + multi-family blind council (up to 3 fix rounds).
     #[default]
     Standard,
     /// High-stakes changes: `Standard` plus locked PDD specs, per-ticket diff review, and

@@ -37,7 +37,12 @@ fn deduplicates_valid_and_chained_duplicates_preserving_notes() {
         item(9, fp, Some(1), Some("not a bug")),
     ]);
     let prior = BTreeSet::from([10]);
-    let res = resolve_audit_verdicts(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &prior, &verdicts);
+    let res = resolve_audit_verdicts(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        &BTreeSet::new(),
+        &prior,
+        &verdicts,
+    );
     let got: Vec<_> = res
         .iter()
         .map(|(id, v, n)| (*id, *v, n.as_deref()))
@@ -77,7 +82,9 @@ fn cycles_missing_and_non_confirmed_targets_never_drop_findings() {
         item(9, c, Some(8), Some("targets oos")),
     ]);
     let ids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-    for (id, verdict, note) in resolve_audit_verdicts(&ids, &BTreeSet::new(), &verdicts) {
+    for (id, verdict, note) in
+        resolve_audit_verdicts(&ids, &BTreeSet::new(), &BTreeSet::new(), &verdicts)
+    {
         assert!(
             note.as_deref().is_none_or(|n| !n.starts_with("duplicate")),
             "finding {id} rewritten as duplicate: {note:?}"
@@ -86,6 +93,25 @@ fn cycles_missing_and_non_confirmed_targets_never_drop_findings() {
             assert_eq!(verdict, c, "finding {id} dropped");
         }
     }
+}
+
+#[test]
+fn a_p0_stays_confirmed_when_its_duplicate_target_is_a_lesser_finding() {
+    let (c, fp) = (AuditVerdict::Confirmed, AuditVerdict::FalsePositive);
+    // 1 is a P1; 2, 3 and 4 are P0s.
+    let verdicts = map([
+        item(1, c, None, None),
+        item(2, c, Some(1), None),
+        item(3, fp, Some(1), None),
+        item(4, c, Some(2), None),
+    ]);
+    let p0 = BTreeSet::from([2, 3, 4, 5]);
+    let res = resolve_audit_verdicts(&[1, 2, 3, 4], &p0, &BTreeSet::from([5]), &verdicts);
+    assert!(res.iter().all(|(_, verdict, _)| *verdict == c), "{res:?}");
+    // A P0 duplicate of another confirmed P0 still collapses.
+    let same = map([item(4, c, Some(5), None)]);
+    let res = resolve_audit_verdicts(&[4], &p0, &BTreeSet::from([5]), &same);
+    assert_eq!(res[0].1, fp);
 }
 
 #[test]
