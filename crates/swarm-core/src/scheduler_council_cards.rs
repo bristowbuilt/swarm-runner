@@ -2,7 +2,7 @@
 //! exhausted fix-bounce retries, and the silent single-family auto-pass block.
 
 use crate::controls::DecisionChoice;
-use crate::council::{CouncilOutcome, CouncilStatus};
+use crate::council::CouncilStatus;
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::scheduler_messages::SchedulerAction;
@@ -22,39 +22,44 @@ pub(crate) const fn incomplete_judge_drop_warning(can_drop: bool) -> &'static st
     }
 }
 
-/// Opens the surviving-findings escalation card. `bounce` carries the detail of a fix that
-/// failed to land when the escalation follows an exhausted bounce-retry budget.
+pub(crate) enum Escalation {
+    Exhausted,
+    Oscillation(String),
+    Bounce(String),
+}
+
 pub(crate) fn open_surviving_findings_card(
     snapshot: &mut RunSnapshot,
     surviving_finding_ids: &[u64],
-    bounce: Option<&str>,
+    cause: Escalation,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let can_grant_fix = snapshot
+    let round = snapshot
         .council
-        .as_ref()
-        .is_some_and(|r| r.fix_round.max(r.max_fix_rounds) < MAX_COUNCIL_FIX_ROUNDS_LIMIT);
+        .as_mut()
+        .ok_or_else(|| CoreError::CorruptState("missing CouncilRound".to_owned()))?;
+    round.status = CouncilStatus::Escalated;
+    let can_grant_fix = round.fix_round < MAX_COUNCIL_FIX_ROUNDS_LIMIT;
     let intro = if can_grant_fix {
-        format!(
-            "Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 \
-             (up to the owner cap of {MAX_COUNCIL_FIX_ROUNDS_LIMIT}) and run another fix round, \
-             `Re-run Judges`"
-        )
+        "Choose `Grant One More Fix Round` to run another fix round, `Re-run Judges`".to_owned()
     } else {
         format!(
             "The council fix-round limit has reached the maximum of \
              {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges`"
         )
     };
-    let bounce_note = bounce.map_or_else(String::new, |detail| {
-        format!("Last council fix bounced: {detail}\n\n")
-    });
+    let bounced = matches!(cause, Escalation::Bounce(_));
+    let note = match cause {
+        Escalation::Exhausted => String::new(),
+        Escalation::Oscillation(detail) => format!("{detail}\n\n"),
+        Escalation::Bounce(detail) => format!("Last council fix bounced: {detail}\n\n"),
+    };
     let body = format!(
         "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-         {bounce_note}\
+         {note}\
          {intro} to run a fresh blind council on this tree, `Waive Blind Council` to waive the \
          `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to cancel the run."
     );
-    let title = if bounce.is_some() {
+    let title = if bounced {
         "Blind council fix could not land: surviving P0/P1 findings"
     } else {
         "Blind council escalated surviving P0/P1 findings"
@@ -101,14 +106,7 @@ pub(crate) fn bounce_without_environment_fault(
             bounce_feedback: Some(detail),
         }]);
     }
-    round.status = CouncilStatus::Escalated;
-    let surviving = match round.evaluate() {
-        CouncilOutcome::EscalateToOwner {
-            surviving_finding_ids,
-        } => surviving_finding_ids,
-        _ => confirmed,
-    };
-    open_surviving_findings_card(snapshot, &surviving, Some(&detail))
+    open_surviving_findings_card(snapshot, &confirmed, Escalation::Bounce(detail))
 }
 
 /// Pauses a blind council that passed with only one model family instead of auto-completing.

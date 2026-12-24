@@ -6,6 +6,7 @@ mod config_v2;
 mod controls;
 mod council_flows;
 mod council_integrity;
+mod council_oscillation;
 mod decisions;
 mod fence_expansion;
 mod final_verification;

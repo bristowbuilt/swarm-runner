@@ -10,6 +10,34 @@ use crate::scheduler_types::{RunSnapshot, RunState};
 use crate::types::ModelFamily;
 
 impl CouncilRound {
+    /// Replace an unsubmitted seat only if its family still matches the dispatch.
+    pub fn rotate_judge_family(
+        &mut self,
+        judge: &MemberName,
+        from: &ModelFamily,
+        to: ModelFamily,
+    ) -> Result<(), CoreError> {
+        let reject = |reason| {
+            CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "CouncilJudgeFamilyRotated",
+                reason,
+            )
+        };
+        if self.status != CouncilStatus::Judging || self.submitted_judges.contains(judge) {
+            return Err(reject("judge seat is no longer pending"));
+        }
+        if &self.require_expected_judge(judge)? != from {
+            return Err(reject("judge family has changed"));
+        }
+        if self.expected_judges.iter().any(|(_, family)| family == &to) {
+            return Err(reject("target family already occupies a council seat"));
+        }
+        self.set_judge_family(judge, to)?;
+        self.sync_degraded_single_family();
+        Ok(())
+    }
+
     /// Updates one expected judge's model family (used after runtime reassignment).
     pub fn set_judge_family(
         &mut self,
@@ -35,9 +63,7 @@ impl CouncilRound {
                 unique.push(fam.clone());
             }
         }
-        if unique.len() <= 1 {
-            self.degraded_single_family = true;
-        }
+        self.degraded_single_family = unique.len() <= 1;
     }
 
     /// Whether a judge slot may be reset for re-run: allowed while `Judging`, `Auditing`, or

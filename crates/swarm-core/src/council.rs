@@ -32,6 +32,7 @@ impl FindingSeverity {
 #[serde(rename_all = "snake_case")]
 pub enum AuditVerdict {
     Confirmed,
+    Duplicate,
     FalsePositive,
     OutOfScope,
 }
@@ -411,7 +412,7 @@ impl CouncilRound {
             };
         }
 
-        if self.fix_round < self.max_fix_rounds {
+        if self.status != CouncilStatus::Escalated && self.fix_round < self.max_fix_rounds {
             CouncilOutcome::TriggerFixRound {
                 confirmed_finding_ids: confirmed_ids,
             }
