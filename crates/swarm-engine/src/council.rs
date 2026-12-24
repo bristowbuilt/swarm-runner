@@ -23,6 +23,9 @@ use crate::supervisor::TurnSpec;
 use crate::time::short_uuid;
 use crate::wiring_check::{format_wiring_audit, scan_unwired_public_symbols};
 
+#[path = "council_rotation.rs"]
+mod rotation;
+
 /// Maximum bounded follow-up turns sent to a judge whose submission left hand-written files
 /// unreviewed (still bounded by the judge's configured time limit).
 const MAX_COVERAGE_FOLLOWUPS: usize = 2;
@@ -196,92 +199,130 @@ async fn judge_turn(
     step: SchedulerAction,
     followup: Option<JudgeFollowup>,
 ) -> Result<Option<SchedulerEvent>, EngineError> {
-    let active_family = match active_round(ctx, round_id) {
-        Some(round) => match round.expected_judges.iter().find(|(m, _)| m == &judge) {
-            Some((_, fam)) => fam.clone(),
-            // Dropped by the owner ("proceed without this judge") before running.
-            None => return Ok(None),
-        },
-        None => family,
-    };
-    let mut turn = TurnSpec::new(judge.clone(), RoleId::Verifier, export, step);
-    turn.lens = Some(VerifierLens::BlindJudge);
-    turn.blinded = true;
-    turn.want_family = Some(active_family.clone());
-    turn.contract = reply_contract(
-        SUBMIT_BLIND_FINDINGS,
-        r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
-    );
-    let cfg = ReviewLoopConfig {
+    let mut active_family = family;
+    let mut followup = followup;
+    let mut step = step;
+    loop {
+        let Some(round) = active_round(ctx, round_id) else {
+            return Ok(None);
+        };
+        let Some((_, bound)) = round.expected_judges.iter().find(|(m, _)| m == &judge) else {
+            return Ok(None);
+        };
+        if bound != &active_family {
+            active_family.clone_from(bound);
+            followup = None;
+            if let SchedulerAction::StartBlindCouncil {
+                judges, followup, ..
+            } = &mut step
+            {
+                *judges = vec![(judge.clone(), bound.clone())];
+                *followup = None;
+            }
+            ctx.shared.driver.release_member(&ctx.run_id, &judge).await;
+        }
+        let mut turn = TurnSpec::new(
+            judge.clone(),
+            RoleId::Verifier,
+            export.clone(),
+            step.clone(),
+        );
+        turn.lens = Some(VerifierLens::BlindJudge);
+        turn.blinded = true;
+        turn.want_family = Some(active_family.clone());
+        turn.contract = reply_contract(
+            SUBMIT_BLIND_FINDINGS,
+            r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
+        );
+        let cfg = judge_config(followup.as_ref());
+        let mut findings = followup.take().map(|f| f.findings).unwrap_or_default();
+        let Some(state) = run_review_batches(
+            ctx,
+            &mut turn,
+            packet,
+            cfg,
+            &mut findings,
+            |batch, idx, total, missing| {
+                compose_blind_judge_brief(
+                    ctx,
+                    packet,
+                    batch,
+                    idx,
+                    total,
+                    missing,
+                    wiring_audit,
+                    scoped,
+                )
+            },
+            |step, st, findings, round| save_followup(step, st, findings, round),
+            |cur_findings, reply: JudgeReply| {
+                push_unique_findings(cur_findings, reply.findings);
+                (reply.reviewed_files, true)
+            },
+        )
+        .await?
+        else {
+            // A committed swap invalidates every batch, including coverage follow-ups.
+            if active_round(ctx, round_id).is_some_and(|round| {
+                round
+                    .expected_judges
+                    .iter()
+                    .any(|(m, f)| m == &judge && f != &active_family)
+            }) {
+                continue;
+            }
+            return Ok(None);
+        };
+
+        let delivered: Vec<String> = state.delivered.into_iter().collect();
+        let claimed: Vec<String> = state.covered.into_iter().collect();
+        let mut coverage = ReviewCoverage::from_delivered_submission(
+            state.files,
+            &delivered,
+            state.generated,
+            &claimed,
+        );
+        coverage.ignored_unshown_claims = state.ignored_unshown.into_iter().collect();
+        let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
+        return Ok(Some(SchedulerEvent::CouncilJudgeSubmitted {
+            round_id: round_id.to_owned(),
+            judge,
+            judge_family,
+            findings,
+            coverage: Some(coverage),
+        }));
+    }
+}
+
+fn judge_config(followup: Option<&JudgeFollowup>) -> ReviewLoopConfig {
+    ReviewLoopConfig {
         covered: followup
-            .as_ref()
             .map(|f| f.covered_files.iter().cloned().collect())
             .unwrap_or_default(),
         ignored_unshown: followup
-            .as_ref()
             .map(|f| f.ignored_unshown_claims.iter().cloned().collect())
             .unwrap_or_default(),
-        followup_round: followup.as_ref().map_or(0, |f| f.followup_round),
+        followup_round: followup.map_or(0, |f| f.followup_round),
         has_prior_followup: followup.is_some(),
         max_followups: MAX_COVERAGE_FOLLOWUPS,
         always_persist: true,
-    };
-    let mut findings = followup.map(|f| f.findings).unwrap_or_default();
-    let Some(state) = run_review_batches(
-        ctx,
-        &mut turn,
-        packet,
-        cfg,
-        &mut findings,
-        |batch, idx, total, missing| {
-            compose_blind_judge_brief(
-                ctx,
-                packet,
-                batch,
-                idx,
-                total,
-                missing,
-                wiring_audit,
-                scoped,
-            )
-        },
-        |step, st, cur_findings, round| {
-            if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {
-                *slot = Some(JudgeFollowup {
-                    covered_files: st.covered.iter().cloned().collect(),
-                    findings: cur_findings.clone(),
-                    followup_round: u32::try_from(round).unwrap_or(u32::MAX),
-                    ignored_unshown_claims: st.ignored_unshown.iter().cloned().collect(),
-                });
-            }
-        },
-        |cur_findings, reply: JudgeReply| {
-            push_unique_findings(cur_findings, reply.findings);
-            (reply.reviewed_files, true)
-        },
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
+    }
+}
 
-    let delivered: Vec<String> = state.delivered.into_iter().collect();
-    let claimed: Vec<String> = state.covered.into_iter().collect();
-    let mut coverage = ReviewCoverage::from_delivered_submission(
-        state.files,
-        &delivered,
-        state.generated,
-        &claimed,
-    );
-    coverage.ignored_unshown_claims = state.ignored_unshown.into_iter().collect();
-    let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
-    Ok(Some(SchedulerEvent::CouncilJudgeSubmitted {
-        round_id: round_id.to_owned(),
-        judge,
-        judge_family,
-        findings,
-        coverage: Some(coverage),
-    }))
+fn save_followup(
+    step: &mut SchedulerAction,
+    st: &crate::review_batches::ReviewLoopState,
+    findings: &[JudgeFindingInput],
+    round: usize,
+) {
+    if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {
+        *slot = Some(JudgeFollowup {
+            covered_files: st.covered.iter().cloned().collect(),
+            findings: findings.to_vec(),
+            followup_round: u32::try_from(round).unwrap_or(u32::MAX),
+            ignored_unshown_claims: st.ignored_unshown.iter().cloned().collect(),
+        });
+    }
 }
 
 fn push_unique_findings(out: &mut Vec<JudgeFindingInput>, incoming: Vec<JudgeFindingInput>) {

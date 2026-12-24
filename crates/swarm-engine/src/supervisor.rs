@@ -31,6 +31,8 @@ use crate::context::RunCtx;
 use crate::error::EngineError;
 use crate::model_router::ModelChoice;
 
+#[path = "supervisor_failover.rs"]
+mod failover;
 #[path = "supervisor_route.rs"]
 mod routing;
 use crate::prompts::{PromptInput, compose_prompt};
@@ -114,6 +116,7 @@ impl RunCtx {
         let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
         let mut retry_spec = None;
+        let mut failed = None;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
             if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
@@ -128,8 +131,15 @@ impl RunCtx {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
+            let next = match self.route_turn(spec, &excluded) {
+                Ok(next) => next,
+                Err(err) => {
+                    return self.route_failed(spec, &excluded, failed, err).await;
+                }
+            };
+            failed = None;
             let (cur_choice, cur_record) = self
-                .sync_routed_member(spec, &excluded, &mut active)
+                .sync_routed_member(spec, next, !excluded.is_empty(), &mut active)
                 .await?;
             let attempt_start = Instant::now();
             let activity_guard = self.member_activity.start_turn(&spec.member);
@@ -181,15 +191,8 @@ impl RunCtx {
                     tokio::time::sleep(delay).await;
                 }
                 RecoveryDecision::FailOver => {
-                    if !self.apply_failover(
-                        spec,
-                        (cur_choice, cur_record),
-                        &mut excluded,
-                        step,
-                        &result,
-                    ) {
-                        return Ok(None);
-                    }
+                    self.exclude_failed_model(spec, cur_choice, class, &mut excluded);
+                    failed = Some((step, result, cur_record.clone()));
                     attempts = 0;
                 }
                 RecoveryDecision::Escalate => {
@@ -201,44 +204,19 @@ impl RunCtx {
         }
     }
 
-    fn initial_excluded(&self, member: &MemberName) -> Vec<ModelChoice> {
-        crate::context::lock(&self.failover_excluded)
-            .get(member)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn apply_failover(
-        &self,
-        spec: &TurnSpec,
-        (cur_choice, cur_record): (&mut ModelChoice, &mut MemberRecord),
-        excluded: &mut Vec<ModelChoice>,
-        step: String,
-        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
-    ) -> bool {
-        excluded.push(cur_choice.clone());
-        let Ok(next) = self.route_turn(spec, excluded) else {
-            crate::context::lock(&self.failover_excluded).remove(&spec.member);
-            self.report_turn_failure(spec, cur_record, step, result);
-            return false;
-        };
-        crate::context::lock(&self.failover_excluded).insert(spec.member.clone(), excluded.clone());
-        cur_record.provider.clone_from(&next.provider);
-        cur_record.model.clone_from(&next.model);
-        cur_record.session_id = None;
-        *cur_choice = next;
-        true
-    }
-
     async fn sync_routed_member<'a>(
         &self,
         spec: &TurnSpec,
-        excluded: &[ModelChoice],
+        next_choice: ModelChoice,
+        failing_over: bool,
         slot: &'a mut Option<(ModelChoice, MemberRecord)>,
     ) -> Result<&'a mut (ModelChoice, MemberRecord), EngineError> {
-        let next_choice = self.route_turn(spec, excluded)?;
         if slot.as_ref().is_none_or(|(c, _)| c != &next_choice) {
-            let next_record = self.member_record(spec, &next_choice).await?;
+            let mut next_record = self.member_record(spec, &next_choice).await?;
+            // A driver change can keep the same provider/model strings.
+            if slot.is_some() || failing_over {
+                next_record.session_id = None;
+            }
             *slot = Some((next_choice, next_record));
         }
         match slot {

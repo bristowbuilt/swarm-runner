@@ -8,6 +8,14 @@ impl RunCtx {
         spec: &TurnSpec,
         exclude: &[ModelChoice],
     ) -> Result<ModelChoice, EngineError> {
+        let local = exclude;
+        let merged;
+        let exclude = if spec.role == RoleId::Verifier {
+            merged = self.verifier_exclusions(exclude);
+            &merged[..]
+        } else {
+            exclude
+        };
         let snap = self.snap();
         let active = snap.active_model_reassignment(&spec.member, spec.role, spec.lens);
         let override_choice =
@@ -44,6 +52,31 @@ impl RunCtx {
         {
             return req.route_kickoff(&self.config, &self.available, &snap);
         }
-        route(&self.config, &self.available, &req)
+        let result = route(&self.config, &self.available, &req);
+        // After the owner fixes a provider, an explicit rerun of this exact faulted
+        // step may retry its model if automatic routing has no candidate. Ordinary
+        // resumes and other seats still see the full run exclusion set.
+        if matches!(result, Err(EngineError::Preflight(_)))
+            && spec.role == RoleId::Verifier
+            && local.is_empty()
+            && !exclude.is_empty()
+            && snap.decisions.iter().rev().any(|card| {
+                card.kind == swarm_core::gates::DecisionKind::EnvironmentFault
+                    && card.status == swarm_core::gates::DecisionStatus::Approved
+                    && card.resolution_choice.as_deref()
+                        == Some(swarm_core::controls::DecisionChoice::OPTION_RERUN)
+                    && card.reruns.iter().any(|r| r.action == spec.step)
+            })
+        {
+            return route(
+                &self.config,
+                &self.available,
+                &RouteRequest {
+                    exclude: local,
+                    ..req
+                },
+            );
+        }
+        result
     }
 }
