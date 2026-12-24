@@ -29,7 +29,10 @@ use swarm_store::MemberSessionRow;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
+use crate::model_router::ModelChoice;
+
+#[path = "supervisor_route.rs"]
+mod routing;
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
 use crate::turn_attempt::{delivery_correction, minutes, usd_to_micros};
@@ -248,45 +251,6 @@ impl RunCtx {
         self.snap()
             .council
             .is_some_and(|c| c.expected_judges.iter().any(|(m, _)| m == judge))
-    }
-
-    fn route_turn(
-        &self,
-        spec: &TurnSpec,
-        exclude: &[ModelChoice],
-    ) -> Result<ModelChoice, EngineError> {
-        let snap = self.snap();
-        let active = snap.active_model_reassignment(&spec.member, spec.role, spec.lens);
-        let override_choice =
-            active.map(|r| choice_for_reassignment(&self.config, &self.available, r));
-        let author_override_matches = spec.role == RoleId::Verifier
-            && spec.avoid_family.as_ref().is_some_and(|avoid| {
-                snap.model_reassignments
-                    .iter()
-                    .any(|r| r.family_rule_override.is_some() && &r.family == avoid)
-            });
-        let override_family_rule =
-            active.is_some_and(|r| r.family_rule_override.is_some()) || author_override_matches;
-        let want_family = if spec.lens == Some(VerifierLens::BlindJudge) {
-            snap.council
-                .as_ref()
-                .and_then(|c| c.expected_judges.iter().find(|(m, _)| m == &spec.member))
-                .map(|(_, f)| f.clone())
-                .or_else(|| spec.want_family.clone())
-        } else {
-            spec.want_family.clone()
-        };
-        let req = RouteRequest {
-            role: spec.role,
-            lens: spec.lens,
-            avoid_family: spec.avoid_family.as_ref(),
-            extra_avoid_families: &spec.extra_avoid_families,
-            want_family: want_family.as_ref(),
-            exclude,
-            override_choice: override_choice.as_ref(),
-            override_family_rule,
-        };
-        route(&self.config, &self.available, &req)
     }
 
     /// The persisted member (keeping its warm session when the model is unchanged).

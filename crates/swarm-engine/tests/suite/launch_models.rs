@@ -372,3 +372,117 @@ async fn assert_inferred_and_inherited(h: &Harness, run: &swarm_core::ids::RunId
     assert_eq!(judge_req.command, Some(acp_cmd));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kickoff_borrows_planner_through_revision_then_exception_uses_coordinator() -> Res<()> {
+    let script = Script {
+        revise_plan_feedback: Some("clarify the owned paths"),
+        revise_plan_blocking: Some(false),
+        respec_reason: Some("replace the impossible stub"),
+        ..Script::default()
+    };
+    let h = Harness::new(true, script).await?;
+    let models = RunModelsConfig {
+        roles: BTreeMap::from([
+            (
+                RoleId::Coordinator,
+                model(None, "anthropic", "claude-ops", None),
+            ),
+            (
+                RoleId::SpecAuthor,
+                model(None, "antigravity", "gemini-plan", None),
+            ),
+            (
+                RoleId::Builder,
+                model(None, "anthropic", "claude-build", None),
+            ),
+        ]),
+        lenses: BTreeMap::from([(
+            VerifierLens::PlanReview,
+            model(None, "anthropic", "claude-review", None),
+        )]),
+        ..RunModelsConfig::default()
+    };
+    let run = h
+        .engine
+        .launch_run(
+            with_models(&h, "routing", "tickets: t1", Rigour::Formal, Some(models)),
+            Actor::Owner,
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let turns = h.requests_of(RoleId::Coordinator);
+    assert_eq!(turns.len(), 4);
+    assert!(turns[0].prompt.contains("tool `submit_spec_brief`"));
+    assert!(turns[1].prompt.contains("tool `submit_plan`"));
+    assert!(turns[2].prompt.contains("clarify the owned paths"));
+    for turn in &turns[..3] {
+        assert_eq!(turn.model, "gemini-plan");
+        assert_eq!(turn.member.as_str(), "coordinator");
+        assert!(turn.sandbox.read_only && turn.sandbox.extra_writable_caches.is_empty());
+        assert!(turn.prompt.contains("# Role: @coordinator"));
+        assert!(!turn.prompt.contains("tool `submit_spec`"));
+    }
+    assert_eq!(turns[2].session_id.as_deref(), Some("sess-coordinator"));
+    assert!(turns[3].prompt.contains("review_rounds_exceeded"));
+    assert_eq!(turns[3].model, "claude-ops");
+    assert!(turns[3].session_id.is_none());
+    let members = h.engine.list_members(&run).await?;
+    let coord = members
+        .iter()
+        .find(|m| m.name.as_str() == "coordinator")
+        .ok_or("missing coordinator")?;
+    assert_eq!(coord.role, RoleId::Coordinator);
+    let reviews: Vec<_> = h
+        .requests_of(RoleId::Verifier)
+        .into_iter()
+        .filter(|r| r.lens == Some(VerifierLens::PlanReview))
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews.iter().all(|r| r.model == "claude-review"));
+    let authors = h.requests_of(RoleId::SpecAuthor);
+    assert_eq!(authors.len(), 2);
+    assert!(authors[0].session_id.is_none());
+    assert!(
+        authors
+            .iter()
+            .all(|r| r.model == "gemini-plan" && !r.sandbox.read_only)
+    );
+    let builds = h.requests_of(RoleId::Builder);
+    assert!(!builds.is_empty() && builds.iter().all(|r| r.model == "claude-build"));
+    h.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn formal_spec_avoids_builder_when_both_default_to_claude() -> Res<()> {
+    let h = Harness::new(true, Script::default()).await?;
+    let run = h
+        .engine
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "separate",
+                "tickets: t1",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let authors = h.requests_of(RoleId::SpecAuthor);
+    let builders = h.requests_of(RoleId::Builder);
+    assert_eq!(authors.len(), 1);
+    assert_eq!(builders.len(), 1);
+    assert_eq!(authors[0].provider, "antigravity");
+    assert_eq!(builders[0].provider, "anthropic");
+    h.engine.shutdown().await;
+    Ok(())
+}

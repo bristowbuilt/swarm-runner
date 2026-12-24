@@ -62,6 +62,14 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
     let enforce_scenarios =
         snap.rigour == Rigour::Formal && !ticket.acceptance_scenarios.is_empty();
     let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone(), step);
+    let builder = crate::flow_build::builder_name(ticket_id)?;
+    let snapshot = ctx.snap();
+    let pin = snapshot
+        .active_model_reassignment(&builder, RoleId::Builder, None)
+        .map(|r| crate::model_router::choice_for_reassignment(&ctx.config, &ctx.available, r));
+    let request = crate::model_router::RouteRequest::author(RoleId::Builder, pin.as_ref());
+    spec.avoid_family =
+        Some(crate::model_router::route(&ctx.config, &ctx.available, &request)?.family);
     spec.ticket_id = Some(ticket_id.clone());
     spec.contract = reply_contract(SUBMIT_SPEC, contract_example);
     let mut trace_errors = Vec::new();
