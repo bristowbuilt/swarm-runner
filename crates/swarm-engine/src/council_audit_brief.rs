@@ -130,7 +130,7 @@ pub(crate) fn format_trace_audit_brief(
              (`submit_audit_verdicts` or the JSON object with `verdicts`) for this batch — \
              never reply with a plain-text acknowledgment or wait for the next batch. \
              Include verdicts for every finding you can resolve from this batch and the \
-             workspace (or `\"verdicts\": []` if none can be resolved yet)."
+             workspace. Resolve all remaining findings by the final batch."
         )
     };
     format!(
@@ -138,7 +138,8 @@ pub(crate) fn format_trace_audit_brief(
          Unified diff ({base_sha}..{head_sha}){batch_note}:\n```diff\n{batch_diff}```\n\n\
          Blind council findings to trace on the run-root head {head_sha}:\n{findings_text}\n\
          If multiple findings describe the same root defect, confirm the canonical finding and \
-         set `duplicate_of` to its `finding_id` on the duplicates.{batch_reminder}",
+         use verdict `duplicate` with mandatory `duplicate_of` set to its integer `finding_id` \
+         in this round. A note alone is insufficient. Return a verdict for each pending finding.{batch_reminder}",
         goal.trim()
     )
 }

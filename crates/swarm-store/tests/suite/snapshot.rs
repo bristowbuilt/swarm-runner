@@ -303,3 +303,34 @@ async fn proof_output_stays_in_run_db_and_tickets_with_proofs_are_never_dropped(
     assert_eq!(store.list_proofs(false).await?.len(), snap.proofs.len());
     Ok(())
 }
+
+#[tokio::test]
+async fn duplicate_and_historical_false_positive_round_trip() -> TestResult {
+    use swarm_core::council::AuditVerdict;
+    let (_dir, path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    let mut round = council("council-1", 1)?;
+    let mut duplicate = round.findings[2].clone();
+    assert_eq!(duplicate.audit_verdict, Some(AuditVerdict::FalsePositive));
+    duplicate.id = 4;
+    duplicate.audit_verdict = Some(AuditVerdict::Duplicate);
+    duplicate.audit_note = Some("duplicate of finding #3".into());
+    round.findings[2]
+        .audit_note
+        .clone_from(&duplicate.audit_note);
+    round.findings.push(duplicate);
+    snap.council = Some(round.clone());
+    store.save_snapshot(&snap).await?;
+    drop(store);
+    let db = rusqlite::Connection::open(&path)?;
+    let mut stmt = db.prepare("SELECT audit_verdict FROM council_findings WHERE audit_note = 'duplicate of finding #3' ORDER BY row_id")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows, ["false_positive", "duplicate"]);
+    assert_eq!(RUN_SCHEMA_VERSION, 15);
+    let reopened = RunStore::open(&path).await?;
+    assert_eq!(reopened.load_snapshot().await?, Some(snap));
+    assert_eq!(reopened.list_council_rounds().await?, [round]);
+    Ok(())
+}

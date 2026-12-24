@@ -161,7 +161,7 @@ export interface CouncilFinding {
   file_path: string;
   summary: string;
   auditor: string | null;
-  audit_verdict: "confirmed" | "false_positive" | "out_of_scope" | null;
+  audit_verdict: "confirmed" | "duplicate" | "false_positive" | "out_of_scope" | null;
   audit_note: string | null;
 }
 

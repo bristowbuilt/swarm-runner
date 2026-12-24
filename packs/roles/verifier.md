@@ -140,8 +140,9 @@ sandbox):
 - `false_positive`: not a defect (handled elsewhere, impossible invariant, or misread code).
 - `out_of_scope`: real issue, **pre-existing on the baseline before `base..HEAD`** and outside
   the run's goal.
-- Optional `duplicate_of`: integer `finding_id` (or `null` / omitted) used to deduplicate
-  findings pointing to the same confirmed root cause. Confirm the canonical finding and set
-  `duplicate_of` to its `finding_id` on each duplicate.
+- `duplicate` means the same root defect as another confirmed finding in this round.
+  You must set `duplicate_of` to that finding's integer `finding_id`. A note alone is insufficient.
+  You may reference confirmed candidates from earlier batches. Resolve every pending finding
+  by the final batch. Leave `duplicate_of` null or absent for other verdicts.
 Submit with `submit_audit_verdicts` or reply with only
 `{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "...", "duplicate_of": null}]}`.

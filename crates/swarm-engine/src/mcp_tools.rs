@@ -106,7 +106,7 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 20] = [
     ),
     (
         SUBMIT_AUDIT_VERDICTS,
-        "Audit: {verdicts: [{finding_id, verdict: confirmed|false_positive|out_of_scope, note, duplicate_of?}]}.",
+        "Audit: {verdicts: [{finding_id, verdict: confirmed|duplicate|false_positive|out_of_scope, note, duplicate_of?}]}. For duplicate, duplicate_of must name a confirmed finding in this round.",
     ),
 ];
 
@@ -157,7 +157,10 @@ pub(crate) fn validate_submission(tool: &str, value: &Value) -> Result<(), Engin
         SUBMIT_SPEC_VERDICT => parse_reply::<SpecVerdictReply>(v, "").map(drop),
         SUBMIT_DIFF_SIGNOFF => parse_reply::<DiffReviewReply>(v, "").map(drop),
         SUBMIT_BLIND_FINDINGS => parse_reply::<JudgeReply>(v, "").map(drop),
-        SUBMIT_AUDIT_VERDICTS => parse_reply::<AuditReply>(v, "").map(drop),
+        SUBMIT_AUDIT_VERDICTS => parse_reply::<AuditReply>(v, "")?
+            .verdicts
+            .iter()
+            .try_for_each(crate::council::validate_audit_item),
         _ => parse_reply::<ExceptionReply>(v, "").map(drop),
     }
 }
@@ -354,6 +357,14 @@ mod tests {
     #[test]
     fn submit_audit_verdicts_doc_mentions_optional_duplicate_of_and_validates() {
         assert!(tool_doc(SUBMIT_AUDIT_VERDICTS).contains("duplicate_of?"));
+        for (target, valid) in [(Some(1), true), (None, false), (Some(2), false)] {
+            let reply =
+                json!({"verdicts":[{"finding_id":2,"verdict":"duplicate","duplicate_of":target}]});
+            assert_eq!(
+                validate_submission(SUBMIT_AUDIT_VERDICTS, &reply).is_ok(),
+                valid
+            );
+        }
         assert!(
             validate_submission(
                 SUBMIT_AUDIT_VERDICTS,
