@@ -1,7 +1,7 @@
 use crate::controls::approve_choice;
 use crate::support::{
     Actions, R, adv, audit, finding, finish_ticket, judge, launch, member, opened_card,
-    pass_final_checks, sha, snapshot, ticket, two_families,
+    pass_final_checks, round_id, run_root, sha, snapshot, ticket, two_families,
 };
 use swarm_core::council::{
     AuditVerdict::{Confirmed, Duplicate},
@@ -23,8 +23,10 @@ fn council(done: u32, max: u32) -> R<RunSnapshot> {
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut snap, "t1", "unused", '1')?;
     snap.completed_council_fix_rounds = done;
-    snap.prev_council_head = Some(sha('5')?);
-    snap.prev_council_findings = vec![prior(P0, " ./src//a.rs ")];
+    if done > 0 {
+        snap.prev_council_head = Some(sha('5')?);
+        snap.prev_council_findings = vec![prior(P0, " ./src//a.rs ")];
+    }
     pass_final_checks(&mut snap)?;
     Ok(snap)
 }
@@ -162,6 +164,37 @@ fn progress_or_incomparable_evidence_keeps_fixing() -> R {
             "{case}: {actions:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn third_round_after_two_merges_distinguishes_progress_from_stall() -> R {
+    let mut snap = council(0, 3)?;
+    for seed in ['5', '6'] {
+        assert!(matches!(
+            confirm(&mut snap, P0)?.as_slice(),
+            [SchedulerAction::StartCouncilFixRound { .. }]
+        ));
+        let merged = SchedulerEvent::CouncilFixMerged {
+            round_id: round_id(&snap)?,
+            run_root: run_root(seed, 0, 1, &crate::support::locked_hashes(&snap))?,
+            check: None,
+        };
+        adv(&mut snap, merged)?;
+        pass_final_checks(&mut snap)?;
+    }
+    assert_eq!(snap.completed_council_fix_rounds, 2);
+    assert_eq!(snap.prev_council_head, Some(sha('5')?));
+    let mut stalled = snap.clone();
+    let card = opened_card(&confirm(&mut stalled, P0)?)?;
+    let granted = approve_choice(&mut stalled, &card, "Grant One More Fix Round")?;
+    let automatic = confirm(&mut snap, P1)?;
+    assert!(matches!(
+        automatic.as_slice(),
+        [SchedulerAction::StartCouncilFixRound { round_id, .. }] if round_id == "council-3"
+    ));
+    assert!(granted.contains(&automatic[0]));
+    assert_eq!(stalled.budget.max_council_fix_rounds, Some(3));
     Ok(())
 }
 
