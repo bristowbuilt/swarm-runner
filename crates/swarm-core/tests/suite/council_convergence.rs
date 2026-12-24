@@ -160,6 +160,20 @@ fn fixes_that_never_land_use_up_the_rounds_too() -> R {
     assert_shipped_with(&snap, &actions, &[1])
 }
 
+#[test]
+fn rerunning_judges_after_failed_fixes_does_not_reset_the_count() -> R {
+    let mut snap = reviewed(0, &[FindingSeverity::P0])?;
+    let mut actions = audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    for _ in 0..MAX_COUNCIL_FIX_ROUNDS_LIMIT {
+        actions = bounce(&mut snap)?;
+    }
+    let card = opened_card(&actions)?;
+    approve_choice(&mut snap, &card, "Re-run Judges")?;
+    let fix_round = snap.council.as_ref().map(|c| c.fix_round);
+    assert_eq!(fix_round, Some(MAX_COUNCIL_FIX_ROUNDS_LIMIT));
+    Ok(())
+}
+
 /// Runs saved by a build that allowed ten rounds must neither loop on nor get stuck.
 #[test]
 fn runs_saved_under_the_old_ten_round_cap_converge() -> R {

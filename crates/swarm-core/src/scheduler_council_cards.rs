@@ -105,6 +105,8 @@ pub(crate) fn bounce_without_environment_fault(
     };
     if round.has_fix_round_left() {
         round.fix_round += 1;
+        // Kept on the run too, so replacing this round cannot reset the count.
+        snapshot.completed_council_fix_rounds = round.fix_round;
     }
     if round.has_fix_round_left() {
         return Ok(vec![SchedulerAction::StartCouncilFixRound {

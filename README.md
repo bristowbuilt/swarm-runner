@@ -108,7 +108,7 @@ verification. It is alpha: the command line and Hub API may still change.
   `duplicate_of` (`finding_id`) to one canonical confirmed finding; duplicates collapse to
   `false_positive` with a `"duplicate of finding #<id>"` note (self-cycles, mutual cycles,
   missing targets, and non-`confirmed` targets are ignored safely so findings are never
-  dropped). Confirmed findings trigger up to 3 council fix rounds per run (attempts that fail to land
+  dropped, and a P0 never collapses into a lesser finding). Confirmed findings trigger up to 3 council fix rounds per run (attempts that fail to land
   count). The owner can lower
   that in `~/.swarm-runner/config.toml` via `budget.max_council_fix_rounds`, never raise it.
   Each fixer sees what earlier rounds fixed, and must simplify or replace a file that failed
