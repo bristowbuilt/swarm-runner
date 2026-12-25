@@ -1,5 +1,5 @@
 //! Stage-2 trace audit. Publish only a complete, validated set of verdicts.
-use super::{active_round, describe, resolve_council_diff_base};
+use super::{ReviewScope, describe, review_scope};
 use crate::context::RunCtx;
 use crate::council_audit_brief::{
     blocking_confirmed_ids, format_trace_audit_brief, p0_finding_ids, pending_audit_findings,
@@ -236,7 +236,12 @@ pub(crate) async fn audit(
     round_id: &str,
     finding_ids: &[u64],
 ) -> Result<(), EngineError> {
-    let Some(round) = active_round(ctx, round_id) else {
+    let Some(ReviewScope {
+        round,
+        diff_from,
+        disposition,
+    }) = review_scope(ctx, round_id).await?
+    else {
         return Ok(());
     };
     let snap = ctx.snap();
@@ -245,14 +250,6 @@ pub(crate) async fn audit(
         .iter()
         .filter(|f| finding_ids.contains(&f.id))
         .collect();
-    let (diff_from, scoped) = resolve_council_diff_base(
-        ctx.repo_path(),
-        &ctx.base_sha,
-        Some(&round),
-        snap.prev_council_head.as_ref(),
-        &round.head_sha,
-    )
-    .await;
     let mut packet = ReviewPacket::build(
         ctx.repo_path(),
         ctx.base_sha.as_str(),
@@ -295,7 +292,7 @@ pub(crate) async fn audit(
                 &snap,
                 ctx.base_sha.as_str(),
                 diff_from.as_str(),
-                scoped,
+                disposition,
                 round.head_sha.as_str(),
                 &manifest,
                 &batch_note,

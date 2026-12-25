@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use swarm_core::council::{CouncilRound, PriorCouncilFinding};
+use swarm_core::council::{CouncilRound, CouncilScopeDisposition, PriorCouncilFinding};
 use swarm_core::gates::{DecisionKind, ProofKind, gate_for, has_approved_gate_override};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::ticket::TicketState;
@@ -101,7 +101,7 @@ pub(crate) fn compose_blind_judge_brief(
     batch_total: usize,
     missing_followup: Option<&[String]>,
     wiring_audit: Option<&str>,
-    scoped_reverification: bool,
+    disposition: CouncilScopeDisposition,
 ) -> String {
     let snap = ctx.snap();
     let mut facts = extract_run_facts(&snap, snap.council.as_ref());
@@ -109,13 +109,13 @@ pub(crate) fn compose_blind_judge_brief(
         .frozen_paths
         .clone_from(&ctx.config.planning.frozen_paths);
     facts.wiring_audit = wiring_audit.map(ToOwned::to_owned);
-    if scoped_reverification {
+    if disposition == CouncilScopeDisposition::Scoped {
         facts.scoped_reverification = true;
         facts
             .prior_confirmed_findings
             .clone_from(&snap.prev_council_findings);
     }
-    compose_blind_judge_brief_with_facts(
+    let brief = compose_blind_judge_brief_with_facts(
         &ctx.goal,
         &snap,
         &facts,
@@ -124,7 +124,8 @@ pub(crate) fn compose_blind_judge_brief(
         batch_index,
         batch_total,
         missing_followup,
-    )
+    );
+    format!("Council scope: {}\n{brief}", serde_json::json!(disposition))
 }
 
 /// Renders all non-cancelled tickets' acceptance scenarios as a flat, anonymized markdown

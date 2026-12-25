@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use swarm_core::council::{CouncilFinding, CouncilRound, FindingSeverity};
+use swarm_core::council::{CouncilFinding, CouncilRound, CouncilScopeDisposition, FindingSeverity};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::{ModelFamily, RoleId};
 
@@ -122,7 +122,7 @@ pub(crate) fn format_trace_audit_brief(
     snap: &RunSnapshot,
     base_sha: &str,
     diff_from: &str,
-    scoped: bool,
+    disposition: CouncilScopeDisposition,
     head_sha: &str,
     manifest: &str,
     batch_note: &str,
@@ -130,7 +130,8 @@ pub(crate) fn format_trace_audit_brief(
     findings_text: &str,
 ) -> String {
     let context = render_trace_audit_context(snap);
-    let scope = if scoped {
+    let label = serde_json::json!(disposition);
+    let scope = if disposition == CouncilScopeDisposition::Scoped {
         "Scoped post-fix re-verification diff from the previous council head. \
          Defects introduced earlier in this run are not pre-existing baseline issues."
     } else {
@@ -149,7 +150,7 @@ pub(crate) fn format_trace_audit_brief(
     };
     format!(
         "Run goal:\n{}\n{context}\nOriginal run base SHA: {base_sha}\n\
-         Base..HEAD range: {diff_from}..{head_sha}\n{scope}\n\n{manifest}\n\
+         Council scope: {label}\nBase..HEAD range: {diff_from}..{head_sha}\n{scope}\n\n{manifest}\n\
          Unified diff ({diff_from}..{head_sha}){batch_note}:\n```diff\n{batch_diff}```\n\n\
          Blind council findings to trace on the run-root head {head_sha}:\n{findings_text}\n\
          If multiple findings describe the same root defect, confirm the canonical finding and \
@@ -187,7 +188,7 @@ mod tests {
             &snap,
             "base",
             "base",
-            false,
+            super::CouncilScopeDisposition::InitialFull,
             "head",
             "manifest",
             &single_note,
@@ -216,7 +217,7 @@ mod tests {
             &snap,
             "original",
             "previous",
-            true,
+            super::CouncilScopeDisposition::Scoped,
             "head",
             "manifest",
             &multi_note,
