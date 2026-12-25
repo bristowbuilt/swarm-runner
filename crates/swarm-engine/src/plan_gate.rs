@@ -7,45 +7,66 @@ use std::fmt::Write as _;
 use swarm_core::config::PlanningConfig;
 use swarm_core::ids::{MemberName, TicketId};
 use swarm_core::paths::paths_overlap;
-use swarm_core::scheduler::SchedulerAction;
+use swarm_core::scheduler::{RunState, SchedulerAction};
 use swarm_core::spec_brief::{RunSpecBrief, validate_plan_against_brief};
 use swarm_core::ticket::{Ticket, TicketDag};
 use swarm_core::types::{RoleId, VerifierLens};
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::prompts::{PlanReviewReply, PlanTicket, SUBMIT_PLAN_REVIEW, reply_contract};
+use crate::prompts::{PlanReviewReply, PlanTicket, SUBMIT_PLAN_REVIEW};
 use crate::spec_grounding::verify_paths_exist_on_base;
 use crate::supervisor::TurnSpec;
 
-/// Renders `[planning]` (`integration_paths`, `frozen_paths`, + `notes`) from `.swarm.toml`.
-pub(crate) fn format_planning_guidance(planning: &PlanningConfig) -> String {
+fn immutable_paths(planning: &PlanningConfig, protected_check_paths: &[String]) -> String {
+    let mut out = String::new();
+    for (label, paths) in [
+        (
+            "Frozen paths (`frozen_paths`)",
+            planning.frozen_paths.as_slice(),
+        ),
+        (
+            "Protected check paths (`protected_check_paths`)",
+            protected_check_paths,
+        ),
+    ] {
+        if !paths.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n{label} — immutable, exclude from `owned_paths` and fence expansions:"
+            );
+            for path in paths {
+                let _ = writeln!(out, "- `{path}`");
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn format_planning_guidance(
+    planning: &PlanningConfig,
+    protected_check_paths: &[String],
+) -> String {
     let has_integration = !planning.integration_paths.is_empty();
-    let has_frozen = !planning.frozen_paths.is_empty();
+    let immutable = immutable_paths(planning, protected_check_paths);
     let notes = planning
         .notes
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty());
-    if !has_integration && !has_frozen && notes.is_none() {
+    if !has_integration && immutable.is_empty() && notes.is_none() {
         return String::new();
     }
-    let mut out = String::from("\n## Repository planning guidance (`.swarm.toml` `[planning]`)\n");
+    let mut out = String::from(
+        "\n## Repository planning guidance (`.swarm.toml` `[planning]` and `[checks]`)\n",
+    );
     if has_integration {
-        out.push_str(
-            "Assign these shared integration / manifest paths to the final Integration Seam \
-             ticket (never split across parallel feature slices):\n",
-        );
+        out.push_str("Integration paths (`integration_paths`):\n");
         for path in &planning.integration_paths {
             let _ = writeln!(out, "- `{path}`");
         }
     }
-    if has_frozen {
-        out.push_str("\nFrozen paths — NEVER include any of these in a ticket's `owned_paths`:\n");
-        for path in &planning.frozen_paths {
-            let _ = writeln!(out, "- `{path}`");
-        }
-    }
+    out.push_str(&immutable);
     if let Some(notes) = notes {
         let _ = writeln!(out, "\nPlanning notes:\n{notes}");
     }
@@ -147,7 +168,7 @@ pub(crate) fn validate_proposed_tickets(
 }
 
 /// Runs one read-only cross-family `VerifierLens::PlanReview` turn auditing `tickets` against
-/// the 6 spec-grounded Diamond DAG criteria. When `prior_feedback` is set, runs the bounded
+/// the locked brief and repository guidance. When `prior_feedback` is set, runs the bounded
 /// post-revision verification pass checking that the revised DAG addressed the prior feedback.
 pub(crate) async fn review_plan(
     ctx: &RunCtx,
@@ -164,7 +185,10 @@ pub(crate) async fn review_plan(
     }
 
     let mut brief = format!("# Plan Review\n\nRun goal:\n{}\n", ctx.goal.trim());
-    brief.push_str(&format_planning_guidance(&ctx.config.planning));
+    brief.push_str(&format_planning_guidance(
+        &ctx.config.planning,
+        &ctx.protected_check_paths,
+    ));
     brief.push_str(&format_spec_brief_section(ctx.snap().spec_brief.as_ref())?);
     if let Some(prev) = prior_feedback {
         let _ = write!(
@@ -176,35 +200,44 @@ pub(crate) async fn review_plan(
     }
     let _ = write!(
         brief,
-        "\n## Proposed Ticket DAG\n```json\n{}\n```\n\n\
-         Audit this proposed DAG (read-only; spot-check cited `existing_patterns` and \
-         `reference_files` as needed) against all 6 criteria:\n\
-         (a) Complete goal coverage (bullet-by-bullet traceability): verify every numbered/bulleted \
-             requirement, UI section, and locked `RunSpecBrief.requirements` ID is explicitly owned \
-             via `covers_requirements`; flag any missing, deferred, or partially covered item in \
-             `missing_requirements`.\n\
-         (b) Invariant enforcement: verify every locked `RunSpecBrief.invariants` rule and relevant \
-             `.swarm/rules/*.md` architectural invariant is captured in the owning tickets' \
-             `must_haves` and `acceptance_scenarios`.\n\
-         (c) Analog & reference-file grounding: spot-check cited `existing_patterns` and \
-             `reference_files` to confirm they match real repo conventions.\n\
-         (d) Parallel vertical feature slices with disjoint `owned_paths`, no overloaded monolithic \
-             all-layer ticket, and no unbuilt-interface dependencies.\n\
-         (e) Shared app-shell / `[planning].integration_paths` / build-codegen manifests assigned \
-             to a final leaf Integration Seam ticket, with zero overlaps on `[planning].frozen_paths` \
-             or protected check paths.\n\
-         (f) 3-6 concrete user/failure/offline/lifecycle `acceptance_scenarios`, `>= 2` concrete \
-             `must_haves`, explicit `wiring` contracts, and bidirectional flow symmetry across \
-             every ticket.\n\
-         Request `revise` with `\"blocking\": true` if any goal bullet/UI section lacks ownership, \
-         any locked invariant/analog is dropped, or any criterion fails; set `\"blocking\": false` \
-         only for minor non-blocking polish suggestions.\n",
+        "\n## Proposed Ticket DAG\n```json\n{}\n```\n",
         serde_json::to_string_pretty(tickets)?
     );
     turn.brief = brief;
-    turn.contract = reply_contract(
-        SUBMIT_PLAN_REVIEW,
-        r#"{"verdict": "approve", "feedback": null, "blocking": false, "missing_requirements": [], "issues": []}"#,
+    turn.contract = format!(
+        "Call the MCP tool `{SUBMIT_PLAN_REVIEW}` or reply with only a JSON object matching this field schema:\n{}",
+        crate::mcp_schema::tool_input_schema(SUBMIT_PLAN_REVIEW)
     );
     ctx.run_turn_parsed::<PlanReviewReply>(&turn).await
+}
+
+const APPEND_EXAMPLE: &str = r#"{"action": "append_tickets", "tickets": [{"id": "fix-export", "title": "Repair export", "goal": "Preserve rows on export", "owned_paths": ["src/export.rs", "tests/export.rs"], "depends_on": [], "acceptance_scenarios": ["All rows exported", "Invalid rows report errors", "Empty input preserves headers"]}]}"#;
+
+pub(crate) fn exception_guidance(
+    planning: &PlanningConfig,
+    protected_check_paths: &[String],
+    state: RunState,
+    fence_requested: bool,
+) -> (String, String) {
+    let (actions, example) = match state {
+        RunState::FinalVerification | RunState::BlindCouncil => (
+            "append_tickets | request_gate_override | escalate",
+            r#"{"action": "request_gate_override", "gate_id": "full_check_on_head", "reason": "..."}"#,
+        ),
+        _ => (
+            "expand_ticket_fence | retry_ticket | respec_ticket | cancel_ticket | append_tickets | escalate",
+            if fence_requested {
+                r#"{"action": "expand_ticket_fence", "ticket_id": "t1", "add_paths": ["src/seam.rs"], "reason": "1-file compile seam"}"#
+            } else {
+                r#"{"action": "retry_ticket", "ticket_id": "t1"}"#
+            },
+        ),
+    };
+    let contract = format!(
+        "Choose one allowed action: {actions}.\n\
+         Call the corresponding MCP tool with its fields (omit `action`) or reply with only one JSON object including `action`.\n\
+         When an override is allowed, `gate_id` is full_check_on_head, locked_spec_tests, project_check:<id>, or blind_council_passed.\n\
+         Examples:\n{example}\n{APPEND_EXAMPLE}"
+    );
+    (immutable_paths(planning, protected_check_paths), contract)
 }
