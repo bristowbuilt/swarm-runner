@@ -131,7 +131,14 @@ pub(crate) async fn prepare(
     let jig_hints = jigs
         .jigs()
         .iter()
-        .filter_map(|j| j.prompt_hints.clone())
+        .filter_map(|j| {
+            j.prompt_hints
+                .as_ref()
+                .map(|body| crate::prompt_slicing::JigPromptHint {
+                    source: j.source,
+                    body: body.clone(),
+                })
+        })
         .collect();
     let jig_ids: Vec<String> = jigs.jigs().iter().map(|j| j.id.clone()).collect();
     let test_command = shared

@@ -48,6 +48,9 @@ pub(crate) struct TurnSpec {
     pub member: MemberName,
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
+    pub coordinator_stage: Option<crate::prompt_slicing::CoordinatorStage>,
+    pub builder_preamble_only: bool,
+    pub has_locked_spec: bool,
     pub blinded: bool,
     pub ticket_id: Option<TicketId>,
     pub workspace: PathBuf,
@@ -73,6 +76,9 @@ impl TurnSpec {
             member,
             role,
             lens: None,
+            coordinator_stage: None,
+            builder_preamble_only: false,
+            has_locked_spec: false,
             blinded: false,
             ticket_id: None,
             workspace,
@@ -352,14 +358,17 @@ impl RunCtx {
                 }
             }
         }
-        Ok(compose_prompt(&PromptInput {
+        compose_prompt(&PromptInput {
+            coordinator_stage: spec.coordinator_stage,
+            builder_preamble_only: spec.builder_preamble_only,
+            has_locked_spec: spec.has_locked_spec,
             role: spec.role,
             lens: spec.lens,
             rules: &self.rules,
             jig_hints: &self.jig_hints,
             brief: &brief,
             contract: &spec.contract,
-        }))
+        })
     }
 
     /// `<worktree>/.git`, hub secrets (all MCP configs included), user credentials and every

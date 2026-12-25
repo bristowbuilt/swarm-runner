@@ -1,7 +1,11 @@
 ### Swift
-- Discovers `Package.swift` at `<dir>` or `<dir>/ios`; runs `swift build` in `--mode fast` and `swift test` in `--mode full`.
-- Inside macOS Seatbelt, pass `--disable-sandbox --config-path .build/swiftpm-config --security-path .build/swiftpm-security` to `swift build` / `swift test` (macOS forbids nested `sandbox-exec`, and host `~/Library/org.swift.swiftpm` is read-only inside the sandbox).
-- When `project.yml` and `*.xcodeproj` exist (XcodeGen app targets such as `ios/App/`), run `xcodegen generate` whenever adding, moving, or removing `.swift` files so `project.pbxproj` stays in sync (the Swift jig fails fast on unregistered Swift files).
-- Avoid force-unwraps (`!`) and unhandled errors on untrusted input; propagate typed `Error` values.
-- Requires `swift` on `PATH` (exits `2` if missing).
-- Locked PDD specs: never put hardcoded `static func ... { nil }` stubs in a locked Swift test file (the builder cannot edit it). When a red test must compile before the new types exist, declare a protocol seam in the locked test file and resolve the builder's conformance at runtime with `NSClassFromString("<ProviderName>") as? any <Protocol>.Type`; the builder then adds `@objc(<ProviderName>) final class <ProviderName>: NSObject, <Protocol>` in a separate, non-locked test file.
+- Propagate typed errors. Avoid force unwraps on untrusted input. Verify source membership in the actual app or package target.
+
+#### Checks only
+- Inside macOS Seatbelt, pass `--disable-sandbox --config-path .build/swiftpm-config --security-path .build/swiftpm-security` to `swift build` and `swift test`.
+
+#### Build only
+- After source changes affecting XcodeGen membership, run `xcodegen generate` only if you own the manifest and generated project files.
+
+#### Formal tests only
+- Prefer an existing test seam. If a red test must compile before a provider exists, consider a test protocol with `NSClassFromString` only where Objective-C interop and target visibility permit. Require an unlocked, owned file for the adapter to real production code.
