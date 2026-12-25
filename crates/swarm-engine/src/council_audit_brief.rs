@@ -72,7 +72,12 @@ pub(crate) fn render_trace_audit_context(snap: &RunSnapshot) -> String {
         if !invariants.is_empty() {
             out.push_str("\n## Run invariants\n");
             for inv in invariants {
-                let _ = writeln!(out, "- [{}] {}", inv.id.trim(), inv.rule.trim());
+                let _ = write!(out, "- [{}] {}", inv.id.trim(), inv.rule.trim());
+                let source = inv.source.trim();
+                if !source.is_empty() {
+                    let _ = write!(out, " (source: {source})");
+                }
+                out.push('\n');
             }
         }
         let non_goals: Vec<_> = brief
@@ -116,6 +121,8 @@ pub(crate) fn format_trace_audit_brief(
     goal: &str,
     snap: &RunSnapshot,
     base_sha: &str,
+    diff_from: &str,
+    scoped: bool,
     head_sha: &str,
     manifest: &str,
     batch_note: &str,
@@ -123,6 +130,12 @@ pub(crate) fn format_trace_audit_brief(
     findings_text: &str,
 ) -> String {
     let context = render_trace_audit_context(snap);
+    let scope = if scoped {
+        "Scoped post-fix re-verification diff from the previous council head. \
+         Defects introduced earlier in this run are not pre-existing baseline issues."
+    } else {
+        "Full run diff from the original base (no post-fix scope)."
+    };
     let batch_reminder = if batch_note.trim().is_empty() {
         String::new()
     } else {
@@ -135,8 +148,9 @@ pub(crate) fn format_trace_audit_brief(
         )
     };
     format!(
-        "Run goal:\n{}\n{context}\nBase..HEAD range: {base_sha}..{head_sha}\n\n{manifest}\n\
-         Unified diff ({base_sha}..{head_sha}){batch_note}:\n```diff\n{batch_diff}```\n\n\
+        "Run goal:\n{}\n{context}\nOriginal run base SHA: {base_sha}\n\
+         Base..HEAD range: {diff_from}..{head_sha}\n{scope}\n\n{manifest}\n\
+         Unified diff ({diff_from}..{head_sha}){batch_note}:\n```diff\n{batch_diff}```\n\n\
          Blind council findings to trace on the run-root head {head_sha}:\n{findings_text}\n\
          If multiple findings describe the same root defect, confirm the canonical finding and \
          use verdict `duplicate` with mandatory `duplicate_of` set to its integer `finding_id` \
@@ -156,7 +170,7 @@ mod tests {
     #[test]
     fn multi_batch_trace_audit_brief_emits_json_reply_contract_reminder()
     -> Result<(), Box<dyn std::error::Error>> {
-        let snap = RunSnapshot::new(
+        let mut snap = RunSnapshot::new(
             RepoId::parse("repo-1")?,
             RunId::parse("run-audit-batch")?,
             Rigour::Standard,
@@ -172,6 +186,8 @@ mod tests {
             "Ship it",
             &snap,
             "base",
+            "base",
+            false,
             "head",
             "manifest",
             &single_note,
@@ -180,18 +196,40 @@ mod tests {
         );
         assert!(!single.contains("plain-text acknowledgment"));
 
+        assert!(single.contains("Original run base SHA: base"));
+        assert!(single.contains("Full run diff from the original base"));
+        assert!(!single.contains("## Run invariants"));
+        assert!(!single.contains("## Non-goals"));
+
+        snap.spec_brief = Some(swarm_core::spec_brief::RunSpecBrief {
+            invariants: vec![swarm_core::spec_brief::SpecInvariant {
+                id: "INV-2".into(),
+                rule: "Validate receipts".into(),
+                source: " docs/rules.md ".into(),
+            }],
+            ..Default::default()
+        });
         let multi_note = trace_audit_batch_note(1, 3);
         assert_eq!(multi_note, " (batch 1 of 3)");
         let multi = format_trace_audit_brief(
             "Ship it",
             &snap,
-            "base",
+            "original",
+            "previous",
+            true,
             "head",
             "manifest",
             &multi_note,
             "diff",
             "findings",
         );
+        assert!(multi.contains("[INV-2] Validate receipts (source: docs/rules.md)"));
+        assert!(multi.contains("Original run base SHA: original"));
+        assert!(multi.contains("Base..HEAD range: previous..head"));
+        assert!(multi.contains("Unified diff (previous..head)"));
+        assert!(multi.contains("Scoped post-fix re-verification"));
+        assert!(multi.contains("earlier in this run are not pre-existing baseline issues"));
+        assert!(!multi.contains("Full run diff"));
         assert!(multi.contains("IMPORTANT (batch 1 of 3)"));
         assert!(multi.contains("exact JSON reply contract"));
         assert!(multi.contains("plain-text acknowledgment"));

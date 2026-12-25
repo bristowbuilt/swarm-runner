@@ -252,7 +252,9 @@ fn trace_audit_brief_includes_anonymized_scenarios_invariants_non_goals_and_base
     let text = crate::council_audit_brief::format_trace_audit_brief(
         "Ship receipts",
         &snap,
+        "original",
         "base1",
+        true,
         "head1",
         "manifest",
         "",
@@ -263,6 +265,10 @@ fn trace_audit_brief_includes_anonymized_scenarios_invariants_non_goals_and_base
     assert!(!text.contains("fix-secret-bug"));
     assert!(!text.contains("Secret Fix Ticket Title"));
     assert!(text.contains("[INV-1] Never skip receipt idempotency"));
+    assert!(text.contains("receipt idempotency (source: docs/CONTRACT.md)"));
+    assert!(text.contains("Original run base SHA: original"));
+    assert!(text.contains("Unified diff (base1..head1)"));
+    assert!(text.contains("Scoped post-fix re-verification"));
     assert!(text.contains("- No /metrics histogram"));
     assert!(text.contains("- swift_jig timed out on base"));
     Ok(())
@@ -453,6 +459,10 @@ fn scoped_reverification_brief_lists_prior_confirmed_findings_and_remains_strict
         .find("## Changed files manifest")
         .ok_or("missing manifest section")?;
     assert!(scope_pos < manifest_pos);
+    assert!(brief.contains("scope overrides blanket checks"));
+    assert!(brief.contains("unchanged file caused by an assigned change counts"));
+    assert!(brief.contains("Report it against the assigned file"));
+    assert!(brief.contains("is forbidden and immediately aborts the turn"));
     assert!(brief.contains("### Confirmed blocking defects being verified"));
     assert!(brief.contains("- [P1] `src/feature_a.rs`: missing overflow guard (audit note: reproduced on boundary value)"));
     for forbidden in [
