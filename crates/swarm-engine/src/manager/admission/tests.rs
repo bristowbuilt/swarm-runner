@@ -24,6 +24,7 @@ struct Fixture {
     denied: AtomicBool,
     prepared: Notify,
     cleaned: AtomicUsize,
+    competitor: Option<Binding>,
 }
 
 impl Fixture {
@@ -98,11 +99,24 @@ impl Fixture {
             denied: AtomicBool::default(),
             prepared: Notify::new(),
             cleaned: AtomicUsize::default(),
+            competitor: None,
         })
     }
 
     fn hub(&self) -> &HubStore {
         &self.engine.shared.hub
+    }
+
+    async fn release_and_probe(&self, p: &AdmissionPermit) -> Result<(), EngineError> {
+        self.engine.cleanup(p).await?;
+        // Race a different key after scope release, before returning to admission.
+        if let Some(other) = &self.competitor {
+            assert!(matches!(
+                self.hub().claim_admission(other.clone()).await,
+                Err(StoreError::ConstraintViolation(_))
+            ));
+        }
+        Ok(())
     }
 
     async fn restart(&mut self) -> ResultTest {
@@ -177,7 +191,7 @@ impl Admission for Fixture {
         self.engine.prepare(p)
     }
     fn release<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
-        self.engine.cleanup(p)
+        Box::pin(self.release_and_probe(p))
     }
 }
 impl ResourceLifecycle for Fixture {
@@ -193,10 +207,10 @@ impl ResourceLifecycle for Fixture {
             Ok(())
         })
     }
-    fn cleanup<'a>(&'a self, _: &'a AdmissionPermit) -> Call<'a, ()> {
+    fn cleanup<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
         Box::pin(async move {
             self.cleaned.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            self.release_and_probe(p).await
         })
     }
 }
@@ -533,6 +547,14 @@ async fn replacement_requires_matching_terminal_checkpoint() -> ResultTest {
     std::fs::rename(&dir, &backup)?;
     std::fs::create_dir(&dir)?;
     std::fs::write(&db, b"corrupt checkpoint")?;
+    let mut competitor = r.clone();
+    competitor.context.attempt = 3.try_into()?;
+    f.competitor = Some(Binding {
+        claim_key: competitor.claim_key()?,
+        run_id: RunId::parse("competitor")?,
+        identity: serde_json::to_value(&competitor.context)?,
+        policy: json!({"predecessor_run_id":id}),
+    });
     let result = f.admit(&r).await;
     assert!(
         matches!(result, Err(EngineError::Conflict(_))),
@@ -541,8 +563,10 @@ async fn replacement_requires_matching_terminal_checkpoint() -> ResultTest {
     assert_eq!(f.hub().list_runs(None).await?.len(), 1);
     std::fs::remove_dir_all(&dir)?;
     std::fs::rename(backup, dir)?;
-    let mut competitor = r.clone();
-    competitor.context.attempt = 3.try_into()?;
+    f.denied.store(true, Ordering::SeqCst);
+    assert!(matches!(f.admit(&r).await, Err(EngineError::Conflict(_))));
+    f.denied.store(false, Ordering::SeqCst);
+    f.competitor = None;
     assert!(matches!(
         f.admit(&competitor).await,
         Err(EngineError::Conflict(_))

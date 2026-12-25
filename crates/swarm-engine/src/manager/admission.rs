@@ -19,6 +19,12 @@ use tokio::sync::{Mutex, RwLock};
 #[cfg(test)]
 mod tests;
 
+enum DispatchStage {
+    Reserved,
+    Preparing,
+    Launching,
+}
+
 #[derive(Default)]
 pub(super) struct Locks {
     pub(super) lifecycle: RwLock<()>,
@@ -115,7 +121,7 @@ impl EngineManager {
                     return Err(error);
                 }
             };
-            let mut launching = false;
+            let mut stage = DispatchStage::Reserved;
             let result = async {
                 if permit.context != *c
                     || permit.binding != binding
@@ -131,7 +137,7 @@ impl EngineManager {
                     return Err(EngineError::Conflict("invalid admission permit".into()));
                 }
                 guard.revalidate(&permit).await?;
-                self.dispatch(request, &permit, guard, lifecycle, &mut launching)
+                self.dispatch(request, &permit, guard, lifecycle, &mut stage)
                     .await
             }
             .await;
@@ -139,10 +145,15 @@ impl EngineManager {
                 // Do not release a possibly accepted run's resources.
                 if self.shared.hub.admission_run(&binding).await?.is_none() {
                     if permit.binding == binding && permit.reservation.run_id == binding.run_id {
-                        guard.release(&permit).await?;
-                        if !launching {
+                        // Either cleanup hook can release the scope. Publish the denial
+                        // first so a replacement never looks like an abandoned launch.
+                        if !matches!(stage, DispatchStage::Launching) {
                             self.retryable_denial(binding).await?;
                         }
+                        if !matches!(stage, DispatchStage::Reserved) {
+                            lifecycle.cleanup(&permit).await?;
+                        }
+                        guard.release(&permit).await?;
                     }
                     return Err(err);
                 }
@@ -203,7 +214,7 @@ impl EngineManager {
         permit: &AdmissionPermit,
         guard: &dyn Admission,
         lifecycle: &dyn ResourceLifecycle,
-        launching: &mut bool,
+        stage: &mut DispatchStage,
     ) -> Result<(), EngineError> {
         let repo = self.repo(&request.context.repo_id).await?;
         if swarm_git::tree::rev_parse_head(std::path::Path::new(&repo.path)).await?
@@ -229,33 +240,15 @@ impl EngineManager {
             cli_override_reason: None,
         };
         self.reap().await;
-        let launched = async {
-            lifecycle.prepare(permit).await?;
-            *launching = true;
-            launch::launch(&self.shared, req, Some((permit, guard))).await
-        }
-        .await;
-        match launched {
-            Ok(runtime) => {
-                self.runs
-                    .lock()
-                    .await
-                    .insert(runtime.ctx.run_id.clone(), runtime);
-                Ok(())
-            }
-            Err(err) => {
-                if self
-                    .shared
-                    .hub
-                    .admission_run(&permit.binding)
-                    .await?
-                    .is_none()
-                {
-                    lifecycle.cleanup(permit).await?;
-                }
-                Err(err)
-            }
-        }
+        *stage = DispatchStage::Preparing;
+        lifecycle.prepare(permit).await?;
+        *stage = DispatchStage::Launching;
+        let runtime = launch::launch(&self.shared, req, Some((permit, guard))).await?;
+        self.runs
+            .lock()
+            .await
+            .insert(runtime.ctx.run_id.clone(), runtime);
+        Ok(())
     }
 
     async fn read_admission(
