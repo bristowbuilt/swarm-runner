@@ -56,10 +56,7 @@ impl Proof {
         let head = git(root, &["rev-parse", "--verify", &branch])?;
         if String::from_utf8_lossy(&head).trim() != self.sha.as_str()
             || self.version.trim().is_empty()
-            || blob(root, &self.sha, &self.contract)?
-                .as_slice()
-                .trim_ascii()
-                != self.version.as_bytes()
+            || blob(root, &self.sha, &self.contract)?.trim_ascii() != self.version.as_bytes()
             || self.fixtures.is_empty()
         {
             return Err(held("producer revision or contract"));
