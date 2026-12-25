@@ -39,6 +39,17 @@ macro_rules! forward_event {
     };
 }
 
+/// Only for terminal snapshots without a runtime, while holding hub.lock.
+pub(crate) async fn release_stored(
+    hub: &swarm_store::HubStore,
+    id: &RunId,
+) -> Result<(), EngineError> {
+    if let Some(token) = hub.scoped_owner(id.clone()).await? {
+        hub.finish_resources(token).await?;
+    }
+    Ok(())
+}
+
 impl EngineManager {
     /// Applies `event` directly to a stored (non-live) run snapshot, reconciles `hub.db`,
     /// and appends resulting domain events.
@@ -62,6 +73,9 @@ impl EngineManager {
         WorkflowScheduler::advance(&mut snap, event.clone())?;
         store.save_snapshot(&snap).await?;
         crate::sync::reconcile(&self.shared.hub, &snap).await?;
+        if snap.state.is_terminal() {
+            release_stored(&self.shared.hub, run_id).await?;
+        }
         if let SchedulerEvent::RunSteered {
             channel,
             message,
@@ -321,5 +335,31 @@ impl EngineManager {
                 "decision card '{card_id}' covers multiple members ({members:?}); pass target explicitly"
             ))),
         }
+    }
+}
+
+mod ledger;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+
+impl crate::context::RunCtx {
+    /// Gate the supervisor's existing retry loop after charging the attempt.
+    pub(crate) async fn stop_execution_failure(
+        &self,
+        record: &swarm_core::types::MemberRecord,
+        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
+    ) -> bool {
+        use swarm_drivers::recovery::{FailureClass, classify_turn_failure};
+        let Some(class) = classify_turn_failure(result) else {
+            return false;
+        };
+        if class == FailureClass::Cancelled {
+            return false;
+        }
+        let model = format!("{}/{}", record.provider, record.model);
+        !ledger::permit_supervisor_retry(&self.shared.hub, &self.snap(), &model, class)
+            .await
+            .unwrap_or(false)
     }
 }

@@ -11,6 +11,7 @@
 mod codec;
 mod db;
 mod error;
+pub mod execution;
 mod hub;
 mod hub_ops;
 mod migrations;

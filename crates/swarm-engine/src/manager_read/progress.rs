@@ -1,0 +1,266 @@
+//! Rebuild the public view from run.db. The Hub transaction owns event numbering,
+//! the source checkpoint and projection together, including on restart.
+use super::{
+    DomainEvent, EngineError, EngineManager, HubStore, Path, RunId, RunSnapshot, RunStore,
+};
+use crate::execution::{
+    Action, C, Cursor, Event, ExecutionEventsReply, ExecutionEventsRequest, ExecutionSnapshotReply,
+    ExecutionSnapshotRequest, ExecutionState, Identifier, Pending, Progress,
+};
+use serde_json::to_value;
+use swarm_core::{
+    controls::DecisionChoice,
+    gates::{DecisionKind, DecisionStatus},
+};
+use swarm_store::{StoreError, execution::ExecutionRecord};
+
+mod journal;
+#[cfg(test)]
+mod tests;
+
+const SOURCE: &str = "run.db.events";
+const GAP: &str = "run.db.gap";
+
+fn conflict() -> EngineError {
+    EngineError::Conflict("inconsistent execution evidence".into())
+}
+
+async fn lookup(hub: &HubStore, id: &RunId) -> Result<Option<ExecutionRecord>, EngineError> {
+    let id = id.clone();
+    Ok(hub.execution_read(move |r| r.by_run(&id)).await?)
+}
+
+impl EngineManager {
+    /// Refresh after mutations as well as before serving reconnecting readers.
+    pub async fn refresh_execution(
+        &self,
+        context: &C,
+        run: &RunId,
+    ) -> Result<ExecutionSnapshotReply, EngineError> {
+        let record = lookup(self.hub(), run).await?.ok_or_else(conflict)?;
+        if record.binding.identity != to_value(context)? {
+            return Err(conflict());
+        }
+        if record.binding.policy["resource"] == "scope" && self.hub().get_run(run).await?.is_none()
+        {
+            return empty(self.hub(), run).await;
+        }
+        match self.run_store(run).await {
+            Ok(store) => reconcile(self.hub(), &store, record).await,
+            Err(EngineError::NotFound(_))
+                if self.hub().get_run(run).await?.is_none()
+                    && record.state.projection.is_null() =>
+            {
+                empty(self.hub(), run).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn execution_snapshot_v1(
+        &self,
+        request: &ExecutionSnapshotRequest,
+    ) -> Result<ExecutionSnapshotReply, EngineError> {
+        self.refresh_execution(&request.context, &request.run_id)
+            .await
+    }
+
+    pub async fn execution_events_v1(
+        &self,
+        request: &ExecutionEventsRequest,
+    ) -> Result<ExecutionEventsReply, EngineError> {
+        let snap = self
+            .refresh_execution(&request.context, &request.run_id)
+            .await?;
+        let record = lookup(self.hub(), &request.run_id)
+            .await?
+            .ok_or_else(conflict)?;
+        let mut page = self.hub().read(&record.binding, request).await?;
+        let after = request.after_cursor.get();
+        page.gap |= after > snap.cursor.get()
+            || record
+                .state
+                .source_offsets
+                .get(GAP)
+                .is_some_and(|n| after < *n)
+            || (page.events.is_empty() && after < snap.cursor.get());
+        for event in &page.events {
+            page.gap |= event.kind.as_str() == "gap";
+            if !journal::safe(event) {
+                return Err(conflict());
+            }
+        }
+        if page.gap {
+            page.events.clear();
+            page.next_cursor = request.after_cursor;
+        }
+        Ok(page)
+    }
+}
+
+pub(crate) async fn publish(
+    hub: &HubStore,
+    store: &RunStore,
+    run: &RunId,
+) -> Result<(), EngineError> {
+    if let Some(record) = lookup(hub, run).await? {
+        reconcile(hub, store, record).await?;
+    }
+    Ok(())
+}
+
+async fn empty(hub: &HubStore, run: &RunId) -> Result<ExecutionSnapshotReply, EngineError> {
+    let leases = hub
+        .execution_leases(run, chrono::Utc::now().timestamp_millis())
+        .await?;
+    for resource in &leases {
+        Identifier::try_from(resource.clone()).map_err(|_err| conflict())?;
+    }
+    Ok(ExecutionSnapshotReply {
+        run_id: run.clone(),
+        state: ExecutionState::Held,
+        cursor: Cursor::try_from(0).map_err(|_err| conflict())?,
+        leases,
+        decisions: vec![],
+        receipt: None,
+    })
+}
+
+async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineError> {
+    let Some(entry) = hub.get_run(&s.run_id).await? else {
+        return Ok(false);
+    };
+    if entry.base_sha != c.base_sha || entry.repo_id != c.repo_id {
+        return Err(conflict());
+    }
+    if entry.applied_at_utc.is_none() {
+        return Ok(false);
+    }
+    let Some(head) = &s.run_root_head else {
+        return Ok(false);
+    };
+    let Some(repo) = hub.get_repo(&s.repo_id).await? else {
+        return Ok(false);
+    };
+    let path = Path::new(&repo.path);
+    let Ok(tip) =
+        swarm_git::tree::rev_parse(path, &format!("refs/heads/{}", entry.base_branch)).await
+    else {
+        return Ok(false);
+    };
+    Ok(crate::gitx::is_ancestor(path, &c.base_sha, head).await?
+        && crate::gitx::is_ancestor(path, head, &tip).await?)
+}
+
+pub(crate) fn repairable(card: &swarm_core::gates::DecisionCard) -> bool {
+    use swarm_core::scheduler::SchedulerAction;
+    !card.reruns.is_empty()
+        && card.reruns.iter().all(|r| {
+            matches!(
+                r.action,
+                SchedulerAction::DispatchBuilder { .. }
+                    | SchedulerAction::RunBaselineCheck { .. }
+                    | SchedulerAction::StartCouncilFixRound { .. }
+            )
+        })
+}
+
+pub(crate) fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending> {
+    let Some(head) = &s.run_root_head else {
+        return Vec::new();
+    };
+    if s.state.is_terminal() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for card in &s.decisions {
+        if card.run_id != s.run_id
+            || card.status != DecisionStatus::Pending
+            || card
+                .code_tree_oid
+                .as_ref()
+                .is_some_and(|tree| Some(tree) != s.code_tree_oid.as_ref())
+        {
+            continue;
+        }
+        if record
+            .state
+            .outcomes
+            .contains_key(&format!("decision:{}", card.id))
+        {
+            continue;
+        }
+        for option in &card.options {
+            let action = match (card.kind, option.as_str()) {
+                (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_RERUN) => {
+                    if repairable(card) {
+                        result.push(Pending {
+                            decision_id: card.id.clone(),
+                            action: Action::Repair,
+                            revision: head.clone(),
+                        });
+                    }
+                    Action::Retry
+                }
+                (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_REASSIGN) => {
+                    Action::Reassign
+                }
+                (DecisionKind::PlanReview, DecisionChoice::OPTION_REVISE_PLAN) => {
+                    Action::RevisePlan
+                }
+                (DecisionKind::CouncilEscalation, "Grant One More Fix Round") => {
+                    Action::ExtraFixRound
+                }
+                _ => continue,
+            };
+            result.push(Pending {
+                decision_id: card.id.clone(),
+                action,
+                revision: head.clone(),
+            });
+        }
+    }
+    if let Some(actions) = record.binding.policy["policy"]["actions"].as_array() {
+        result.retain(|p| actions.contains(&serde_json::json!(p.action)));
+    }
+    result
+}
+
+async fn reconcile(
+    hub: &HubStore,
+    store: &RunStore,
+    mut record: ExecutionRecord,
+) -> Result<ExecutionSnapshotReply, EngineError> {
+    let c: C = serde_json::from_value(record.binding.identity.clone())?;
+    let run = record.binding.run_id.clone();
+    loop {
+        let offset = record
+            .state
+            .source_offsets
+            .get(SOURCE)
+            .copied()
+            .unwrap_or_default();
+        let (snapshot, high, rows) = store.execution_source(offset).await?;
+        let s = snapshot.ok_or_else(conflict)?;
+        if s.run_id != run || s.repo_id != c.repo_id || high < offset {
+            return Err(conflict());
+        }
+        let mut view = empty(hub, &run).await?;
+        view.state = serde_json::from_value(to_value(s.state)?)?;
+        view.decisions = pending(&s, &record);
+        view.receipt =
+            crate::final_checks::receipt::build(&s, &c.base_sha, landed(hub, &s, &c).await?);
+        let batch = journal::Batch::new(&record, view, rows, offset, high)?;
+        let binding = record.binding.clone();
+        if let Some(result) = hub
+            .execution_write(move |w| batch.commit(w, &record))
+            .await?
+        {
+            return Ok(result);
+        }
+        record = lookup(hub, &run).await?.ok_or_else(conflict)?;
+        if record.binding != binding {
+            return Err(conflict());
+        }
+    }
+}

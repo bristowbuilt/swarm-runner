@@ -98,6 +98,29 @@ pub fn check_decision_resolution_authority(
             "raising max_cost_usd is owner-only; {OWNER_UI_HINT}"
         )));
     }
+    // Only the internal execution dispatcher constructs coordinator resolutions.
+    // Public controls clamp coordinator to Agent before submitting an event.
+    if actor.is_in_run_coordinator()
+        && new_max_turns_per_worker.is_none()
+        && snapshot.state == RunState::Paused
+        && snapshot.pause_reason == Some(PauseReason::for_card(card.kind))
+        && snapshot.pending_card() == Some(card)
+        && snapshot
+            .budget
+            .max_cost_usd
+            .is_some_and(|n| n.is_finite() && n > 0.0)
+        && !is_cost_cap_tripped(snapshot)
+        && !crate::scheduler_budget::is_turn_cap_tripped(snapshot)
+        && snapshot.unreported_cost_turns == 0
+        && matches!(
+            card.kind,
+            DecisionKind::PlanReview
+                | DecisionKind::CouncilEscalation
+                | DecisionKind::EnvironmentFault
+        )
+    {
+        return Ok(());
+    }
     if !is_agent_resolvable_card(snapshot, card) {
         return Err(refuse(owner_card_refusal_detail(snapshot, card)));
     }

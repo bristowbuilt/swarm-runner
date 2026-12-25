@@ -1,6 +1,7 @@
 //! The run loop's action table: each action's in-flight key, what it works on, and the
 //! flow that runs it.
 
+pub(crate) mod resources;
 use std::sync::Arc;
 
 use swarm_core::council::CouncilRound;
@@ -224,14 +225,18 @@ pub(crate) fn subjects(action: &SchedulerAction) -> Vec<String> {
     action.subject().recovery_keys()
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one flat dispatch arm per scheduler action"
-)]
 pub(crate) async fn run_action(
     ctx: &Arc<RunCtx>,
     action: SchedulerAction,
 ) -> Result<(), EngineError> {
+    resources::dispatch(ctx, Box::pin(execute(ctx, action))).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat dispatch arm per scheduler action"
+)]
+async fn execute(ctx: &Arc<RunCtx>, action: SchedulerAction) -> Result<(), EngineError> {
     match action {
         SchedulerAction::RunBaselineCheck {
             head_sha,

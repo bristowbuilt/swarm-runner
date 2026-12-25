@@ -277,14 +277,6 @@ impl RunCtx {
         }
     }
 
-    /// Persists and broadcasts a domain event.
-    pub(crate) async fn emit(&self, event: DomainEvent) {
-        if let Err(err) = self.store.append_event(&event, &now_utc()).await {
-            tracing::warn!(run = %self.run_id, %err, "cannot persist domain event");
-        }
-        let _no_subscribers = self.shared.events.send(event);
-    }
-
     pub(crate) fn repo_path(&self) -> &Path {
         self.workspaces.repo_path()
     }
@@ -443,3 +435,5 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     }
     format!("{}\n... [truncated]", &text[..end])
 }
+
+mod progress;

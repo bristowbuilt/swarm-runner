@@ -1,5 +1,7 @@
 //! `EngineManager`: the engine control surface the CLI, desktop app and Hub call.
 
+mod admission;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -53,6 +55,7 @@ pub struct EngineManager {
     pub(crate) shared: Arc<Shared>,
     pub(crate) runs: Mutex<HashMap<RunId, RunRuntime>>,
     /// Released by `shutdown` (or drop), so the same home can be opened again.
+    admissions: admission::Locks,
     hub_lock: std::sync::Mutex<Option<HubLock>>,
 }
 
@@ -82,6 +85,7 @@ impl EngineManager {
             Err(err) => return Err(err.into()),
         }
         let hub = HubStore::open(opts.hub_home.join("hub.db")).await?;
+        hub.reclaim_stopped_resources().await?;
         let run_envs = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let driver: Arc<dyn DriverExecutor> = Arc::new(crate::env_driver::EnvInjectingDriver::new(
             driver,
@@ -118,6 +122,7 @@ impl EngineManager {
         });
         let mut runs = HashMap::new();
         let resume = shared.opts.resume_runs;
+        let mut stopped = Vec::new();
         for entry in shared.hub.list_runs(None).await? {
             if !resume || entry.state.is_terminal() {
                 continue;
@@ -126,15 +131,25 @@ impl EngineManager {
                 Ok(Some(runtime)) => {
                     runs.insert(entry.id.clone(), runtime);
                 }
-                Ok(None) => {}
+                Ok(None) => stopped.push(entry.id),
                 Err(err) => tracing::warn!(run = %entry.id, %err, "cannot resume run"),
             }
         }
-        Ok(Self {
+        let manager = Self {
             shared,
             runs: Mutex::new(runs),
+            admissions: admission::Locks::default(),
             hub_lock: std::sync::Mutex::new(Some(hub_lock)),
-        })
+        };
+        // Only reclaim runs reconciled to terminal without starting a loop.
+        // Resumed loops own their bundles until teardown completes.
+        for id in stopped {
+            if let Err(err) = crate::controls::release_stored(&manager.shared.hub, &id).await {
+                manager.shutdown().await;
+                return Err(err);
+            }
+        }
+        Ok(manager)
     }
 
     /// Registers (or returns the existing entry for) the git checkout at `path`; `name`
@@ -219,7 +234,7 @@ impl EngineManager {
             cli_override_reason,
             actor,
         };
-        let runtime = launch::launch(&self.shared, req).await?;
+        let runtime = launch::launch(&self.shared, req, None).await?;
         let run_id = runtime.ctx.run_id.clone();
         self.runs.lock().await.insert(run_id.clone(), runtime);
         Ok(run_id)
@@ -256,6 +271,10 @@ impl EngineManager {
     ) -> Result<(), EngineError> {
         if let Ok(ctx) = self.live(run_id).await {
             return ctx.submit(event).await;
+        }
+        let _active = self.admissions.lifecycle.read().await;
+        if lock(&self.hub_lock).is_none() {
+            return Err(EngineError::run_closed(run_id));
         }
         self.advance_stored(run_id, event).await
     }
@@ -374,6 +393,7 @@ impl EngineManager {
     /// Stops every run loop (runs stay resumable from `run.db`), shuts the driver pools
     /// down and releases `hub.lock`.
     pub async fn shutdown(&self) {
+        let _exclusive = self.admissions.lifecycle.write().await;
         let runs: Vec<RunRuntime> = self.runs.lock().await.drain().map(|(_, r)| r).collect();
         for runtime in runs {
             runtime.ctx.cancel.send_replace(true);

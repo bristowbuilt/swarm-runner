@@ -61,3 +61,129 @@ async fn newer_user_version_is_rejected_loudly() -> TestResult {
     }
     Ok(())
 }
+
+use serde_json::json;
+use swarm_core::ids::RunId;
+use swarm_store::execution::{Binding, ExecutionState};
+
+fn binding(key: &str, id: &str) -> crate::common::Res<Binding> {
+    Ok(Binding {
+        claim_key: key.into(),
+        run_id: RunId::parse(id)?,
+        identity: json!({"repo":"alpha"}),
+        policy: json!({"max_retries":3}),
+    })
+}
+
+#[tokio::test]
+async fn upgrade_reopen_and_rollback_execution() -> TestResult {
+    let (_dir, path, hub) = hub_store().await?;
+    drop(hub);
+    raw(&path)?.execute_batch("DROP TABLE execution_reservations;
+    DROP TABLE execution_events; DROP TABLE execution_claims; DROP TABLE execution_schema;
+    PRAGMA user_version=4;
+    INSERT INTO repos(id,name,path,default_base_branch,created_at) VALUES('alpha','A','/a','main','t');
+    INSERT INTO runs(id,repo_id,title,goal,rigour,state,base_branch,base_sha,run_branch,run_root_path,max_turns_per_worker,created_at,updated_at)
+    VALUES('old','alpha','Existing','goal','standard','planning','main','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','branch','/run',10,'t','t');")?;
+    let hub = HubStore::open(&path).await?;
+    let failed = binding("key", "aborted")?;
+    let result = hub
+        .execution_write(move |w| {
+            w.claim(&failed, &ExecutionState::default())?;
+            w.append(&failed, &json!("lost"))?;
+            w.claim(&failed, &ExecutionState::default())
+        })
+        .await;
+    assert!(matches!(result, Err(StoreError::ConstraintViolation(_))));
+    assert!(hub.execution_read(|r| r.by_key("key")).await?.is_none());
+    let b = binding("key", "new")?;
+    hub.execution_write(move |w| {
+        w.claim(&b, &ExecutionState::default())?;
+        w.update(&b, |s| {
+            s.source_offsets.insert("runtime".into(), 7);
+            s.projection = json!("running");
+            Ok(())
+        })?;
+        w.append(&b, &json!("start"))?;
+        w.append(&b, &json!("progress"))
+    })
+    .await?;
+    drop(hub);
+    for _ in 0..2 {
+        let hub = HubStore::open(&path).await?;
+        assert_eq!(
+            hub.get_run(&RunId::parse("old")?)
+                .await?
+                .ok_or("old run")?
+                .title,
+            "Existing"
+        );
+        let b = binding("key", "new")?;
+        let (s, page) = hub
+            .execution_read(move |r| Ok((r.checked(&b)?, r.replay(&b, 1, 1)?)))
+            .await?;
+        assert_eq!(s.source_offsets.get("runtime"), Some(&7));
+        assert_eq!(s.projection, "running");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, 2);
+        assert_eq!(page[0].event, "progress");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unique_claim_isolated_decisions_and_fences() -> TestResult {
+    let (_dir, path, hub) = hub_store().await?;
+    let other = HubStore::open(path).await?;
+    let a = binding("same", "first")?;
+    let b = binding("same", "second")?;
+    let (x, y) = tokio::join!(
+        hub.execution_write(move |w| w.claim(&a, &ExecutionState::default())),
+        other.execution_write(move |w| w.claim(&b, &ExecutionState::default()))
+    );
+    assert!(matches!(
+        (x, y),
+        (Ok(()), Err(StoreError::ConstraintViolation(_)))
+            | (Err(StoreError::ConstraintViolation(_)), Ok(()))
+    ));
+    let first = hub
+        .execution_read(|r| r.by_key("same"))
+        .await?
+        .ok_or("winner")?
+        .binding;
+    let second = binding("other", "third")?;
+    let (a, b) = (first.clone(), second.clone());
+    hub.execution_write(move |w| {
+        w.claim(&b, &ExecutionState::default())?;
+        for owner in [&a, &b] {
+            w.update(owner, |s| {
+                s.pending.insert("local".into(), json!(owner.run_id));
+                Ok(())
+            })?;
+        }
+        let old = w.reserve(&a, "slot", 0, 10)?;
+        assert!(w.reserve(&b, "slot", 9, 15).is_err());
+        let new = w.reserve(&b, "slot", 10, 20)?;
+        assert!(new.fence > old.fence);
+        assert!(w.release(&old).is_err());
+        w.revalidate(&new, 11)?;
+        w.release(&new)
+    })
+    .await?;
+    for mut owner in [first, second] {
+        hub.execution_read(move |r| {
+            assert_eq!(
+                r.checked(&owner)?.pending.get("local"),
+                Some(&json!(owner.run_id))
+            );
+            owner.policy = json!({});
+            assert!(matches!(
+                r.checked(&owner),
+                Err(StoreError::ConstraintViolation(_))
+            ));
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}

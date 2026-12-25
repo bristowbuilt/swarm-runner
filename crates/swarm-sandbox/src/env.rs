@@ -16,6 +16,16 @@ use swarm_core::config::EnvConfig;
 
 use crate::platform::user_home_dir;
 
+#[cfg(test)]
+mod isolation;
+
+fn reserved(name: &str) -> bool {
+    let key = name.trim().to_ascii_uppercase();
+    ["SWARM_EXECUTION_", "SWARM_PRIVATE_", "SWARM_RELAY_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 /// Which category of child subprocess is being launched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEnvKind {
@@ -250,7 +260,7 @@ where
     }
     for var in &cfg.passthrough {
         let name = var.trim();
-        if !name.is_empty() {
+        if !name.is_empty() && !reserved(name) {
             allow(name);
         }
     }
@@ -260,7 +270,9 @@ where
     #[cfg(not(windows))]
     sanitize_transient_temp_vars(&mut out);
     for (k, v) in extra_env {
-        out.insert(k.clone(), v.clone());
+        if !reserved(k) {
+            out.insert(k.clone(), v.clone());
+        }
     }
     #[cfg(windows)]
     if out.get("PATHEXT").is_none_or(String::is_empty) {
@@ -271,7 +283,7 @@ where
 
 /// Sorted variable names present in `env` (never values, which may hold secrets).
 pub fn env_var_names(env: &BTreeMap<String, String>) -> Vec<String> {
-    env.keys().cloned().collect()
+    env.keys().filter(|k| !reserved(k)).cloned().collect()
 }
 
 #[cfg(not(windows))]

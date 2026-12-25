@@ -24,6 +24,7 @@ fs4 = "0.13"
 tracing = "0.1"
 
 [dev-dependencies]
+rusqlite = { version = "0.34", features = ["bundled"] }
 tempfile = "3.19"
 
 [lints]

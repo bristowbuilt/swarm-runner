@@ -37,19 +37,28 @@ pub async fn run_hub_mcp_stdio(target: HubMcpTarget) -> Result<(), AppError> {
 pub async fn serve_hub_mcp<R, W>(
     target: &HubMcpTarget,
     reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<(), AppError>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    serve_hub_session(target, reader, writer, HubMcpTarget::execution_session()?).await
+}
+/// Serve a single fixed credential over an MCP stream. The Hub verifies each operation.
+pub async fn serve_hub_session<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    target: &HubMcpTarget,
+    reader: R,
+    mut writer: W,
+    session: Option<axum::http::HeaderMap>,
+) -> Result<(), AppError> {
     let mut lines = reader.lines();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle_hub_mcp_message(target, &msg).await,
+            Ok(msg) => handle_session(target, &msg, session.as_ref()).await,
             Err(err) => Some(rpc_error(
                 &Value::Null,
                 -32700,
@@ -66,6 +75,13 @@ where
 
 /// The reply to one JSON-RPC message (`None` for notifications).
 pub async fn handle_hub_mcp_message(target: &HubMcpTarget, msg: &Value) -> Option<Value> {
+    handle_session(target, msg, None).await
+}
+async fn handle_session(
+    target: &HubMcpTarget,
+    msg: &Value,
+    session: Option<&axum::http::HeaderMap>,
+) -> Option<Value> {
     let id = msg.get("id").filter(|id| !id.is_null())?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match msg
@@ -82,6 +98,10 @@ pub async fn handle_hub_mcp_message(target: &HubMcpTarget, msg: &Value) -> Optio
             "serverInfo": { "name": "swarm-runner-hub", "version": env!("CARGO_PKG_VERSION") },
         })),
         "ping" => Ok(json!({})),
+        "tools/list" | "tools/call" if session.is_some() => {
+            crate::execution::message(target, session?, msg["method"] == "tools/list", &params)
+                .await
+        }
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => Ok(call_tool(target, &params).await),
         other => Err(format!("method not found: {other}")),

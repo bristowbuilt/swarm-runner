@@ -310,7 +310,7 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             for (idx, sql) in steps.iter().enumerate().skip(applied) {
                 apply_step(conn, idx + 1, sql)?;
             }
-            Ok(())
+            migrate_execution(conn)
         }
         SchemaSpec::Exact { version, sql } => {
             let target = i64::try_from(version).unwrap_or(i64::MAX);
@@ -341,5 +341,39 @@ fn apply_step(conn: &mut Connection, version: usize, sql: &str) -> Result<(), St
     tx.execute_batch(sql).map_err(fail)?;
     tx.pragma_update(None, "user_version", version)
         .map_err(fail)?;
+    tx.commit().map_err(fail)
+}
+
+/// Independently version the additive execution extension. Existing Hub
+/// binaries can still open the same v4 repos and runs during a rolling upgrade.
+fn migrate_execution(conn: &mut Connection) -> Result<(), StoreError> {
+    let fail = |e: rusqlite::Error| StoreError::MigrationFailed(format!("execution schema: {e}"));
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(fail)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS execution_schema(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL
+    ) STRICT; INSERT OR IGNORE INTO execution_schema VALUES(1,0);",
+    )
+    .map_err(fail)?;
+    let version: i64 = tx
+        .query_row(
+            "SELECT version FROM execution_schema WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(fail)?;
+    match version {
+        0 => tx
+            .execute_batch(include_str!("execution/v1.sql"))
+            .map_err(fail)?,
+        1 => {}
+        _ => {
+            return Err(StoreError::MigrationFailed(format!(
+                "unsupported execution schema {version}"
+            )));
+        }
+    }
     tx.commit().map_err(fail)
 }

@@ -1,0 +1,261 @@
+//! Execution v1 wire contracts. Tool selection is out of band. Both Hub
+//! transports deserialize the same flat argument object for each tool.
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
+use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId};
+
+mod hooks;
+mod progress;
+pub use hooks::*;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Uuid(String);
+impl TryFrom<String> for Uuid {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let id = uuid::Uuid::parse_str(&value).map_err(|_err| "invalid UUID")?;
+        if value != id.hyphenated().to_string() {
+            return Err("expected canonical UUID");
+        }
+        Ok(Self(value))
+    }
+}
+impl Uuid {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct Cursor(u64);
+impl TryFrom<u64> for Cursor {
+    type Error = &'static str;
+    fn try_from(n: u64) -> Result<Self, Self::Error> {
+        i64::try_from(n).map_err(|_err| "cursor exceeds SQLite range")?;
+        Ok(Self(n))
+    }
+}
+impl Cursor {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct Limit(u8);
+impl TryFrom<u8> for Limit {
+    type Error = &'static str;
+    fn try_from(n: u8) -> Result<Self, Self::Error> {
+        if (1..=100).contains(&n) {
+            Ok(Self(n))
+        } else {
+            Err("limit outside 1..=100")
+        }
+    }
+}
+impl Limit {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum Action {
+    Retry,
+    Repair,
+    Reassign,
+    ExtraFixRound,
+    RevisePlan,
+}
+
+impl TryFrom<String> for Action {
+    type Error = &'static str;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        match raw.as_str() {
+            "retry" => Ok(Self::Retry),
+            "repair" => Ok(Self::Repair),
+            "reassign" => Ok(Self::Reassign),
+            "extra_fix_round" => Ok(Self::ExtraFixRound),
+            "revise_plan" => Ok(Self::RevisePlan),
+            _ => Err("unknown execution action"),
+        }
+    }
+}
+
+/// Opaque external identifiers and version labels, distinct from Git object IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Identifier(String);
+impl TryFrom<String> for Identifier {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !value.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        {
+            return Err("invalid execution identifier");
+        }
+        Ok(Self(value))
+    }
+}
+impl Identifier {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Immutable correlation fields, flattened into every request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct C {
+    pub workspace_id: Identifier,
+    pub repo_id: RepoId,
+    pub issue_uuid: Uuid,
+    pub brief_revision: Identifier,
+    pub base_sha: CommitSha,
+    pub attempt: NonZeroU32,
+    pub correlation_id: Identifier,
+    pub policy_version: Identifier,
+}
+
+/// Shared method and response association for both transports.
+pub trait Tool: Serialize + serde::de::DeserializeOwned {
+    const NAME: &'static str;
+    type Reply: Serialize + serde::de::DeserializeOwned;
+}
+
+macro_rules! request {
+    ($method:literal, $name:ident => $reply:ident { $($field:ident:$ty:ty),* $(,)? }) => {
+        #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            #[serde(flatten)]
+            pub context:C,
+            $(pub $field:$ty,)*
+        }
+        impl Tool for $name {
+            const NAME:&'static str=$method;
+            type Reply=$reply;
+        }
+    }
+}
+
+request!("admit_run_v1", AdmitRunRequest => AdmitRunReply {
+    title: String,
+    goal: String,
+});
+request!("execution_snapshot_v1", ExecutionSnapshotRequest => ExecutionSnapshotReply {
+    run_id: RunId,
+});
+request!("execution_events_v1", ExecutionEventsRequest => ExecutionEventsReply {
+    run_id: RunId,
+    after_cursor: Cursor,
+    limit: Limit,
+});
+request!("recover_run_v1", RecoverRunRequest => RecoverRunReply {
+    run_id: RunId,
+    request_id: Uuid,
+    decision_id: DecisionCardId,
+    action: Action,
+    revision: CommitSha,
+});
+request!("relay_decision_v1", RelayDecisionRequest => RelayDecisionReply {
+    run_id: RunId,
+    request_id: Uuid,
+    decision_id: DecisionCardId,
+    action: Action,
+    revision: CommitSha,
+    approved: bool,
+    decision_ref: Identifier,
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionState {
+    Admitting,
+    Planning,
+    Running,
+    Held,
+    Paused,
+    FinalVerification,
+    BlindCouncil,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pending {
+    pub decision_id: DecisionCardId,
+    pub action: Action,
+    pub revision: CommitSha,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedStatus {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub base_sha: CommitSha,
+    pub result_sha: CommitSha,
+    pub checks: Vec<NamedStatus>,
+    pub verdicts: Vec<NamedStatus>,
+    pub links: Vec<String>,
+    pub landed: bool,
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub cursor: Cursor,
+    pub event_id: Identifier,
+    pub run_id: RunId,
+    pub correlation_id: Identifier,
+    pub kind: Identifier,
+    pub state: ExecutionState,
+    pub actor: Identifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunReply {
+    pub run_id: RunId,
+    pub state: ExecutionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSnapshotReply {
+    pub run_id: RunId,
+    pub state: ExecutionState,
+    pub cursor: Cursor,
+    pub leases: Vec<String>,
+    pub decisions: Vec<Pending>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub receipt: Option<Receipt>,
+}
+
+pub type AdmitRunReply = RunReply;
+pub type RecoverRunReply = RunReply;
+pub type RelayDecisionReply = RunReply;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionEventsReply {
+    pub events: Vec<Event>,
+    pub next_cursor: Cursor,
+    pub gap: bool,
+}

@@ -302,7 +302,12 @@ impl RunCtx {
             return Ok(None);
         }
         let acted_on = verdict.await.unwrap_or(false);
-        Ok(acted_on.then(|| format!("turn-{row_id}")))
+        let step = format!("turn-{row_id}");
+        if acted_on && broken && self.stop_execution_failure(record, result).await {
+            self.report_turn_failure(spec, record, step, result);
+            return Ok(None);
+        }
+        Ok(acted_on.then_some(step))
     }
 }
 

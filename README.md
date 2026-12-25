@@ -444,3 +444,5 @@ never copied into the agent's workspace:
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE).
+
+See [Scoped Hub MCP](docs/execution-v1.md) for experimental session isolation and replay.

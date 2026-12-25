@@ -125,12 +125,18 @@ impl HubHttpClient {
         base_url: &str,
         hub_home: &Path,
     ) -> Result<Option<Self>, AppError> {
-        let mut client = Self::new(base_url)?;
+        let Some(mut client) = Self::connect_scoped(base_url, hub_home).await? else {
+            return Ok(None);
+        };
+        client.hub_home = Some(hub_home.to_path_buf());
+        Ok(Some(client.with_token(read_hub_token(hub_home)?)))
+    }
+
+    /// Match the Hub home without ever loading the owner bearer.
+    pub async fn connect_scoped(base_url: &str, hub_home: &Path) -> Result<Option<Self>, AppError> {
+        let client = Self::new(base_url)?;
         match client.probe_health(PROBE_TIMEOUT).await {
-            Ok(health) if same_hub_home(&health.hub_home, hub_home) => {
-                client.hub_home = Some(hub_home.to_path_buf());
-                Ok(Some(client.with_token(read_hub_token(hub_home)?)))
-            }
+            Ok(h) if same_hub_home(&h.hub_home, hub_home) => Ok(Some(client)),
             _ => Ok(None),
         }
     }
@@ -461,4 +467,27 @@ async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, AppEr
         Ok(body) => AppError::from_wire(&body.code, &body.error),
         Err(_) => AppError::Http(format!("{status}: {text}")),
     })
+}
+
+impl HubHttpClient {
+    pub(crate) async fn scoped<T: DeserializeOwned>(
+        &self,
+        headers: &axum::http::HeaderMap,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> Result<T, AppError> {
+        let url = format!("{}/api/execution/{name}", self.base);
+        let req = match args {
+            Some(body) => self.http.post(url).json(body),
+            None => self.http.get(url),
+        };
+        Ok(req
+            .headers(headers.clone())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
 }

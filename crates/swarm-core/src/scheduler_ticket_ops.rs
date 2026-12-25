@@ -34,6 +34,37 @@ pub(crate) fn handle_plan_submitted(
     tickets: Vec<Ticket>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Planning, "PlanSubmitted")?;
+    // A delegated revision can rearrange the draft, never extend its fence.
+    // An explicit subsequent owner plan approval supersedes that constraint.
+    if let Some(card) = snapshot.decisions.iter().rev().find(|card| {
+        card.kind == crate::gates::DecisionKind::PlanReview
+            && card.status == crate::gates::DecisionStatus::Approved
+    }) && card.resolution_choice.as_deref() == Some("revise_plan")
+        && card
+            .resolution_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("execution:"))
+    {
+        let Some(SchedulerAction::WakeCoordinatorKickoff { draft, .. }) =
+            card.reruns.first().map(|r| &r.action)
+        else {
+            return Err(CoreError::CorruptState(
+                "missing delegated plan draft".into(),
+            ));
+        };
+        let paths: std::collections::BTreeSet<_> =
+            draft.iter().flat_map(|t| &t.owned_paths).collect();
+        if tickets
+            .iter()
+            .flat_map(|t| &t.owned_paths)
+            .any(|path| !paths.contains(path))
+        {
+            return Err(snapshot.refuse(
+                "PlanSubmitted",
+                "a delegated revision cannot widen the draft's owned paths",
+            ));
+        }
+    }
     let dag = TicketDag::new(sanitize_new_tickets(snapshot, tickets))?;
     snapshot.tickets = dag.into_tickets();
     snapshot.set_stage(RunState::Running);

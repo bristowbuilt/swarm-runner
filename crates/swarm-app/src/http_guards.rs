@@ -37,9 +37,9 @@ pub(crate) fn caller_actor(headers: &HeaderMap) -> Result<Actor, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "owner" => Ok(Actor::Owner),
         "agent" => Ok(Actor::Agent),
-        _ => Err(AppError::InvalidInput(format!(
-            "unknown X-Swarm-Actor value '{raw}'; expected 'owner' or 'agent'"
-        ))),
+        _ => Err(AppError::InvalidInput(
+            "unknown X-Swarm-Actor value, expected owner or agent".to_owned(),
+        )),
     }
 }
 

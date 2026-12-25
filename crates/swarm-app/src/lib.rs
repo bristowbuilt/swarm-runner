@@ -10,6 +10,7 @@ pub mod desktop_support;
 mod doctor_ops;
 mod dto;
 mod error;
+mod execution;
 mod http;
 mod http_guards;
 mod hub_mcp;
@@ -28,7 +29,8 @@ pub use dto::*;
 pub use error::AppError;
 pub use http::{bind_loopback, build_router, serve_loopback};
 pub use hub_mcp::{
-    MCP_PROTOCOL_VERSION, handle_hub_mcp_message, run_hub_mcp_stdio, serve_hub_mcp, tool_list,
+    MCP_PROTOCOL_VERSION, handle_hub_mcp_message, run_hub_mcp_stdio, serve_hub_mcp,
+    serve_hub_session, tool_list,
 };
 pub use hub_target::HubMcpTarget;
 pub use service_facade::{AppService, warm_unsandboxed_sccache_daemon};
