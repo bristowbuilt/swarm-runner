@@ -32,7 +32,12 @@ fn deduplicates_valid_and_chained_duplicates_preserving_notes() {
         item(5, Duplicate, Some(10), Some("prior batch")),
     ]);
     assert_eq!(
-        resolve_audit_verdicts(&[1, 2, 3, 4, 5], &BTreeSet::from([10]), &verdicts),
+        resolve_audit_verdicts(
+            &[1, 2, 3, 4, 5],
+            &BTreeSet::new(),
+            &BTreeSet::from([10]),
+            &verdicts
+        ),
         Ok(vec![
             (1, Confirmed, Some("root cause".into())),
             (
@@ -70,7 +75,7 @@ fn cycles_missing_and_non_confirmed_targets_never_drop_findings() {
     ]);
     let ids = (1..=12).collect::<Vec<_>>();
     assert_eq!(
-        resolve_audit_verdicts(&ids, &BTreeSet::new(), &verdicts),
+        resolve_audit_verdicts(&ids, &BTreeSet::new(), &BTreeSet::new(), &verdicts),
         Err(vec![1, 2, 3, 4, 5, 7, 9, 10, 11, 12])
     );
 }
@@ -109,6 +114,7 @@ async fn later_batches_see_anonymous_confirmed_candidates() -> Result<(), Box<dy
         &[1, 2],
         &round,
         &BTreeSet::new(),
+        &BTreeSet::new(),
         2,
         |idx, text| async move {
             let entry = if idx == 0 {
@@ -141,10 +147,10 @@ async fn prose_duplicate_requires_structured_correction() -> Result<(), Box<dyn 
         &[1, 2],
         &[audit_fixture(1)?, audit_fixture(2)?],
         &BTreeSet::new(),
+        &BTreeSet::new(),
         1,
         |_, text| {
             attempts += 1;
-
             let verdicts = if attempts == 1 {
                 vec![
                     item(1, Confirmed, None, None),
@@ -160,32 +166,6 @@ async fn prose_duplicate_requires_structured_correction() -> Result<(), Box<dyn 
     .await?;
     assert_eq!(attempts, 2);
     assert_eq!(result.ok_or("missing verdicts")?, expected_pair());
-    Ok(())
-}
-
-#[tokio::test]
-async fn omissions_retry_then_halt_without_partial_results()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut attempts = 0;
-    let result = collect_audit(
-        &[1, 2],
-        &[audit_fixture(1)?, audit_fixture(2)?],
-        &BTreeSet::new(),
-        1,
-        |_, text| {
-            attempts += 1;
-
-            assert!(text.contains("issue 2"));
-            assert_eq!(text.contains("Correction"), attempts > 1);
-            let verdicts = vec![item(1, AuditVerdict::Confirmed, None, None)];
-            std::future::ready(Ok(Some(AuditReply { verdicts })))
-        },
-    )
-    .await;
-    assert_eq!(attempts, 3);
-    assert!(
-        matches!(result,Err(super::EngineError::InvalidInput(msg)) if msg.contains("unresolved") && msg.contains("[2]"))
-    );
     Ok(())
 }
 

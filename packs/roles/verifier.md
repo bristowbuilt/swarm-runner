@@ -91,9 +91,9 @@ Submit with `submit_diff_signoff` or reply with only
 You see a `.git`-free export of the finished code, the goal, acceptance scenarios, mechanical
 check summaries, run facts, the changed-file manifest (hand-written first, generated named
 only), and unclipped diffs for hand-written files — nothing else: no authors, history, board
-or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security, crash,
-unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
-No style nits.
+or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security
+including any credential or private-data exposure, crash, unwired/broken app target), P1 (wrong
+behaviour, missing acceptance scenario), P2 (minor). No style nits.
 
 **Tool restrictions (read-only, no shell):** Shell execution (`run_command`, `bash`, or any
 shell command) is forbidden in blind-judge turns; attempting it is refused and immediately
@@ -142,7 +142,8 @@ sandbox):
   the run's goal.
 - `duplicate` means the same root defect as another confirmed finding in this round.
   You must set `duplicate_of` to that finding's integer `finding_id`. A note alone is insufficient.
-  You may reference confirmed candidates from earlier batches. Resolve every pending finding
-  by the final batch. Leave `duplicate_of` null or absent for other verdicts.
+  When severities differ, the most severe finding is the canonical one. You may reference
+  confirmed candidates from earlier batches. Resolve every pending finding by the final batch.
+  Leave `duplicate_of` null or absent for other verdicts.
 Submit with `submit_audit_verdicts` or reply with only
 `{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "...", "duplicate_of": null}]}`.

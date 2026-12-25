@@ -10,8 +10,8 @@ use crate::ids::{CommitSha, MemberName};
 use crate::ports::{Fault, RunRootState};
 use crate::scheduler_controls::prepare_many_reruns;
 use crate::scheduler_council_cards::{
-    Escalation, bounce_without_environment_fault, incomplete_judge_drop_warning,
-    open_single_family_card, open_surviving_findings_card,
+    Escalation, bounce_without_environment_fault, confirmed_findings_note,
+    incomplete_judge_drop_warning, open_single_family_card, open_surviving_findings_card,
 };
 use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
@@ -186,16 +186,7 @@ pub(crate) fn apply_council_outcome(
         }
         CouncilOutcome::TriggerFixRound {
             confirmed_finding_ids,
-        } => {
-            if let Some(detail) = crate::council_oscillation::escalation_detail(snapshot, round) {
-                return open_surviving_findings_card(
-                    snapshot,
-                    &confirmed_finding_ids,
-                    Escalation::Oscillation(detail),
-                );
-            }
-            Ok(start_fix(round_id, confirmed_finding_ids))
-        }
+        } => Ok(start_fix(round_id, confirmed_finding_ids)),
         CouncilOutcome::Passed {
             degraded_single_family: true,
             ..
@@ -276,11 +267,7 @@ pub(crate) fn rerun_escalated_council(
         round.status == CouncilStatus::Escalated
             && matches!(
                 round.evaluate(),
-                CouncilOutcome::EscalateToOwner { .. }
-                    | CouncilOutcome::Passed {
-                        degraded_single_family: true,
-                        ..
-                    }
+                CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::Passed { .. }
             )
     });
     if !can_rejudge {
@@ -299,7 +286,7 @@ fn open_incomplete_coverage_card(
     let Some(round) = snapshot.council.as_ref() else {
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
-    let summary = round.coverage_summary();
+    let summary = round.coverage_summary() + &confirmed_findings_note(round);
     let expected_count = round.expected_judges.len();
     let round_id = round.id.clone();
     let head_sha = round.head_sha.clone();
@@ -402,13 +389,14 @@ pub(crate) fn handle_council_fix_merged(
         ));
     }
     let prev_head = round.head_sha.clone();
+    let fix_rounds_used = round.fix_round + 1;
     let prev_findings = confirmed_blocking_blind_summary(round);
     let head_sha = run_root.run_root_head.clone();
     let code_tree_oid = run_root.code_tree_oid.clone();
     apply_run_root_state(snapshot, run_root);
     snapshot.prev_council_head = Some(prev_head);
     snapshot.prev_council_findings = prev_findings;
-    snapshot.completed_council_fix_rounds += 1;
+    snapshot.completed_council_fix_rounds = fix_rounds_used;
     snapshot.council = None;
     snapshot.set_stage(RunState::FinalVerification);
     Ok(vec![SchedulerAction::RunFinalChecks {
@@ -421,7 +409,7 @@ pub(crate) fn handle_council_fix_merged(
 
 /// The council fix did not land. A speculative check that could not run is an environment
 /// fault (approving lands the same fix commit again); any other bounce retries with feedback
-/// up to `max_fix_rounds`, then escalates to the owner.
+/// while fix rounds remain, then ships leftover P1s or escalates to the owner.
 pub(crate) fn handle_council_fix_bounced(
     snapshot: &mut RunSnapshot,
     round_id: &str,

@@ -2,7 +2,7 @@
 use super::{active_round, describe, resolve_council_diff_base};
 use crate::context::RunCtx;
 use crate::council_audit_brief::{
-    blocking_confirmed_ids, format_trace_audit_brief, pending_audit_findings,
+    blocking_confirmed_ids, format_trace_audit_brief, p0_finding_ids, pending_audit_findings,
     trace_audit_avoid_families, trace_audit_batch_note,
 };
 use crate::error::EngineError;
@@ -85,6 +85,7 @@ pub(crate) fn validate_audit_item(item: &AuditItem) -> Result<(), EngineError> {
 
 pub(super) fn resolve_audit_verdicts(
     ids: &[u64],
+    p0_ids: &BTreeSet<u64>,
     confirmed: &BTreeSet<u64>,
     items: &BTreeMap<u64, AuditItem>,
 ) -> Result<Vec<Resolution>, Vec<u64>> {
@@ -98,11 +99,15 @@ pub(super) fn resolve_audit_verdicts(
         if item.duplicate_of.is_none() {
             resolved.push((id, item.verdict, item.note.clone()));
         } else if let Some(root) = canonical_duplicate_target(id, ids, confirmed, items) {
-            resolved.push((
-                id,
-                AuditVerdict::Duplicate,
-                Some(duplicate_note(root, item.note.as_deref())),
-            ));
+            if p0_ids.contains(&id) && !p0_ids.contains(&root) {
+                resolved.push((id, AuditVerdict::Confirmed, item.note.clone()));
+            } else {
+                resolved.push((
+                    id,
+                    AuditVerdict::Duplicate,
+                    Some(duplicate_note(root, item.note.as_deref())),
+                ));
+            }
         } else {
             unresolved.push(id);
         }
@@ -182,6 +187,7 @@ fn audit_prompt_findings(
 pub(super) async fn collect_audit<Fut>(
     ids: &[u64],
     round: &[CouncilFinding],
+    p0_ids: &BTreeSet<u64>,
     confirmed: &BTreeSet<u64>,
     batches: usize,
     mut submit: impl FnMut(usize, String) -> Fut,
@@ -207,7 +213,7 @@ where
                 items.entry(item.finding_id).or_insert(item);
             }
         }
-        match resolve_audit_verdicts(ids, confirmed, &items) {
+        match resolve_audit_verdicts(ids, p0_ids, confirmed, &items) {
             Ok(result) => return Ok(Some(result)),
             Err(missing) if attempt > batches => {
                 return Err(EngineError::InvalidInput(format!(
@@ -274,9 +280,11 @@ pub(crate) async fn audit(
     );
 
     let confirmed = blocking_confirmed_ids(&round);
+    let p0_ids = p0_finding_ids(&round);
     let result = collect_audit(
         finding_ids,
         &round.findings,
+        &p0_ids,
         &confirmed,
         batches.len(),
         |idx, text| {
@@ -356,4 +364,75 @@ fn numbered_duplicate_claims_follow_submitted_id() {
         };
         assert_eq!(validate_audit_item(&item).is_ok(), valid, "{note}");
     }
+}
+
+#[cfg(test)]
+fn test_item(id: u64, verdict: AuditVerdict, duplicate_of: Option<u64>) -> AuditItem {
+    AuditItem {
+        finding_id: id,
+        verdict,
+        note: None,
+        duplicate_of,
+    }
+}
+
+#[test]
+fn a_p0_stays_confirmed_when_its_duplicate_target_is_a_lesser_finding() {
+    use AuditVerdict::{Confirmed as C, Duplicate as Dup, FalsePositive as Fp};
+    let verdicts: BTreeMap<_, _> = [
+        test_item(1, C, None),
+        test_item(2, C, Some(1)),
+        test_item(3, Fp, Some(1)),
+        test_item(4, Dup, Some(2)),
+    ]
+    .into_iter()
+    .map(|i| (i.finding_id, i))
+    .collect();
+    let p0 = BTreeSet::from([2, 3, 4, 5]);
+    let res = resolve_audit_verdicts(&[1, 2, 3, 4], &p0, &BTreeSet::from([5]), &verdicts);
+    assert!(res.is_ok_and(|rows| rows.iter().all(|(_, v, _)| *v == C)));
+    let same = BTreeMap::from([(4, test_item(4, Dup, Some(5)))]);
+    let res = resolve_audit_verdicts(&[4], &p0, &BTreeSet::from([5]), &same);
+    assert!(res.is_ok_and(|rows| rows[0].1 == Dup));
+}
+
+#[tokio::test]
+async fn omissions_retry_then_halt_without_partial_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::council::FindingSeverity;
+    use swarm_core::types::ModelFamily;
+    let mk = |id| -> Result<CouncilFinding, Box<dyn std::error::Error>> {
+        Ok(CouncilFinding {
+            id,
+            judge_member: MemberName::parse("judge-secret")?,
+            judge_family: ModelFamily::Claude,
+            severity: FindingSeverity::P1,
+            file_path: "a.rs".into(),
+            summary: format!("issue {id}"),
+            auditor: None,
+            audit_verdict: None,
+            audit_note: None,
+        })
+    };
+    let mut attempts = 0;
+    let result = collect_audit(
+        &[1, 2],
+        &[mk(1)?, mk(2)?],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        1,
+        |_, text| {
+            attempts += 1;
+            assert!(text.contains("issue 2"));
+            assert_eq!(text.contains("Correction"), attempts > 1);
+            let verdicts = vec![test_item(1, AuditVerdict::Confirmed, None)];
+            std::future::ready(Ok(Some(AuditReply { verdicts })))
+        },
+    )
+    .await;
+    assert_eq!(attempts, 3);
+    assert!(
+        matches!(result, Err(EngineError::InvalidInput(msg)) if msg.contains("unresolved") && msg.contains("[2]"))
+    );
+    Ok(())
 }

@@ -10,7 +10,9 @@ use crate::config_validate::{
 };
 use crate::error::CoreError;
 use crate::ports::DriverKind;
-use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode, VerifierLens};
+use crate::types::{
+    BudgetConfig, MAX_COUNCIL_FIX_ROUNDS_LIMIT, Rigour, RoleId, SandboxMode, VerifierLens,
+};
 
 pub use crate::config_env::{EnvConfig, EnvConfigLayer};
 pub use crate::config_run_models::{ResolvedRunModels, RunModelSpec, RunModelsConfig};
@@ -275,7 +277,10 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     );
     set_opt(
         &mut target.budget.max_council_fix_rounds,
-        budget.max_council_fix_rounds,
+        // Clamped, not rejected: older owner configs may hold up to 10.
+        budget
+            .max_council_fix_rounds
+            .map(|rounds| rounds.min(MAX_COUNCIL_FIX_ROUNDS_LIMIT)),
     );
     set_opt(
         &mut target.budget.turn_timeout_minutes,

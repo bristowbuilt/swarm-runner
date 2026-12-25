@@ -69,7 +69,7 @@ async fn council_fix_mixed_timeout_and_compile_failure_bounces_back_to_fix_build
     );
     let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
     // Explicitly allow a 2nd fix attempt so this drill stays independent of Rigour::Standard's
-    // default `max_council_fix_rounds = 1`.
+    // default `max_council_fix_rounds`.
     let mut owner_cfg = std::fs::read_to_string(&cfg)?;
     owner_cfg.push_str("\n[budget]\nmax_council_fix_rounds = 2\n");
     std::fs::write(&cfg, owner_cfg)?;

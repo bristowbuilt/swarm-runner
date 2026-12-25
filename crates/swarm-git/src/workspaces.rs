@@ -202,8 +202,8 @@ impl RunWorkspaces {
     /// Stages and commits everything in the builder worktree `worktree_path` from the hub, via
     /// the trusted admin dir (agents keep `<worktree>/.git` and the index read-only). Author is
     /// `author_name <author_email>`, committer is `swarm-runner`; hooks and signing are off. A
-    /// merge left by [`Self::retarget_ticket_worktree`] is concluded as a merge commit. Fails
-    /// with [`GitError::InvalidRef`] when there is nothing to commit.
+    /// merge left by [`Self::retarget_ticket_worktree`] is concluded as a merge commit.
+    /// Nothing to commit (`git status` also reports line-ending-only rewrites) yields `HEAD`.
     pub async fn commit_worktree(
         &self,
         worktree_path: &Path,
@@ -224,10 +224,7 @@ impl RunWorkspaces {
             .status
             .success();
         if staged.status.success() && !merging {
-            return Err(GitError::InvalidRef(format!(
-                "nothing to commit in {}",
-                worktree_path.display()
-            )));
+            return wt.head().await;
         }
         let mut env: Vec<(&str, &str)> = vec![
             ("GIT_AUTHOR_NAME", author_name),

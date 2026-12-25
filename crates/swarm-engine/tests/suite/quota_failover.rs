@@ -315,7 +315,7 @@ async fn example_routes_kickoff_and_every_lens_with_and_without_pi() -> Res<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exhausted_auditor_rotates_next_round_and_duplicate_stall_escalates() -> Res<()> {
+async fn exhausted_auditor_rotates_next_round_and_p1_duplicates_complete() -> Res<()> {
     use swarm_core::council::AuditVerdict;
     let (h, run) = launch(ALL, true, Rigour::Formal, |req| {
         if blind(req) && req.driver == DriverKind::CodexCli {
@@ -359,9 +359,8 @@ async fn exhausted_auditor_rotates_next_round_and_duplicate_stall_escalates() ->
             s.state.is_terminal() || s.state == RunState::Paused
         })
         .await?;
-    let card = snap.pending_card().ok_or("no escalation")?;
-    assert!(card.body.contains("oscillation"), "{card:?}");
-    assert_eq!(snap.completed_council_fix_rounds, 2);
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.completed_council_fix_rounds, 3);
     let round = snap.council.ok_or("no round")?;
     assert!(
         round
@@ -379,7 +378,7 @@ async fn exhausted_auditor_rotates_next_round_and_duplicate_stall_escalates() ->
         .iter()
         .filter(|r| r.lens == Some(VerifierLens::TraceAudit))
         .collect();
-    assert_eq!(audits.len(), 4);
+    assert_eq!(audits.len(), 5);
     assert_eq!(audits[0].driver, DriverKind::ClaudeCli);
     assert!(
         audits[1..]

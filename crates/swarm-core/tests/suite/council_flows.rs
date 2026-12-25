@@ -123,7 +123,7 @@ fn multi_finding_trace_audit_starts_once_and_blocks_conflicted_auditors() -> R {
 #[test]
 fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate() -> R {
     let mut snap = snapshot(Rigour::Standard, &three_families(), &[])?;
-    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 1);
+    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 3);
     assert_eq!(Rigour::Formal.max_council_fix_rounds(), 3);
     snap.budget.max_council_fix_rounds = Some(3);
     let paths = ["src/a.rs", "src/b.rs", "src/c.rs"];
@@ -192,7 +192,7 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
     assert_eq!(round.expected_judges[0].0.as_str(), "judge-4-1");
     assert_eq!(round.expected_judges[2].0.as_str(), "judge-4-3");
 
-    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P0, "src/a.rs")])?;
     judge(&mut snap, 1, vec![])?;
     judge(&mut snap, 2, vec![])?;
     let escalated = audit(&mut snap, 1, "auditor-2", AuditVerdict::Confirmed)?;
@@ -304,7 +304,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     assert!(card.options.iter().any(|o| o == "Grant One More Fix Round"));
     assert!(card.options.iter().any(|o| o == "Re-run Judges"));
     assert!(card.options.iter().any(|o| o == "Waive Blind Council"));
-    // Every surviving-findings option (and rejection) is owner-only; Grant is capped at 10.
+    // Every surviving-findings option (and rejection) is owner-only; Grant is capped at 3.
     let res_ev = |status, choice: Option<&str>, actor: swarm_core::controls::Actor| {
         SchedulerEvent::DecisionResolved {
             card_id: card_id.clone(),
@@ -330,6 +330,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     let cap = swarm_core::types::MAX_COUNCIL_FIX_ROUNDS_LIMIT;
     let c = at_cap.council.as_mut().ok_or("no council")?;
     (c.fix_round, c.max_fix_rounds) = (cap, cap);
+    c.findings[0].severity = FindingSeverity::P0;
     let err = adv(
         &mut at_cap,
         res_ev(
@@ -340,7 +341,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     )
     .err()
     .ok_or("cap")?;
-    assert!(err.to_string().contains("maximum of 10"), "{err}");
+    assert!(err.to_string().contains("maximum of 3"), "{err}");
 
     // Branch A: Grant One More Fix Round raises max_council_fix_rounds and triggers StartCouncilFixRound.
     let mut fix_snap = snap.clone();

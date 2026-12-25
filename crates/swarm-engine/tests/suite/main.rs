@@ -7,6 +7,7 @@ mod common;
 mod controls_cards_drills;
 mod controls_drills;
 mod council;
+mod council_convergence;
 mod empty_reply;
 mod final_exceptions;
 mod halts;

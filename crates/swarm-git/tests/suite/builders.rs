@@ -1,7 +1,7 @@
 //! Hub-side builder commits through the trusted admin dir, and conflict retargeting.
 
 use swarm_git::MergePrep;
-use swarm_git::tree::read_file_at_commit;
+use swarm_git::tree::{is_clean_worktree, read_file_at_commit};
 
 use crate::common::{Fixture, TestResult, head, sh_git, tid, write};
 
@@ -35,18 +35,32 @@ async fn hub_commits_ignore_a_planted_git_pointer() -> TestResult {
     assert_eq!(author, "Builder One <b1@example.com>|swarm-runner");
     let body = read_file_at_commit(&fx.repo, sha.as_str(), "src/feature.rs").await?;
     assert_eq!(body.as_deref(), Some(b"feature\n".as_slice()));
-    assert!(
-        ws.commit_worktree(&wt, "B", "b@example.com", "again")
-            .await
-            .is_err(),
-        "nothing left to commit"
-    );
+    let again = ws
+        .commit_worktree(&wt, "B", "b@example.com", "again")
+        .await?;
+    assert_eq!(again, sha, "nothing left to commit");
     assert!(
         ws.commit_worktree(ws.run_root_path(), "B", "b@example.com", "x")
             .await
             .is_err(),
         "run-root is not a builder worktree"
     );
+    Ok(())
+}
+
+/// Git for Windows checks files out with CRLF by default; an agent rewriting one with LF
+/// leaves a file `git status` calls modified but `git add` finds unchanged.
+#[tokio::test]
+async fn a_line_ending_only_rewrite_commits_nothing() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    sh_git(&fx.repo, &["config", "core.autocrlf", "true"])?;
+    let ws = fx.run("run-crlf").await?;
+    let wt = ws.create_ticket_worktree(&tid("t1")?, &base, false).await?;
+    write(&wt, "src/lib.rs", "pub fn a() {}\n")?;
+    assert!(!is_clean_worktree(&wt).await?);
+    let sha = ws.commit_worktree(&wt, "B", "b@example.com", "x").await?;
+    assert_eq!(sha, base);
     Ok(())
 }
 

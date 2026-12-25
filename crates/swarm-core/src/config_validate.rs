@@ -5,7 +5,7 @@ use crate::config::{ConfigLayer, EffectiveConfig};
 use crate::config_env::{reject_repo_env, validate_env_layer};
 use crate::error::CoreError;
 use crate::paths::normalize_repo_path;
-use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, SandboxMode};
+use crate::types::SandboxMode;
 
 pub(crate) fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
     if layer
@@ -51,15 +51,6 @@ pub(crate) fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
         return Err(CoreError::InvalidConfig(
             "review.generated_patterns entries must not be blank".to_owned(),
         ));
-    }
-    if layer
-        .budget
-        .max_council_fix_rounds
-        .is_some_and(|rounds| rounds > MAX_COUNCIL_FIX_ROUNDS_LIMIT)
-    {
-        return Err(CoreError::InvalidConfig(format!(
-            "budget.max_council_fix_rounds must be <= {MAX_COUNCIL_FIX_ROUNDS_LIMIT}"
-        )));
     }
     Ok(())
 }

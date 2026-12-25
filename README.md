@@ -103,14 +103,18 @@ verification. It is alpha: the command line and Hub API may still change.
   share one corrective retry per judge batch. An accepted MCP submission counts even
   when the judge returns no text. A second failure opens a decision card.
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
-  verifier, which marks it `confirmed`, `duplicate`, `false_positive` or `out_of_scope` (pre-existing
-  on the baseline). Each duplicate requires a structured `duplicate_of` finding ID that resolves
-  to a confirmed finding in this round, including candidates shown from earlier batches.
-  Chains resolve to the canonical ID in the audit note. Missing or cyclic links, unconfirmed
-  targets and prose-only duplicate claims require correction. Historical `false_positive`
-  verdicts remain unchanged. Confirmed findings trigger up to 1 bounded council fix round at standard (3 at
-  formal), configurable by the owner in `~/.swarm-runner/config.toml` via
-  `budget.max_council_fix_rounds`. Findings that survive go to you as a decision card.
+  verifier, which marks it `confirmed`, `duplicate`, `false_positive` or `out_of_scope`
+  (pre-existing on the baseline). Each duplicate requires a structured `duplicate_of` finding ID
+  that resolves to a confirmed finding in this round, including candidates shown from earlier
+  batches. Chains resolve to the canonical ID in the audit note, and a P0 never collapses into a
+  lesser finding. Missing or cyclic links, unconfirmed targets and prose-only duplicate claims
+  require correction. Historical `false_positive` verdicts remain unchanged. Confirmed findings
+  trigger up to 3 council fix rounds per run (attempts that fail to land count). The owner can
+  lower that in `~/.swarm-runner/config.toml` via `budget.max_council_fix_rounds`, never raise it.
+  Each fixer sees what earlier rounds fixed, and must simplify or replace a file that failed
+  again. After the third round a run with only P1 findings left completes and lists them as known
+  issues (in the Hub and the PR body). A confirmed P0 still goes to you as a decision card, as
+  does anything left over under a lower limit.
 - **Decision cards.** When a run needs you (a `plan_review` escalation, spec dispute, budget
   cap, gate override, or findings that survived the council), it pauses with a decision card.
   Approve or reject it in the Hub or with `swarm-runner decisions`.
@@ -124,7 +128,7 @@ Batch Council and formal verification:
 | --- | --- | --- |
 | `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
 | `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
-| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates, consumer-aware cross-family `diff_review` on non-leaf tickets) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 1 fix round. |
+| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates, consumer-aware cross-family `diff_review` on non-leaf tickets) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 3 fix rounds. |
 | `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review` on every ticket, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
 ## Roles
@@ -267,7 +271,7 @@ model = "claude-sonnet-4-5"
 | `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review`, enforced by `plan_gate` so entries stay on a leaf ticket rather than split across parallel slices), `frozen_paths` (non-blank repo-relative paths enforced by `plan_gate` — no ticket's `owned_paths` may overlap them; also injected into `@coordinator` kickoff and `plan_review`), and `notes` (injected alongside them into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
-| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `1` at `standard`, `3` at `formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
+| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 3`, the default at `standard` and `formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
 | `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
