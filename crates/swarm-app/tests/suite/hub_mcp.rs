@@ -439,8 +439,14 @@ async fn compact_list_runs_and_run_snapshot_shrink_large_payloads() -> Res<()> {
         .ok_or("no run_id")?
         .to_owned();
     h.wait_state(&run, RunState::is_terminal).await?;
-
-    let full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
+    let mut full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
+    for _ in 0..40 {
+        if full_runs["runs"][0]["finished_at_utc"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        full_runs = call(&t, "list_runs", json!({ "repo_id": repo })).await?;
+    }
     let r_false = json!({ "repo_id": repo, "compact": false });
     assert_eq!(full_runs, call(&t, "list_runs", r_false).await?);
     let full_goal = full_runs["runs"][0]["goal"].as_str().unwrap_or_default();
