@@ -340,7 +340,7 @@ fn repo_swarm_toml_parses_and_merges_over_global_layer() -> R {
     assert_eq!(merged.extra_writable_caches, vec!["~/.cargo"]);
     assert_eq!(merged.budget.max_cost_usd, Some(12.5));
     assert_eq!(merged.budget.max_turns_per_worker, 40);
-    assert_eq!(merged.ratchet.max_file_lines, 500);
+    assert_eq!(merged.ratchet.max_file_lines, 800);
     assert!(merged.ratchet.exclude_dirs.iter().any(|d| d == "vendor"));
     assert!(merged.ratchet.exclude_dirs.iter().any(|d| d == "target"));
     let verifier = merged

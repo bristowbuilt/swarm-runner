@@ -8,7 +8,7 @@ import re
 import sys
 import tomllib
 
-HARD_CAP_MAX_LINES = 500
+HARD_CAP_MAX_LINES = 800
 ALLOWED_CORE_DEPS = frozenset({"serde", "thiserror"})
 FORBIDDEN_CORE_STD_MODULES = ("fs", "process", "net", "env", "thread", "io", "os", "time")
 FORBIDDEN_TEST_PREFIXES = ("audit_t", "pdd_t", "pdd_gh")

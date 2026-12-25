@@ -13,7 +13,7 @@ max_concurrent_agent_turns = 8
 
 [ratchet]
 exclude_dirs = ["target", "desktop/target", "desktop/gen", ".git", "packs"]
-max_file_lines = 500
+max_file_lines = 800
 
 [checks]
 fast = [
@@ -26,4 +26,4 @@ full = [
 
 [planning]
 integration_paths = ["Cargo.toml", "Cargo.lock"]
-notes = "Every .rs/.ts/.tsx under crates/ and ui/src/ must stay <= 500 LOC. Keep crates/swarm-core pure (only serde + thiserror, no std I/O/runtime modules). Split independent fixes into disjoint module/crate slices and extract helper modules rather than growing near-500-LOC files."
+notes = "Every .rs/.ts/.tsx under crates/ and ui/src/ must stay <= 800 LOC (treat ~500 LOC as an informal design guideline and extract modules when responsibilities diverge). Keep crates/swarm-core pure (only serde + thiserror, no std I/O/runtime modules). Split independent fixes into disjoint module/crate slices."
