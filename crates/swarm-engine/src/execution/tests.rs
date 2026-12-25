@@ -280,3 +280,23 @@ async fn progress_deduplicates_after_reopen() -> Result<(), Box<dyn std::error::
     assert_eq!(hub.read(&binding, &page).await?.events, Vec::<Event>::new());
     Ok(())
 }
+
+#[test]
+fn legacy_and_extended_wire() -> serde_json::Result<()> {
+    let mut admit = context();
+    admit["title"] = json!("Build");
+    admit["goal"] = json!("deliver");
+    request::<AdmitRunRequest>(&admit)?;
+    admit["predecessor_run_id"] = json!("prior");
+    admit["issue_requirements"] = json!({(REQUEST_ID): ["req"]});
+    roundtrip::<AdmitRunRequest>(&admit)?;
+    let mut view = snapshot();
+    view["receipt"] = receipt();
+    request::<Pending>(&view["decisions"][0])?;
+    request::<Receipt>(&view["receipt"])?;
+    roundtrip::<ExecutionSnapshotReply>(&view)?;
+    view["decisions"][0]["private_only"] = json!(false);
+    view["decisions"][0]["blocker_reason"] = json!("environment_fault");
+    view["receipt"]["unresolved_blockers"] = json!(["P1:1"]);
+    roundtrip::<ExecutionSnapshotReply>(&view)
+}

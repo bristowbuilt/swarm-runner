@@ -1,8 +1,9 @@
 //! Execution v1 wire contracts. Tool selection is out of band. Both Hub
 //! transports deserialize the same flat argument object for each tool.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId};
+use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId, TicketId};
 
 mod hooks;
 mod progress;
@@ -10,7 +11,7 @@ pub use hooks::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Uuid(String);
 impl TryFrom<String> for Uuid {
@@ -132,13 +133,13 @@ pub trait Tool: Serialize + serde::de::DeserializeOwned {
 }
 
 macro_rules! request {
-    ($method:literal, $name:ident => $reply:ident { $($field:ident:$ty:ty),* $(,)? }) => {
+    ($method:literal, $name:ident => $reply:ident { $($(#[$attr:meta])* $field:ident:$ty:ty),* $(,)? }) => {
         #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
             #[serde(flatten)]
             pub context:C,
-            $(pub $field:$ty,)*
+            $( $(#[$attr])* pub $field:$ty,)*
         }
         impl Tool for $name {
             const NAME:&'static str=$method;
@@ -150,6 +151,10 @@ macro_rules! request {
 request!("admit_run_v1", AdmitRunRequest => AdmitRunReply {
     title: String,
     goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    issue_requirements: BTreeMap<Uuid, Vec<String>>,
 });
 request!("execution_snapshot_v1", ExecutionSnapshotRequest => ExecutionSnapshotReply {
     run_id: RunId,
@@ -196,6 +201,23 @@ pub struct Pending {
     pub decision_id: DecisionCardId,
     pub action: Action,
     pub revision: CommitSha,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_reason: Option<String>,
+}
+
+impl Pending {
+    // Recovery requests carry only these three fields, including for legacy guards.
+    pub(crate) fn identity(&self) -> Self {
+        Self {
+            decision_id: self.decision_id.clone(),
+            action: self.action,
+            revision: self.revision.clone(),
+            private_only: None,
+            blocker_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +237,21 @@ pub struct Receipt {
     pub links: Vec<String>,
     pub landed: bool,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issue_evidence: Vec<IssueEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueEvidence {
+    pub issue_uuid: Uuid,
+    pub requirement_ids: Vec<String>,
+    pub ticket_ids: Vec<TicketId>,
+    pub merged_shas: Vec<CommitSha>,
+    pub checks: Vec<NamedStatus>,
+    pub covered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

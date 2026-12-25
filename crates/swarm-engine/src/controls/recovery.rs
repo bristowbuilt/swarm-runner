@@ -156,7 +156,7 @@ impl Bounds {
             .map(|r| (&r.step, &r.action))
             .collect::<Vec<_>>();
         Ok(json!({
-            "pending":p, "kind":card.kind, "tree":card.code_tree_oid,
+            "pending":p.identity(), "kind":card.kind, "tree":card.code_tree_oid,
             "gate":card.gate_id, "steps":steps, "owned_paths":scopes,
             "max_cost_usd":s.budget.max_cost_usd,
             "max_turns":s.budget.max_turns_per_worker, "models":s.models_override
