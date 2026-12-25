@@ -9,7 +9,9 @@ use swarm_core::council::{
     CouncilFinding, CouncilRound, CouncilStatus, confirmed_blocking_blind_summary,
 };
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
-use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
+use swarm_core::paths::{
+    normalize_repo_path, paths_overlap, verify_builder_paths, verify_protected_check_paths,
+};
 use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
 use swarm_core::spec::SpecState;
 use swarm_core::types::RoleId;
@@ -139,6 +141,8 @@ async fn fix_round(
         .map(|b| b.non_goals.clone())
         .unwrap_or_default();
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
+    turn.builder_preamble_only = true;
+    turn.has_locked_spec = !locked_spec_paths(&ctx.snap()).is_empty();
     turn.brief = format_fix_brief(&ctx.goal, &non_goals, &findings, bounce_feedback);
     let history = ctx.store.list_council_rounds().await?;
     turn.brief
@@ -266,7 +270,27 @@ fn format_fix_history(
     history
 }
 
-/// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
+fn verify_frozen_paths(changed: &[String], frozen: &[String]) -> Vec<String> {
+    let patterns: Vec<_> = frozen
+        .iter()
+        .filter_map(|raw| normalize_repo_path(raw).map(|path| (raw, path.to_ascii_lowercase())))
+        .collect();
+    let mut violations = Vec::new();
+    for file in changed {
+        let folded = file.to_ascii_lowercase();
+        if let Some((raw, _)) = patterns
+            .iter()
+            .find(|(_, pattern)| paths_overlap(&folded, pattern))
+        {
+            violations.push(format!(
+                "{file} overlaps [planning].frozen_paths entry '{raw}'"
+            ));
+        }
+    }
+    violations
+}
+
+/// Fence violations introduced by `from..head`, including frozen paths and locked spec hashes.
 async fn fix_violations(
     ctx: &RunCtx,
     from: &CommitSha,
@@ -285,6 +309,10 @@ async fn fix_violations(
     if let Err(errs) = verify_protected_check_paths(&changed, &ctx.protected_check_paths) {
         violations.extend(errs.iter().map(ToString::to_string));
     }
+    violations.extend(verify_frozen_paths(
+        &changed,
+        &ctx.config.planning.frozen_paths,
+    ));
     let hashes: BTreeMap<String, String> = hash_spec_files(repo, head.as_str(), &locked)
         .await?
         .into_iter()
@@ -304,7 +332,68 @@ mod tests {
     use swarm_core::ids::MemberName;
     use swarm_core::types::ModelFamily;
 
-    use super::format_fix_brief;
+    use super::{format_fix_brief, format_fix_history, verify_frozen_paths};
+
+    #[test]
+    fn frozen_paths_reject_exact_glob_and_ascii_case_variants() {
+        let frozen = ["src/API.rs".to_owned(), "./Frozen//**".to_owned()];
+        let changed = [
+            "src/API.rs",
+            "src/api.RS",
+            "frozen/sub/file.rs",
+            "src/free.rs",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            verify_frozen_paths(&changed, &frozen),
+            [
+                "src/API.rs overlaps [planning].frozen_paths entry 'src/API.rs'",
+                "src/api.RS overlaps [planning].frozen_paths entry 'src/API.rs'",
+                "frozen/sub/file.rs overlaps [planning].frozen_paths entry './Frozen//**'",
+            ]
+        );
+    }
+
+    #[test]
+    fn frozen_paths_allow_unrelated_files_and_similar_prefixes() {
+        let changed = ["frozen_v2/a", "src/api.rs.bak", "src/lib.rs"].map(str::to_owned);
+        let frozen = ["frozen/**".to_owned(), "src/api.rs".to_owned()];
+        assert_eq!(verify_frozen_paths(&changed, &frozen), Vec::<String>::new());
+        assert_eq!(verify_frozen_paths(&changed, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fix_prompt_pairs_builder_preamble_with_brief_and_locked_spec_hints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::prompts::{BUILDER_PROMPT, PromptInput, compose_prompt};
+
+        let brief = format_fix_brief("goal", &[], &[], None);
+        let (preamble, _) = BUILDER_PROMPT
+            .split_once("## Ticket Implementation")
+            .ok_or("missing builder marker")?;
+        let hints = [crate::prompt_slicing::JigPromptHint {
+            source: swarm_checks::JigSource::BuiltIn,
+            body: "#### Formal tests only\nFormal hint".to_owned(),
+        }];
+        for has_locked_spec in [false, true] {
+            let prompt = compose_prompt(&PromptInput {
+                role: super::RoleId::Builder,
+                lens: None,
+                coordinator_stage: None,
+                builder_preamble_only: true,
+                has_locked_spec,
+                rules: &[],
+                jig_hints: &hints,
+                brief: &brief,
+                contract: "submit",
+            })?;
+            assert!(prompt.starts_with(preamble));
+            assert!(!prompt.contains("## Ticket Implementation"));
+            assert!(prompt.contains(&format!("# Task\n\n{}", brief.trim())));
+            assert_eq!(prompt.contains("Formal hint"), has_locked_spec);
+        }
+        Ok(())
+    }
 
     #[test]
     fn fix_brief_asks_for_the_smallest_change_respects_fences_and_includes_audit_notes()
@@ -340,6 +429,31 @@ mod tests {
         assert!(bounced.contains("previous fix attempt did not land: clippy failed"));
         assert!(!bounced.contains("## Run goal"));
         assert!(!bounced.contains("## Non-goals"));
+        assert!(bounced.ends_with("Your previous fix attempt did not land: clippy failed\nAddress this failure in this attempt."));
+
+        let mut prior = super::CouncilRound::new(
+            "first".to_owned(),
+            super::CommitSha::parse(&"a".repeat(40))?,
+            swarm_core::ids::TreeOid::parse(&"b".repeat(40))?,
+            0,
+            3,
+            vec![(f.judge_member.clone(), f.judge_family.clone())],
+            true,
+        )?;
+        prior.status = super::CouncilStatus::Fixing;
+        prior.findings.push(f.clone());
+        let rounds = [prior];
+        assert_eq!(format_fix_history(&rounds, "first", &[&f]), "");
+        assert_eq!(
+            format_fix_history(&rounds, "second", &[&f]),
+            "\n\n## Defects earlier fix rounds already addressed\n\
+             Your fix must not bring any of these back.\n\n### Fix round 1\n\
+             - [P1] `src/screen_a.rs`: missing empty-state guard\n\n\
+             ## Failing again after a fix\n- `src/screen_a.rs`\n\
+             Patching did not hold here. Do not add another special case to the failing logic: \
+             remove it or replace it with a simpler approach that settles both the earlier \
+             defects and the current ones, while still meeting the run goal.\n"
+        );
         Ok(())
     }
 }
