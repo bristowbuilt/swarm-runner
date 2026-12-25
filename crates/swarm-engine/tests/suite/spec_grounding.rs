@@ -203,7 +203,7 @@ async fn stage2_rejects_frozen_overlap_and_fabricated_reference_files() -> Res<(
                 ));
             }
             assert!(
-                req.prompt.contains("frozen_paths"),
+                req.prompt.contains("[planning].frozen_paths entry"),
                 "expected frozen_paths rejection feedback in Stage 2 retry"
             );
             return Ok(ok_json(
@@ -432,6 +432,69 @@ async fn plan_review_card_approve_revise_and_cancel_work_and_skip_stage1() -> Re
         h.engine.wait_for_run(&run3, WAIT).await?,
         RunState::Cancelled
     );
+    h.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_base_reference_cannot_authorize_protected_check_ownership() -> Res<()> {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let handler = move |req: &TurnRequest| {
+        if req.role != RoleId::Coordinator {
+            return respond(req, &Script::default());
+        }
+        assert!(req.prompt.contains("`scripts/verify.sh`"));
+        if is_spec_brief_turn(req) {
+            return Ok(spec_brief_reply());
+        }
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            assert!(req.prompt.contains("protected [checks] path"));
+        }
+        Ok(ok_json(
+            "sess-plan",
+            &json!({"tickets": [{
+                "id": "t1", "title": "Edit check", "goal": "Update verification",
+                "owned_paths": ["scripts/verify.sh"], "reference_files": ["src/base.txt"],
+                "covers_requirements": ["R1"], "must_haves": ["m1", "m2"],
+                "acceptance_scenarios": ["s1", "s2", "s3"]
+            }]}),
+        ))
+    };
+    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    write(
+        &h.repo,
+        "scripts/verify.sh",
+        "#!/bin/sh\ntest -f src/base.txt\n",
+    )?;
+    write(
+        &h.repo,
+        ".swarm.toml",
+        "[project]\njigs = [\"sh\"]\n[checks]\nfast = [[\"sh\", \"scripts/verify.sh\"]]\n",
+    )?;
+    commit_all(&h.repo, "protect verification script")?;
+    let run = h
+        .engine
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "protected",
+                "tickets: t1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
+        .await?;
+    let card = wait_env_card(&h, &run).await?;
+    assert!(
+        card.body.contains("protected [checks] path"),
+        "{}",
+        card.body
+    );
+    assert!(card.body.contains("scripts/verify.sh"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(h.engine.snapshot(&run).await?.tickets.len(), 0);
     h.engine.shutdown().await;
     Ok(())
 }

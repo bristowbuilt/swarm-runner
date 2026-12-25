@@ -21,7 +21,7 @@ use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{MemberName, TicketId};
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
-    Actor, CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+    Actor, CoordinatorException, RunSnapshot, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketDag, TicketState};
@@ -102,7 +102,7 @@ async fn propose_valid_dag(
             BASIC_PLAN_EXAMPLE
         },
     );
-    let guidance = format_planning_guidance(&ctx.config.planning);
+    let guidance = format_planning_guidance(&ctx.config.planning, &ctx.protected_check_paths);
     let brief_section = format_spec_brief_section(snap.spec_brief.as_ref())?;
     let baseline_notes = format_known_baseline_failures(snap.known_baseline_failures());
     let mut problem = String::new();
@@ -111,16 +111,6 @@ async fn propose_valid_dag(
         brief.push_str(&guidance);
         brief.push_str(&brief_section);
         brief.push_str(&baseline_notes);
-        if enforce_brief {
-            brief.push_str(
-                "\nStage 2 requirements: cover every `RunSpecBrief.requirements` ID via \
-                 `covers_requirements`, supply `>= 3` concrete `acceptance_scenarios` and `>= 2` \
-                 `must_haves` per ticket, cite only real `reference_files` (or outputs owned by \
-                 upstream `depends_on` tickets), declare `wiring` contracts, keep \
-                 `[planning].integration_paths` on a final leaf ticket, and never overlap \
-                 `[planning].frozen_paths` or protected check paths.\n",
-            );
-        }
         if let Some((prev_tickets, feedback)) = revision {
             let _ = write!(
                 brief,
@@ -167,7 +157,7 @@ fn normalize_review_feedback(feedback: Option<&str>) -> String {
     feedback
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Revise the ticket DAG to satisfy all 6 plan_review criteria.")
+        .unwrap_or("Revise the ticket DAG to address the plan review findings.")
         .to_owned()
 }
 
@@ -426,25 +416,15 @@ pub(crate) async fn exception(
     if let CoordinatorException::ReviewRoundsExceeded { ticket_id, .. } = &exc {
         brief.push_str(&rejection_evidence(&snap, ticket_id));
     }
+    let (paths, contract) = crate::plan_gate::exception_guidance(
+        &ctx.config.planning,
+        &ctx.protected_check_paths,
+        snap.stage(),
+        matches!(exc, CoordinatorException::FenceExpansionRequested { .. }),
+    );
+    brief.push_str(&paths);
     spec.brief = brief;
-    let (actions, example) = match snap.stage() {
-        RunState::FinalVerification | RunState::BlindCouncil => (
-            "append_tickets | request_gate_override | escalate",
-            r#"{"action": "request_gate_override", "gate_id": "...", "reason": "..."}"#,
-        ),
-        _ => {
-            let ex = if matches!(exc, CoordinatorException::FenceExpansionRequested { .. }) {
-                r#"{"action": "expand_ticket_fence", "ticket_id": "t1", "add_paths": ["src/seam.rs"], "reason": "1-file compile seam"}"#
-            } else {
-                r#"{"action": "retry_ticket", "ticket_id": "t1"}"#
-            };
-            (
-                "expand_ticket_fence | retry_ticket | respec_ticket | cancel_ticket | append_tickets | escalate",
-                ex,
-            )
-        }
-    };
-    spec.contract = reply_contract(actions, example);
+    spec.contract = contract;
     let Some(decision) = ctx.run_turn_parsed::<ExceptionReply>(&spec).await? else {
         return Ok(());
     };

@@ -122,14 +122,7 @@ fn compose_stage1_brief(
     let mut brief = format!(
         "# Kickoff — Stage 1: Grounded Spec Brief\n\n\
          Run goal:\n{}\n{guidance}\n\
-         Base commit: `{base_sha}`\n\n\
-         Read the repository (read-only) and ground the run before proposing any tickets:\n\
-         - `requirements`: extract every numbered/bulleted goal requirement and UI section (`{{id, summary, source}}`).\n\
-         - `invariants`: lock relevant `.swarm/rules/*.md` and architectural invariants (`{{id, rule, source}}`).\n\
-         - `existing_patterns`: cite real repo-relative forward-slash paths that exist on `{base_sha}` \
-           and describe the convention/analog each anchors (`{{existing_path, pattern}}`). Never fabricate paths.\n\
-         - `non_goals`: list explicit out-of-scope boundaries.\n\
-         Do NOT propose tickets yet; submit the grounded spec brief first.\n",
+         Base commit: `{base_sha}`\n",
         goal.trim()
     );
     if !feedback.is_empty() {
@@ -193,7 +186,7 @@ pub(crate) async fn ground_spec_brief(
     );
     let run_root = ctx.workspaces.run_root_path().to_path_buf();
     let base_sha = ctx.base_sha.clone();
-    let guidance = format_planning_guidance(&ctx.config.planning);
+    let guidance = format_planning_guidance(&ctx.config.planning, &ctx.protected_check_paths);
     let mut spec = TurnSpec::new(
         MemberName::coordinator(),
         RoleId::Coordinator,

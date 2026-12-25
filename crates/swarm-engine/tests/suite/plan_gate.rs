@@ -58,11 +58,17 @@ fn setup_planning_repo(repo: &Path, home: &Path) -> Res<PathBuf> {
         repo,
         ".swarm.toml",
         "[project]\njigs = [\"sh\"]\n\n\
-         [planning]\n\
+         [checks]\nfast = [[\"sh\", \"scripts/verify.sh\"]]\n\
+         [planning]\nfrozen_paths = [\"legacy/**\"]\n\
          integration_paths = [\"src/app_shell.txt\", \"ios/project.yml\"]\n\
          notes = \"Assign AppShell and project.yml to the final seam ticket.\"\n",
     )?;
     write(repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(
+        repo,
+        "scripts/verify.sh",
+        "#!/bin/sh\ntest -f src/base.txt\n",
+    )?;
     write(repo, "src/base.txt", "base\n")?;
     commit_all(repo, "initial")?;
 
@@ -136,6 +142,16 @@ async fn run_plan_review_case(
     Ok((reqs, snap, owner_msgs))
 }
 
+fn reply_json(prompt: &str) -> serde_json::Value {
+    let value = prompt
+        .trim_end()
+        .lines()
+        .next_back()
+        .and_then(|line| serde_json::from_str(line).ok());
+    assert!(value.is_some(), "missing JSON reply contract");
+    value.unwrap_or_default()
+}
+
 fn assert_bounded_two_turn_review(
     reqs: &[swarm_core::ports::TurnRequest],
     snap: &swarm_core::scheduler::RunSnapshot,
@@ -150,13 +166,38 @@ fn assert_bounded_two_turn_review(
         3,
         "Stage 1 spec brief + initial plan + at most 1 bounded revision pass"
     );
-    assert!(coord_turns[0].prompt.contains("tool `submit_spec_brief`"));
-    assert!(coord_turns[1].prompt.contains("src/app_shell.txt"));
-    assert!(
-        coord_turns[1]
-            .prompt
-            .contains("Assign AppShell and project.yml to the final seam ticket.")
-    );
+    for turn in reqs
+        .iter()
+        .filter(|r| r.role == RoleId::Coordinator || r.lens == Some(VerifierLens::PlanReview))
+    {
+        for value in [
+            "`src/app_shell.txt`",
+            "`legacy/**`",
+            "`scripts/verify.sh`",
+            "Assign AppShell and project.yml to the final seam ticket.",
+        ] {
+            assert!(
+                turn.prompt.contains(value),
+                "missing {value} for {:?}",
+                turn.role
+            );
+        }
+    }
+    let grounding = &coord_turns[0].prompt;
+    assert_eq!(grounding.matches("MCP tool `submit_spec_brief`").count(), 1);
+    assert!(grounding.contains("16 KiB"));
+    let example = reply_json(grounding);
+    assert_eq!(example.as_object().map(serde_json::Map::len), Some(4));
+    for field in [
+        "requirements",
+        "invariants",
+        "existing_patterns",
+        "non_goals",
+    ] {
+        assert!(example[field].is_array());
+    }
+    assert!(!grounding.contains("Read the repository (read-only) and ground"));
+    assert!(!coord_turns[1].prompt.contains("Stage 2 requirements:"));
     assert!(coord_turns[1].prompt.contains("Locked Run Spec Brief"));
     assert!(coord_turns[2].prompt.contains(FIRST_REVISE_FEEDBACK));
 
@@ -175,9 +216,16 @@ fn assert_bounded_two_turn_review(
             "plan_review routed to a distinct model family from @coordinator"
         );
         assert!(review.sandbox.read_only);
-        assert!(review.prompt.contains("bullet-by-bullet traceability"));
+        assert!(!review.prompt.contains("against all 6 criteria"));
+        assert!(review.prompt.contains("MCP tool `submit_plan_review`"));
+        let schema = reply_json(&review.prompt);
+        assert_eq!(
+            schema["properties"]["verdict"]["enum"],
+            serde_json::json!(["approve", "revise"])
+        );
+        assert!(!review.prompt.contains(r#""verdict": "approve""#));
         assert!(review.prompt.contains("UI section"));
-        assert!(review.prompt.contains(".swarm/rules/*.md"));
+        assert!(review.prompt.contains("Trace the highest-risk boundary"));
         assert!(review.prompt.contains("acceptance_scenarios"));
         assert!(review.prompt.contains("Locked Run Spec Brief"));
     }

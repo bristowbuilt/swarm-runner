@@ -77,3 +77,55 @@ fn rejection_evidence_quotes_only_the_reason_the_ticket_came_back() -> R {
     assert!(!passed.contains("Last rejection"), "{passed}");
     Ok(())
 }
+
+#[test]
+fn exception_guidance_lists_immutable_paths_and_state_specific_replies() -> R {
+    use crate::plan_gate::exception_guidance;
+    use crate::prompts::ExceptionReply;
+    use swarm_core::config::PlanningConfig;
+    use swarm_core::scheduler::RunState;
+
+    let planning = PlanningConfig {
+        frozen_paths: vec!["legacy/**".into()],
+        ..PlanningConfig::default()
+    };
+    for (state, fence, action) in [
+        (RunState::Running, false, "retry_ticket"),
+        (RunState::Running, true, "expand_ticket_fence"),
+        (RunState::FinalVerification, false, "request_gate_override"),
+        (RunState::BlindCouncil, false, "request_gate_override"),
+    ] {
+        let (brief, contract) =
+            exception_guidance(&planning, &["scripts/check.sh".into()], state, fence);
+        assert!(brief.contains("`legacy/**`"));
+        assert!(brief.contains("`scripts/check.sh`"));
+        assert_eq!(
+            contract.contains("request_gate_override"),
+            state != RunState::Running
+        );
+        for gate in [
+            "full_check_on_head",
+            "locked_spec_tests",
+            "project_check:<id>",
+            "blind_council_passed",
+        ] {
+            assert!(contract.contains(gate), "missing {gate}");
+        }
+        let mut examples = contract.lines().filter(|line| line.starts_with('{'));
+        let first = examples.next().ok_or("missing action example")?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(first)?["action"],
+            action
+        );
+        serde_json::from_str::<ExceptionReply>(first)?;
+        let append = examples.next().ok_or("missing append example")?;
+        let ExceptionReply::AppendTickets { tickets } = serde_json::from_str(append)? else {
+            return Err("expected append_tickets".into());
+        };
+        let ticket = tickets.first().ok_or("missing ticket")?;
+        assert_eq!(ticket.owned_paths, ["src/export.rs", "tests/export.rs"]);
+        assert!((3..=6).contains(&ticket.acceptance_scenarios.len()));
+        assert!(append.contains("\"depends_on\""));
+    }
+    Ok(())
+}
