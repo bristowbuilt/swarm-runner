@@ -1,4 +1,6 @@
+use crate::prompt_slicing::{CoordinatorStage, JigPromptHint, slice_role_prompt};
 use serde_json::json;
+use swarm_checks::{JigRegistry, JigSource};
 
 use super::{
     AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReviewReply,
@@ -59,21 +61,25 @@ fn errors_say_whether_json_was_missing_or_off_contract() {
 }
 
 #[test]
-fn prompt_has_each_part_once() {
+fn prompt_has_each_part_once() -> R {
     let rules = vec![("rules/style.md".to_owned(), "Rule-q7.".to_owned())];
-    let hints = vec!["Hint-q7.".to_owned(), "  ".to_owned()];
+    let hints = ["Hint-q7.", "  "].map(|s| hint(JigSource::BuiltIn, s));
     let prompt = compose_prompt(&PromptInput {
         role: RoleId::Verifier,
+        coordinator_stage: None,
+        builder_preamble_only: false,
+        has_locked_spec: false,
         lens: Some(VerifierLens::DiffReview),
         rules: &rules,
         jig_hints: &hints,
         brief: "Brief-q7.",
         contract: "Contract-q7.",
-    });
+    })?;
     let lens = "acting through the `diff_review` lens";
     for part in [lens, "Rule-q7.", "Hint-q7.", "Brief-q7.", "Contract-q7."] {
         assert_eq!(prompt.matches(part).count(), 1, "{part}");
     }
+    Ok(())
 }
 
 #[test]
@@ -234,5 +240,250 @@ fn build_and_spec_replies_default_and_parse_scenario_tests() -> R {
         )
         .is_err()
     );
+    Ok(())
+}
+
+fn hint(source: JigSource, body: &str) -> JigPromptHint {
+    JigPromptHint {
+        source,
+        body: body.to_owned(),
+    }
+}
+
+fn input(role: RoleId) -> PromptInput<'static> {
+    PromptInput {
+        role,
+        lens: None,
+        coordinator_stage: None,
+        builder_preamble_only: false,
+        has_locked_spec: false,
+        rules: &[],
+        jig_hints: &[],
+        brief: "task",
+        contract: "contract",
+    }
+}
+
+#[test]
+fn embedded_appendix_and_preserved_jigs_match_snapshots() -> R {
+    // FNV-1a snapshots include whitespace and final newlines.
+    let fingerprint = |s: &str| {
+        s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    for (role, expected) in [
+        (RoleId::Coordinator, 0x93d2_3191_b6ec_0d85),
+        (RoleId::Builder, 0x3e0f_9ed4_58ff_ac9f),
+        (RoleId::SpecAuthor, 0x9e87_f782_2d22_2fe6),
+        (RoleId::Verifier, 0xb6de_bb1d_1ca8_4fba),
+    ] {
+        assert_eq!(fingerprint(super::role_prompt(role)), expected, "{role:?}");
+    }
+    for (id, expected) in [
+        ("go", 0x1bf8_b2c4_15cd_3948),
+        ("rust", 0xeabc_e15c_bbc1_007c),
+        ("python", 0xba38_e7ac_340f_de23),
+        ("swift", 0x1463_1ced_2f05_0c09),
+        ("typescript", 0xfdab_d2e4_4a9c_63b6),
+        ("openapi", 0x3771_021e_4a44_c589),
+        ("sql-migrations", 0x6829_9057_84aa_4f57),
+    ] {
+        let body = JigRegistry::builtin(id)
+            .and_then(|j| j.prompt_hints)
+            .ok_or("missing hints")?;
+        assert_eq!(fingerprint(&body), expected, "{id}");
+    }
+    Ok(())
+}
+
+#[test]
+fn active_sections_are_exact_and_isolated() -> R {
+    let mut coordinator = input(RoleId::Coordinator);
+    assert!(compose_prompt(&coordinator).is_err());
+    for (stage, heading) in [
+        (
+            CoordinatorStage::Grounding,
+            "## Stage 1 (Grounding & Architecture)",
+        ),
+        (
+            CoordinatorStage::Planning,
+            "## Stage 2 (Ticket Decomposition)",
+        ),
+        (CoordinatorStage::Exception, "## Runtime Exceptions"),
+    ] {
+        coordinator.coordinator_stage = Some(stage);
+        verify_section(coordinator, heading)?;
+    }
+    let mut verifier = input(RoleId::Verifier);
+    assert!(compose_prompt(&verifier).is_err());
+    for (lens, heading) in [
+        (VerifierLens::PlanReview, "## Plan Review"),
+        (VerifierLens::SpecReview, "## Spec Review"),
+        (VerifierLens::DiffReview, "## Diff Review"),
+        (VerifierLens::BlindJudge, "## Blind Judge"),
+        (VerifierLens::TraceAudit, "## Trace Audit"),
+    ] {
+        verifier.lens = Some(lens);
+        verify_section(verifier, heading)?;
+    }
+    for role in [RoleId::Builder, RoleId::SpecAuthor] {
+        let turn = input(role);
+        assert!(compose_prompt(&turn)?.starts_with(super::role_prompt(role)));
+    }
+    let mut builder = input(RoleId::Builder);
+    builder.builder_preamble_only = true;
+    let prompt = compose_prompt(&builder)?;
+    assert!(prompt.contains("wire schemas"));
+    assert!(!prompt.contains("## Ticket Implementation"));
+    assert!(slice_role_prompt("## Ticket Implementation extra", &builder).is_err());
+    assert!(
+        slice_role_prompt(
+            "## Ticket Implementation\n## Ticket Implementation",
+            &builder
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn verify_section(turn: PromptInput<'_>, heading: &str) -> R {
+    let body = super::role_prompt(turn.role);
+    let rules = [("a".to_owned(), heading.to_owned())];
+    let hints = [hint(JigSource::BuiltIn, heading)];
+    let prompt = compose_prompt(&PromptInput {
+        rules: &rules,
+        jig_hints: &hints,
+        brief: heading,
+        ..turn
+    })?;
+    let (role, rest) = prompt
+        .split_once("# Project rules")
+        .ok_or("rules missing")?;
+    assert!(role.starts_with(body.split_once("## ").ok_or("missing heading")?.0));
+    assert_eq!(rest.matches(heading).count(), 3);
+    assert_eq!(
+        role.lines()
+            .filter(|s| s.starts_with("## "))
+            .collect::<Vec<_>>(),
+        [heading]
+    );
+    let section = body
+        .split_once(heading)
+        .ok_or("missing section")?
+        .1
+        .split("\n## ")
+        .next()
+        .ok_or("empty")?;
+    assert!(role.contains(section.trim()));
+    if let Some(lens) = turn.lens {
+        assert_eq!(
+            role.matches(&format!("acting through the `{}` lens", lens.as_str()))
+                .count(),
+            1
+        );
+    }
+    for marker in body.lines().filter(|s| s.starts_with("## ")) {
+        for replacement in [
+            format!(" {marker}"),
+            format!("{marker} extra"),
+            format!("{marker}\n{marker}"),
+        ] {
+            assert!(slice_role_prompt(&body.replace(marker, &replacement), &turn).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn jig_sections_follow_source_role_and_lock_state() -> R {
+    let hints = [
+        hint(JigSource::BuiltIn, "builtin"),
+        hint(JigSource::RepoBaseCommit, "private"),
+        hint(
+            JigSource::BuiltIn,
+            concat!(
+                "common\n#### Checks only\ncheck-content\n#### Other\n#### Build only suffix\n",
+                "#### Build only\nbuild-content\n#### Formal tests only\nformal-content"
+            ),
+        ),
+    ];
+    for (role, lens, locked, checks, build, formal) in [
+        (RoleId::Coordinator, None, false, false, false, false),
+        (
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            RoleId::Verifier,
+            Some(VerifierLens::DiffReview),
+            false,
+            false,
+            false,
+            false,
+        ),
+        (RoleId::SpecAuthor, None, false, true, false, true),
+        (RoleId::Builder, None, false, true, true, false),
+        (RoleId::Builder, None, true, true, true, true),
+    ] {
+        let turn = PromptInput {
+            lens,
+            has_locked_spec: locked,
+            jig_hints: &hints,
+            coordinator_stage: Some(CoordinatorStage::Planning),
+            ..input(role)
+        };
+        let prompt = compose_prompt(&turn)?;
+        let (_, tail) = prompt
+            .split_once("# Toolchain hints")
+            .ok_or("missing hints")?;
+        assert!(tail.contains("builtin") && tail.contains("common"));
+        assert_eq!(
+            tail.contains("private"),
+            lens != Some(VerifierLens::BlindJudge)
+        );
+        for text in ["check-content", "#### Other", "#### Build only suffix"] {
+            assert_eq!(tail.contains(text), checks);
+        }
+        assert_eq!(tail.contains("build-content"), build);
+        assert_eq!(tail.contains("formal-content"), formal);
+    }
+    let empty = [
+        hint(JigSource::RepoBaseCommit, "private"),
+        hint(JigSource::BuiltIn, "  \n#### Checks only\nchecks"),
+    ];
+    let blind = PromptInput {
+        lens: Some(VerifierLens::BlindJudge),
+        jig_hints: &empty,
+        ..input(RoleId::Verifier)
+    };
+    assert!(!compose_prompt(&blind)?.contains("# Toolchain hints"));
+    Ok(())
+}
+
+#[test]
+fn canonical_reply_contract_is_unique() -> R {
+    let contract = super::reply_contract(SUBMIT_SPEC_BRIEF, "{}");
+    let turn = PromptInput {
+        contract: &contract,
+        coordinator_stage: Some(CoordinatorStage::Grounding),
+        ..input(RoleId::Coordinator)
+    };
+    let prompt = compose_prompt(&turn)?;
+    assert_eq!(prompt.matches("MCP tool `submit_spec_brief`").count(), 1);
+    assert_eq!(prompt.matches("# Reply").count(), 1);
+    assert!(prompt.trim_end().ends_with(&contract));
+    for role in [
+        RoleId::Coordinator,
+        RoleId::Builder,
+        RoleId::SpecAuthor,
+        RoleId::Verifier,
+    ] {
+        assert!(!super::role_prompt(role).contains("submit_"));
+    }
     Ok(())
 }

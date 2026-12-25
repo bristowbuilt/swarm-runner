@@ -245,7 +245,7 @@ pub(crate) async fn audit(
         .iter()
         .filter(|f| finding_ids.contains(&f.id))
         .collect();
-    let (diff_from, _scoped) = resolve_council_diff_base(
+    let (diff_from, scoped) = resolve_council_diff_base(
         ctx.repo_path(),
         &ctx.base_sha,
         Some(&round),
@@ -293,7 +293,9 @@ pub(crate) async fn audit(
             turn.brief = format_trace_audit_brief(
                 &ctx.goal,
                 &snap,
+                ctx.base_sha.as_str(),
                 diff_from.as_str(),
+                scoped,
                 round.head_sha.as_str(),
                 &manifest,
                 &batch_note,

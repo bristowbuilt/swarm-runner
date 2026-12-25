@@ -13,7 +13,7 @@ use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{SpecRecord, SpecState};
-use swarm_core::ticket::{Ticket, TicketState, compose_ticket_prompt};
+use swarm_core::ticket::{Ticket, TicketState};
 use swarm_core::types::{Rigour, RoleId, VerifierLens};
 
 use swarm_git::tree::{changed_files_between, compute_code_tree_oid, hash_spec_files};
@@ -60,20 +60,18 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
         .or_else(|| ticket.base_sha.clone());
     let worktree = ctx.ticket_worktree(ticket_id, start.as_ref()).await?;
     let member = builder_name(ticket_id)?;
-    let mut brief = compose_ticket_prompt(&ticket, &snap.tickets);
-    if let Some(spec) = &locked {
-        let _ = write!(
-            brief,
-            "\n## Locked spec tests (make them pass; never edit them)\n- {}\n",
-            spec.test_paths.join("\n- ")
-        );
-    }
+    let mut brief = review_contract::compose_ticket_contract_prompt(&snap, &ticket);
     let enforce_scenarios = matches!(snap.rigour, Rigour::Standard | Rigour::Formal)
         && !ticket.acceptance_scenarios.is_empty();
     let step = SchedulerAction::DispatchBuilder {
         ticket_id: ticket_id.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
+    apply_locked_tests(
+        &mut turn,
+        &mut brief,
+        locked.as_ref().map(|s| s.test_paths.as_slice()),
+    );
     if let Some(spec) = &locked {
         turn.avoid_family = ctx.member_family(&spec.author).await?;
     }
@@ -146,6 +144,17 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
     };
     ctx.send(SchedulerEvent::CoordinatorExceptionRaised(exception));
     Ok(())
+}
+
+fn apply_locked_tests(turn: &mut TurnSpec, brief: &mut String, locked: Option<&[String]>) {
+    turn.has_locked_spec = locked.is_some();
+    if let Some(paths) = locked {
+        let _ = write!(
+            brief,
+            "\n## Locked spec tests (make them pass; never edit them)\n- {}\n",
+            paths.join("\n- ")
+        );
+    }
 }
 
 fn append_build_feedback(brief: &mut String, violations: &[String], scenario_errors: &[String]) {

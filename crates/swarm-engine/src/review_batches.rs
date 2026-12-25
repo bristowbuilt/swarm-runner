@@ -67,9 +67,12 @@ pub(crate) fn stateless_blind_batch_note(idx: usize, total: usize) -> String {
     };
     format!(
         "\nNOTE (stateless {scope}): Each diff batch runs in a fresh, isolated review \
-         context with no conversation memory of earlier batches. Report findings and \
+         context with no conversation memory of earlier batches. This batch scope overrides \
+         blanket checks of all scenarios and files. A defect in an unchanged file caused by \
+         an assigned change counts. Report it against the assigned file in `file_path`. \
+         Report findings and \
          `reviewed_files` ONLY for the files shown in this batch (you may still read any \
-         file in the export directory on disk to check cross-file callers).\n"
+         file in the export directory on disk to check cross-file callers). Shell execution is forbidden.\n"
     )
 }
 
@@ -379,5 +382,11 @@ mod tests {
             "{partial}"
         );
         assert!(partial.contains("export directory on disk"), "{partial}");
+        for note in [multi, partial] {
+            assert!(note.contains("batch scope overrides blanket checks"));
+            assert!(note.contains("unchanged file caused by an assigned change counts"));
+            assert!(note.contains("Report it against the assigned file in `file_path`"));
+            assert!(note.contains("Shell execution is forbidden"));
+        }
     }
 }

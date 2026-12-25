@@ -13,7 +13,6 @@ use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
-use swarm_core::ticket::compose_ticket_prompt;
 use swarm_core::types::{Rigour, RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
@@ -23,6 +22,7 @@ use crate::prompts::{
     SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, reply_contract,
 };
 use crate::review_batches::run_verifier_batches;
+use crate::review_contract::compose_ticket_contract_prompt;
 use crate::review_input::ReviewPacket;
 use crate::scenario_check::verify_ticket_scenario_tests;
 use crate::supervisor::TurnSpec;
@@ -53,7 +53,7 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
     let step = SchedulerAction::DispatchSpecAuthor {
         ticket_id: ticket_id.clone(),
     };
-    let base_brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    let base_brief = compose_ticket_contract_prompt(&snap, &ticket);
     let contract_example = if ticket.acceptance_scenarios.is_empty() {
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#
     } else {
@@ -302,7 +302,7 @@ pub(crate) async fn review(
     turn.lens = Some(VerifierLens::SpecReview);
     turn.ticket_id = Some(ticket_id.clone());
     turn.avoid_family = ctx.member_family(&spec.author).await?;
-    let mut brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    let mut brief = compose_ticket_contract_prompt(&snap, &ticket);
     let _ = write!(
         brief,
         "\n## Spec under review (commit {commit})\nTest files:\n- {}\nNon-goals:\n- {}\n",

@@ -1,5 +1,6 @@
 ### TypeScript
-- The checks: the repository's format, lint, typecheck and test commands, for the changed code.
-- No `any`, `eslint-disable` or `@ts-ignore` without a recorded reason.
-- PDD layer 1: seeded `fast-check` property invariants.
-- PDD layer 3: Playwright visual QA in real Chromium when UI is touched (`Stryker` only with `[project] mutation_testing = true`).
+- Document each `any`, `eslint-disable` and `@ts-ignore`. Verify runtime data matches declared types.
+
+#### Checks only
+- Use repository scripts for formatting, lint, type checks, tests and builds where configured.
+- Where configured, use seeded `fast-check` for relevant invariants and Playwright in Chromium for changed UI. Use Stryker only when `mutation_testing = true`.

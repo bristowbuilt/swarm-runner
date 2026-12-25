@@ -20,6 +20,7 @@ const OVERRIDE_REASON_BYTES: usize = 500;
 /// (strictly blind: never member, model, or provider/family names).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct JudgeBriefFacts {
+    pub frozen_paths: Vec<String>,
     pub baseline_failures: Vec<String>,
     pub family_rule_overrides: usize,
     pub reduced_council: Option<(usize, usize)>,
@@ -53,9 +54,7 @@ pub(crate) fn extract_run_facts(
         baseline_failures,
         family_rule_overrides,
         reduced_council,
-        wiring_audit: None,
-        scoped_reverification: false,
-        prior_confirmed_findings: Vec::new(),
+        ..JudgeBriefFacts::default()
     }
 }
 
@@ -106,6 +105,9 @@ pub(crate) fn compose_blind_judge_brief(
 ) -> String {
     let snap = ctx.snap();
     let mut facts = extract_run_facts(&snap, snap.council.as_ref());
+    facts
+        .frozen_paths
+        .clone_from(&ctx.config.planning.frozen_paths);
     facts.wiring_audit = wiring_audit.map(ToOwned::to_owned);
     if scoped_reverification {
         facts.scoped_reverification = true;
@@ -147,6 +149,37 @@ pub(crate) fn render_anonymized_acceptance_scenarios(snap: &RunSnapshot) -> Opti
     Some(out)
 }
 
+fn append_constraints<'a>(out: &mut String, heading: &str, items: impl Iterator<Item = &'a str>) {
+    let mut items = items.map(str::trim).filter(|s| !s.is_empty()).peekable();
+    if items.peek().is_some() {
+        let _ = writeln!(out, "\n## {heading}");
+        for item in items {
+            let _ = writeln!(out, "- {item}");
+        }
+    }
+}
+
+// Only the rule text belongs in a blind review. IDs and sources can identify participants.
+fn render_blind_constraints(out: &mut String, snap: &RunSnapshot, facts: &JudgeBriefFacts) {
+    if let Some(spec) = &snap.spec_brief {
+        append_constraints(
+            out,
+            "Run invariants",
+            spec.invariants.iter().map(|i| i.rule.as_str()),
+        );
+        append_constraints(
+            out,
+            "Non-goals (out of scope)",
+            spec.non_goals.iter().map(String::as_str),
+        );
+    }
+    append_constraints(
+        out,
+        "Frozen paths (must remain unchanged)",
+        facts.frozen_paths.iter().map(String::as_str),
+    );
+}
+
 fn render_reverification_scope(out: &mut String, facts: &JudgeBriefFacts) {
     if !facts.scoped_reverification {
         return;
@@ -157,8 +190,7 @@ fn render_reverification_scope(out: &mut String, facts: &JudgeBriefFacts) {
          ONLY the changes introduced since the previous review snapshot (the complete \
          `.git`-free codebase export is still readable on disk for checking surrounding code \
          and cross-file callers).\n\
-         Verify each listed defect is genuinely fixed and inspect the fix diff for any newly \
-         introduced regressions.\n",
+         Check only the listed defects and regressions introduced by the fix.\n",
     );
     if !facts.prior_confirmed_findings.is_empty() {
         out.push_str("\n### Confirmed blocking defects being verified\n");
@@ -201,6 +233,7 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         let _ = write!(out, "\n{scenarios}");
     }
 
+    render_blind_constraints(&mut out, snap, facts);
     let checks = final_check_lines(snap);
     if !checks.is_empty() {
         out.push_str("\n## Mechanical final checks on this tree\n");
@@ -249,13 +282,55 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
          only `read_file`/`Read` and read-only search tools (`search_export`, \
          `list_export_files`, `Glob`/`Grep`) to verify contracts stay aligned. ",
     );
+    let is_subset = missing_followup.is_some() || batch.files.len() < packet.hand_written.len();
+    render_batch_scope(
+        &mut out,
+        batch,
+        batch_index,
+        batch_total,
+        is_subset,
+        facts.scoped_reverification,
+    );
+
+    if batch.chunks.is_empty() {
+        out.push_str("\n(No hand-written file diffs in this batch.)\n");
+    } else {
+        let _ = write!(out, "\n```diff\n{}```\n", batch.render_diff());
+    }
+
+    out.push_str(
+        "\nIn your reply, include `reviewed_files` listing the exact repo-relative paths of every \
+         hand-written file you actually reviewed.\n",
+    );
+    out.push_str(&crate::review_batches::multi_batch_reply_reminder(
+        batch,
+        batch_index,
+        batch_total,
+    ));
+    out
+}
+
+fn render_batch_scope(
+    out: &mut String,
+    batch: &DiffBatch,
+    batch_index: usize,
+    batch_total: usize,
+    is_subset: bool,
+    targeted: bool,
+) {
     let batch_files = batch
         .files
         .iter()
         .map(|p| format!("`{p}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let is_subset = missing_followup.is_some() || batch.files.len() < packet.hand_written.len();
+    if targeted || is_subset || crate::review_batches::is_multi_batch_turn(batch, batch_total) {
+        out.push_str(
+            "The targeted or batch scope overrides blanket checks of all scenarios and files. \
+             Limit findings and `reviewed_files` to this assignment. A defect in an unchanged file \
+             caused by an assigned change counts. Report it against the assigned file in `file_path`.\n",
+        );
+    }
     match (batch_total > 1, is_subset) {
         (true, true) => {
             let _ = writeln!(
@@ -281,28 +356,11 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         }
         (false, false) => {
             out.push_str(
-                "Every hand-written changed file's complete diff against the starting point \
+                "Every hand-written changed file's complete diff for this review range \
                  follows below (nothing is clipped).\n",
             );
         }
     }
-
-    if batch.chunks.is_empty() {
-        out.push_str("\n(No hand-written file diffs in this batch.)\n");
-    } else {
-        let _ = write!(out, "\n```diff\n{}```\n", batch.render_diff());
-    }
-
-    out.push_str(
-        "\nIn your reply, include `reviewed_files` listing the exact repo-relative paths of every \
-         hand-written file you actually reviewed.\n",
-    );
-    out.push_str(&crate::review_batches::multi_batch_reply_reminder(
-        batch,
-        batch_index,
-        batch_total,
-    ));
-    out
 }
 
 /// The latest result of every final check on the current tree, plus every gate the owner
@@ -393,3 +451,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
 #[cfg(test)]
 #[path = "council_brief_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "council_brief_scope_tests.rs"]
+mod scope_tests;
