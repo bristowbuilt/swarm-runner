@@ -93,3 +93,42 @@ fn builder_avoids_actual_spec_family_after_failover() -> R {
     assert_eq!(route(&cfg, &drivers[..1], &build)?, actual);
     Ok(())
 }
+
+#[test]
+fn builder_shows_formal_hint_only_with_locked_tests() -> R {
+    use crate::prompt_slicing::JigPromptHint;
+    use crate::prompts::{PromptInput, compose_prompt};
+    use swarm_core::{ids::TicketId, scheduler::SchedulerAction, types::RoleId};
+
+    let ticket_id = TicketId::parse("api")?;
+    let mut turn = super::TurnSpec::new(
+        super::builder_name(&ticket_id)?,
+        RoleId::Builder,
+        "workspace".into(),
+        SchedulerAction::DispatchBuilder { ticket_id },
+    );
+    let hints = [JigPromptHint {
+        source: swarm_checks::JigSource::BuiltIn,
+        body: "#### Build only\nbuild advice\n#### Formal tests only\nformal advice".into(),
+    }];
+    let paths = ["tests/api.rs".to_owned()];
+    for locked in [Some(paths.as_slice()), None] {
+        let mut brief = String::new();
+        super::apply_locked_tests(&mut turn, &mut brief, locked);
+        let prompt = compose_prompt(&PromptInput {
+            role: turn.role,
+            lens: turn.lens,
+            coordinator_stage: turn.coordinator_stage,
+            builder_preamble_only: turn.builder_preamble_only,
+            has_locked_spec: turn.has_locked_spec,
+            rules: &[],
+            jig_hints: &hints,
+            brief: &brief,
+            contract: &turn.contract,
+        })?;
+        assert!(prompt.contains("build advice"));
+        assert_eq!(prompt.contains("formal advice"), locked.is_some());
+        assert_eq!(prompt.contains("tests/api.rs"), locked.is_some());
+    }
+    Ok(())
+}

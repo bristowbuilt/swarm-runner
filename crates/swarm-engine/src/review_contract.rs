@@ -1,4 +1,4 @@
-//! Consumer-aware context assembly for per-ticket `@verifier(DiffReview)` turns.
+//! Ticket contracts for spec, build, and consumer-aware diff review turns.
 //!
 //! Enriches `compose_ticket_prompt` with run-level invariants, non-goals, and either
 //! direct downstream consumer contracts (non-leaf tickets) or run-level wiring contracts
@@ -8,6 +8,14 @@ use std::fmt::Write as _;
 
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::ticket::{Ticket, TicketState, compose_ticket_prompt};
+
+/// Spec and builder turns need the run constraints without review-only consumer context.
+pub(crate) fn compose_ticket_contract_prompt(snap: &RunSnapshot, ticket: &Ticket) -> String {
+    let mut out = compose_ticket_prompt(ticket, &snap.tickets);
+    append_invariants(&mut out, snap);
+    append_non_goals(&mut out, snap);
+    out
+}
 
 /// Builds the full ticket-scoped context for a `DiffReview` turn, reusing the single existing
 /// verifier turn with zero extra LLM calls.
@@ -156,7 +164,9 @@ mod tests {
     use swarm_core::ticket::{Ticket, TicketState};
     use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
-    use super::compose_diff_review_context;
+    use super::{
+        compose_diff_review_context, compose_ticket_contract_prompt, compose_ticket_prompt,
+    };
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -211,6 +221,56 @@ mod tests {
             merged_sha: None,
             revision_count: 0,
         })
+    }
+
+    #[test]
+    fn spec_and_build_contract_adds_only_populated_run_constraints() -> R {
+        let mut snap = base_snap()?;
+        let target = ticket(&TicketSpec {
+            id: "target",
+            title: "Target",
+            goal: "Build API",
+            state: TicketState::WaitingDeps,
+            owned_paths: &["api.rs"],
+            depends_on: &[],
+            must_haves: &[],
+            wiring: &["local wiring"],
+        })?;
+        let mut sibling = target.clone();
+        sibling.id = TicketId::parse("sibling")?;
+        sibling.goal = "private goal".into();
+        sibling.wiring = vec!["private wiring".into()];
+        snap.tickets = vec![target.clone(), sibling];
+        let base = compose_ticket_prompt(&target, &snap.tickets);
+        assert_eq!(compose_ticket_contract_prompt(&snap, &target), base);
+        for invariant in [false, true] {
+            for exclusion in [false, true] {
+                snap.spec_brief = Some(RunSpecBrief {
+                    invariants: vec![SpecInvariant {
+                        id: "I1".into(),
+                        rule: if invariant { "Keep headers" } else { " " }.into(),
+                        source: "goal".into(),
+                    }],
+                    non_goals: vec![if exclusion { "No migration" } else { " " }.into()],
+                    ..RunSpecBrief::default()
+                });
+                let prompt = compose_ticket_contract_prompt(&snap, &target);
+                assert!(prompt.starts_with(&base));
+                assert_eq!(prompt.contains("## Run-Level Invariants"), invariant);
+                assert_eq!(prompt.contains("- `I1` (goal): Keep headers"), invariant);
+                assert_eq!(prompt.contains("## Non-Goals"), exclusion);
+                assert_eq!(prompt.contains("- No migration"), exclusion);
+                assert!(!prompt.contains("private") && !prompt.contains("### `"));
+                assert!(!prompt.contains("## Run-Level Wiring"));
+                if !invariant && !exclusion {
+                    assert_eq!(prompt, base);
+                }
+            }
+        }
+        snap.tickets[1].depends_on.push(target.id.clone());
+        let prompt = compose_ticket_contract_prompt(&snap, &target);
+        assert!(!prompt.contains("Downstream Consumers") && !prompt.contains("sibling"));
+        Ok(())
     }
 
     #[test]
