@@ -188,11 +188,18 @@ fn format_fix_brief(
     bounce_feedback: Option<&str>,
 ) -> String {
     let mut brief = format!(
-        "Fix only the confirmed defects below. Stay within the path fence, leave locked spec test \
-         files and protected swarm config untouched, and respect the project's line limits.\n\n\
-         For each defect, add or reuse a reproducer that fails before the fix. Make the smallest \
-         correct change that addresses the cause. Verify that the reproducer passes and that a \
-         neighboring valid input still produces the same result.\n\n{}",
+        "Fix each confirmed root cause with the smallest correct change. Reproduce the failure \
+         and identify the violated contract before editing. Change nothing the defects do not \
+         require: every added line is reviewed again.\n\n\
+         Broaden edits beyond the cited file only when you can demonstrate the same reachable \
+         defect there. Similar names or implementation patterns alone are insufficient.\n\n\
+         For each correction, add or preserve a regression check that reproduces the defect \
+         and a neighboring valid-input check that must continue to pass. Preserve earlier \
+         regression cases.\n\n\
+         Stay within the path fence. Never edit frozen paths, locked spec test files, \
+         protected checks, `.swarm.toml` or `.swarm/**`. Respect project line limits. Verify \
+         the corrected production path and run the relevant checks.\n\n\
+         Summarize the root causes fixed, regression evidence and any remaining constraint.\n\n{}",
         describe(findings)
     );
     let clipped_goal = clip_chars(goal, MAX_FIX_GOAL_CHARS);
@@ -416,14 +423,18 @@ mod tests {
             &[&f],
             None,
         );
-        assert!(brief.contains("smallest correct change"));
-        assert!(brief.contains("reproducer that fails before the fix"));
-        assert!(brief.contains("reproducer passes"));
-        assert!(brief.contains("neighboring valid input still produces the same result"));
+        assert!(brief.starts_with(
+            "Fix each confirmed root cause with the smallest correct change. Reproduce the failure and identify the violated contract before editing. Change nothing the defects do not require: every added line is reviewed again.
+
+Broaden edits beyond the cited file only when you can demonstrate the same reachable defect there. Similar names or implementation patterns alone are insufficient.
+
+For each correction, add or preserve a regression check that reproduces the defect and a neighboring valid-input check that must continue to pass. Preserve earlier regression cases.
+
+Stay within the path fence. Never edit frozen paths, locked spec test files, protected checks, `.swarm.toml` or `.swarm/**`. Respect project line limits. Verify the corrected production path and run the relevant checks.
+
+Summarize the root causes fixed, regression evidence and any remaining constraint.\n\n"
+        ));
         assert!(!brief.contains("sibling"));
-        assert!(brief.contains("path fence"));
-        assert!(brief.contains("locked spec test files"));
-        assert!(brief.contains("line limits"));
         assert!(brief.contains("panics on empty slice"));
         assert!(brief.contains("## Run goal\nShip empty-state safety"));
         assert!(brief.contains("## Non-goals (do not implement)\n- Do not touch metrics endpoint"));
