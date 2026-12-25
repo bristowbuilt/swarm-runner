@@ -2,6 +2,8 @@
 use super::{EngineError, ModelChoice, RoleId, RunCtx, SchedulerAction, TurnSpec, VerifierLens};
 use crate::model_router::{RouteRequest, choice_for_reassignment, route};
 
+use swarm_core::controls::DecisionChoice;
+
 impl RunCtx {
     pub(super) fn route_turn(
         &self,
@@ -77,13 +79,36 @@ impl RunCtx {
             .any(|card| {
                 card.kind == swarm_core::gates::DecisionKind::EnvironmentFault
                     && card.status == swarm_core::gates::DecisionStatus::Approved
-                    && card.resolution_choice.as_deref()
-                        == Some(swarm_core::controls::DecisionChoice::OPTION_RERUN)
+                    && is_quota_rerun(card.resolution_choice.as_deref())
                     && card
                         .reruns
                         .iter()
                         .any(|r| r.step == step && r.action == spec.step)
             })
             .then_some(model)
+    }
+}
+
+fn is_quota_rerun(choice: Option<&str>) -> bool {
+    matches!(
+        DecisionChoice::parse_opt(choice),
+        Ok(None | Some(DecisionChoice::Approve | DecisionChoice::Rerun))
+    )
+}
+
+#[test]
+fn quota_rerun_accepts_default_and_aliases_only() {
+    assert!(is_quota_rerun(None));
+    for choice in [
+        "rerun",
+        "re-run",
+        "approve",
+        "Approve & Resume",
+        DecisionChoice::OPTION_RERUN,
+    ] {
+        assert!(is_quota_rerun(Some(choice)), "{choice}");
+    }
+    for choice in ["reassign", "cancel", "Proceed Without Judge", "unknown"] {
+        assert!(!is_quota_rerun(Some(choice)), "{choice}");
     }
 }

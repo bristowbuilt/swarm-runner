@@ -116,6 +116,7 @@ impl RunCtx {
         let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
         let mut retry_spec = None;
+        let mut approval = None;
         let mut failed = None;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
@@ -131,7 +132,7 @@ impl RunCtx {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
-            let retry = self.take_quota_retry(spec);
+            let retry = approval.get_or_insert_with(|| self.take_quota_retry(spec));
             let next = match self.route_turn(spec, &excluded, retry.as_ref()) {
                 Ok(next) => next,
                 Err(err) => {
@@ -164,7 +165,7 @@ impl RunCtx {
                 .await;
             let Some(class) = classify_turn_failure(&result) else {
                 crate::context::lock(&self.failover_excluded).remove(&spec.member);
-                if retry.is_some_and(|m| m.same_model(cur_choice)) {
+                if retry.as_ref().is_some_and(|m| m.same_model(cur_choice)) {
                     crate::context::lock(&self.quota_exhausted_models)
                         .retain(|m| !m.same_model(cur_choice));
                 }
@@ -196,6 +197,7 @@ impl RunCtx {
                     tokio::time::sleep(delay).await;
                 }
                 RecoveryDecision::FailOver => {
+                    *retry = None;
                     self.exclude_failed_model(spec, cur_choice, class, &mut excluded);
                     failed = Some((step, result, cur_record.clone()));
                     attempts = 0;

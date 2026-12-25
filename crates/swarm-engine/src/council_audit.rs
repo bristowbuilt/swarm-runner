@@ -19,14 +19,33 @@ use swarm_core::types::{RoleId, VerifierLens};
 
 type Resolution = (u64, AuditVerdict, Option<String>);
 
-fn prose_duplicate(note: &str) -> bool {
+fn prose_duplicate(id: u64, note: &str) -> bool {
     let lower = note.to_ascii_lowercase();
     let words = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let numbered = format!("finding {id} ");
+    let tagged = format!("#{id} ");
+    words.split(['.', ';', '!', '?']).any(|sentence| {
+        let sentence = sentence.trim();
+        let subject = sentence.strip_prefix(&numbered).or_else(|| {
+            sentence
+                .strip_prefix("finding ")
+                .unwrap_or(sentence)
+                .strip_prefix(&tagged)
+        });
+        let claim = subject.map_or(sentence, |rest| rest.strip_prefix("is ").unwrap_or(rest));
+        duplicate_claim(claim)
+    })
+}
+
+fn duplicate_claim(words: &str) -> bool {
     let claim = ["this finding is ", "this issue is ", "this is ", "this "]
         .iter()
         .find_map(|prefix| words.strip_prefix(prefix))
-        .unwrap_or(&words);
-    let claim = claim.strip_prefix("a ").unwrap_or(claim);
+        .unwrap_or(words);
+    let claim = claim
+        .strip_prefix("a ")
+        .or_else(|| claim.strip_prefix("the "))
+        .unwrap_or(claim);
     [
         "duplicate of ",
         "dupe of",
@@ -48,7 +67,10 @@ pub(crate) fn validate_audit_item(item: &AuditItem) -> Result<(), EngineError> {
     let invalid = match item.duplicate_of {
         None => {
             item.verdict == AuditVerdict::Duplicate
-                || item.note.as_deref().is_some_and(prose_duplicate)
+                || item
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| prose_duplicate(item.finding_id, note))
         }
         Some(id) => id == item.finding_id || item.verdict == AuditVerdict::OutOfScope,
     };
@@ -312,6 +334,26 @@ fn canonical_notes_may_discuss_duplicates() {
         "This finding is a duplicate of finding 3",
         " same as #4",
     ] {
-        assert!(prose_duplicate(claim));
+        assert!(prose_duplicate(1, claim));
+    }
+}
+
+#[test]
+fn numbered_duplicate_claims_follow_submitted_id() {
+    for (note, valid) in [
+        ("Finding 2 is a duplicate of finding #1", false),
+        ("Traced. Finding #2 duplicates finding 1", false),
+        ("#2 is the same as #1", false),
+        ("Finding 20 is a duplicate of finding #2", true),
+        ("Finding 2 is not a duplicate of finding #1", true),
+        ("Finding 1 is a duplicate of finding #2", true),
+    ] {
+        let item = AuditItem {
+            finding_id: 2,
+            verdict: AuditVerdict::Confirmed,
+            note: Some(note.into()),
+            duplicate_of: None,
+        };
+        assert_eq!(validate_audit_item(&item).is_ok(), valid, "{note}");
     }
 }

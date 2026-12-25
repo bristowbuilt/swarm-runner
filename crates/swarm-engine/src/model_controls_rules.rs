@@ -95,6 +95,19 @@ pub(super) fn find_family_rule_conflict(
     }
 }
 
+fn pending_author_turn(snap: &RunSnapshot) -> bool {
+    let reruns = snap
+        .decisions
+        .iter()
+        .filter(|card| card.status == swarm_core::gates::DecisionStatus::Pending)
+        .flat_map(|card| card.reruns.iter().map(|r| &r.action));
+    snap.held.iter().chain(reruns).any(|action| {
+        matches!(action, swarm_core::scheduler::SchedulerAction::WakeCoordinatorKickoff { draft, feedback }
+            if draft.is_empty() || feedback.as_deref().is_some_and(|f|
+                !f.starts_with(crate::coordinator::RECHECK_FEEDBACK_PREFIX)))
+    })
+}
+
 fn planning_conflict(
     config: &EffectiveConfig,
     available: &[DriverKind],
@@ -130,6 +143,7 @@ fn planning_conflict(
         let family = members
             .iter()
             .find(|m| m.name == coordinator)
+            .filter(|_| !pending_author_turn(snap))
             .map(|m| classify_model_family(&m.provider, &m.model))
             .or_else(|| {
                 let pin = coordinator_pin.map(|r| choice_for_reassignment(config, available, r));

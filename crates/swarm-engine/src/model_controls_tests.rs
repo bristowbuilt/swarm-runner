@@ -465,3 +465,31 @@ fn planning_checks_builder_avoidance_and_recorded_kickoff() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn pending_kickoff_uses_new_planning_pins() -> R {
+    let cfg = multi_cfg();
+    let mut s = snap(Rigour::Standard, three_fams())?;
+    s.held
+        .push(swarm_core::scheduler::SchedulerAction::kickoff());
+    let rows = [member_row(
+        "coordinator",
+        RoleId::Coordinator,
+        None,
+        "openai",
+        "gpt-plan",
+    )?];
+    let lens = ModelTarget::Lens(VerifierLens::PlanReview);
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let old = choice(DriverKind::CodexCli, "openai", "gpt-plan");
+    for target in [
+        ModelTarget::Role(RoleId::SpecAuthor),
+        ModelTarget::Role(RoleId::Coordinator),
+        ModelTarget::Member(MemberName::coordinator()),
+    ] {
+        s.model_reassignments = vec![pin(target, &claude)];
+        assert!(find_family_rule_conflict(&cfg, &DRIVERS, &s, &rows, &lens, &claude).is_some());
+        assert!(find_family_rule_conflict(&cfg, &DRIVERS, &s, &rows, &lens, &old).is_none());
+    }
+    Ok(())
+}

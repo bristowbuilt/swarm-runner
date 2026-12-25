@@ -59,7 +59,16 @@ impl RunCtx {
                     local.last().cloned()
                 }
                 Some(_) => None,
-                None => self.route_with_exclusions(spec, local).ok(),
+                None => {
+                    // A parked failover retains local exclusions but loses the attempt.
+                    // Replay routing with only non-quota failures still excluded.
+                    let mut other = local.to_vec();
+                    {
+                        let quota = lock(&self.quota_exhausted_models);
+                        other.retain(|m| !quota.iter().any(|q| q.same_model(m)));
+                    }
+                    self.route_with_exclusions(spec, &other).ok()
+                }
             };
             candidate.filter(|model| {
                 lock(&self.quota_exhausted_models)
