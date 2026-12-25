@@ -106,19 +106,70 @@ fn select<const N: usize>(
 pub(crate) fn filter_jig_hint(hint: &JigPromptHint, input: &PromptInput<'_>) -> Option<String> {
     let builder = input.role == RoleId::Builder;
     let author = input.role == RoleId::SpecAuthor;
-    let mut keep =
-        hint.source == JigSource::BuiltIn || input.lens != Some(VerifierLens::BlindJudge);
+    let mut keep = true;
+    let mut marked = false;
     let mut lines = Vec::new();
     for line in hint.body.lines() {
-        match line {
-            "#### Checks only" => keep = builder || author,
-            "#### Build only" => keep = builder,
-            "#### Formal tests only" => keep = author || (builder && input.has_locked_spec),
-            _ if keep => lines.push(line),
-            _ => {}
-        }
+        keep = match line {
+            "#### Checks only" => builder || author,
+            "#### Build only" => builder,
+            "#### Formal tests only" => author || (builder && input.has_locked_spec),
+            _ => {
+                if keep {
+                    lines.push(line);
+                }
+                continue;
+            }
+        };
+        marked = true;
+    }
+    if !marked
+        && hint.source == JigSource::RepoBaseCommit
+        && input.lens == Some(VerifierLens::BlindJudge)
+    {
+        return None;
     }
     let text = lines.join("\n");
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_judge_keeps_only_marked_repo_hint_preambles() {
+        let input = PromptInput {
+            role: RoleId::Verifier,
+            lens: Some(VerifierLens::BlindJudge),
+            coordinator_stage: None,
+            builder_preamble_only: false,
+            has_locked_spec: false,
+            rules: &[],
+            jig_hints: &[],
+            brief: "",
+            contract: "",
+        };
+        let filtered = |heading: &str| {
+            filter_jig_hint(
+                &JigPromptHint {
+                    source: JigSource::RepoBaseCommit,
+                    body: format!("Preserve v1 compatibility.\n{heading}\ncargo test"),
+                },
+                &input,
+            )
+        };
+        for heading in [
+            "#### Checks only",
+            "#### Build only",
+            "#### Formal tests only",
+        ] {
+            assert_eq!(
+                filtered(heading).as_deref(),
+                Some("Preserve v1 compatibility.")
+            );
+        }
+        assert_eq!(filtered("#### Checks only suffix"), None);
+    }
 }

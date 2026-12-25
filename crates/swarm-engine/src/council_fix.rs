@@ -188,10 +188,11 @@ fn format_fix_brief(
     bounce_feedback: Option<&str>,
 ) -> String {
     let mut brief = format!(
-        "Fix each confirmed defect below with the smallest correct change. Change nothing the \
-         defects do not require: every added line is reviewed again. Stay within the path fence \
-         (do not edit locked spec test files or protected swarm config) and keep every touched \
-         file within the project's line limits:\n{}",
+        "Fix only the confirmed defects below. Stay within the path fence, leave locked spec test \
+         files and protected swarm config untouched, and respect the project's line limits.\n\n\
+         For each defect, add or reuse a reproducer that fails before the fix. Make the smallest \
+         correct change that addresses the cause. Verify that the reproducer passes and that a \
+         neighboring valid input still produces the same result.\n\n{}",
         describe(findings)
     );
     let clipped_goal = clip_chars(goal, MAX_FIX_GOAL_CHARS);
@@ -416,6 +417,9 @@ mod tests {
             None,
         );
         assert!(brief.contains("smallest correct change"));
+        assert!(brief.contains("reproducer that fails before the fix"));
+        assert!(brief.contains("reproducer passes"));
+        assert!(brief.contains("neighboring valid input still produces the same result"));
         assert!(!brief.contains("sibling"));
         assert!(brief.contains("path fence"));
         assert!(brief.contains("locked spec test files"));
