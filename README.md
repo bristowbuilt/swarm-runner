@@ -257,7 +257,7 @@ max_concurrent_build_jobs = 4
 
 [ratchet]
 exclude_dirs = ["target", ".git"]
-max_file_lines = 500
+max_file_lines = 800         # built-in default
 
 [models.roles.builder]
 driver = "claude_cli"
@@ -274,7 +274,7 @@ model = "claude-sonnet-4-5"
 | `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 3`, the default at `standard` and `formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
 | `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
-| `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
+| `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `800`). The engine rejects repo values of zero or above the owner’s global cap, which defaults to 800. |
 | `[models]` | `default`, `roles.<coordinator\|spec_author\|builder\|verifier>`, and `lenses.<plan_review\|spec_review\|diff_review\|blind_judge\|trace_audit>` (`driver`, `provider`, `model`; custom `command` argv, including `models.lenses.*.command`, is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
 #### Recommended multi-family standard routing profile
@@ -404,10 +404,12 @@ executed in the worktree are audited by the Blind Council.
 
 ## Development
 
+This repository sets `max_file_lines = 500` in `.swarm.toml`. The local check script independently enforces a 500-line cap on Rust and TypeScript files under `crates/` and `ui/src/`.
+
 Run these before sending a change:
 
 ```sh
-python3 -B scripts/check_v2_limits.py                 # 500-line file cap, swarm-core purity, test-name hygiene
+python3 -B scripts/check_v2_limits.py                 # repo-local 500-line cap, swarm-core purity, test-name hygiene
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

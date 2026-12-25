@@ -136,7 +136,7 @@ impl Default for RatchetConfig {
     fn default() -> Self {
         Self {
             exclude_dirs: Vec::new(),
-            max_file_lines: 500,
+            max_file_lines: 800,
         }
     }
 }

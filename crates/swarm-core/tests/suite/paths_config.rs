@@ -391,7 +391,7 @@ fn untrusted_repo_layer_cannot_weaken_sandbox_or_set_driver_commands() -> R {
 fn untrusted_repo_layer_may_only_tighten_rigour_and_caps() -> R {
     let base = EffectiveConfig::default();
     let global: ConfigLayer = toml::from_str(
-        "[project]\nrigour = \"formal\"\n[budget]\nmax_cost_usd = 10.0\nmax_turns_per_worker = 20\n",
+        "[project]\nrigour = \"formal\"\n[budget]\nmax_cost_usd = 10.0\nmax_turns_per_worker = 20\n[ratchet]\nmax_file_lines = 500\n",
     )?;
     for loosen in [
         "[project]\nrigour = \"standard\"\n",
@@ -431,7 +431,11 @@ fn config_rejects_unknown_keys_and_invalid_limits() -> R {
     assert!(toml::from_str::<ConfigLayer>("[budget]\nmax_turns = 3\n").is_err());
     assert!(toml::from_str::<ConfigLayer>("[mystery]\nx = 1\n").is_err());
     let base = EffectiveConfig::default();
+    let ratchet = swarm_core::ports::RatchetConfig::default();
+    assert_eq!(ratchet.max_file_lines, 800);
+    assert_eq!(base.ratchet.max_file_lines, 800);
     for bad in [
+        "[ratchet]\nmax_file_lines = 801\n",
         "[budget]\nmax_turns_per_worker = 0\n",
         "[budget]\nmax_concurrent_build_jobs = 0\n",
         "[budget]\nmax_cost_usd = -1.0\n",
