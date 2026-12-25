@@ -161,7 +161,7 @@ impl<'a> ExecutionWriter<'a> {
     pub fn reader(&self) -> &ExecutionReader<'a> {
         &self.0
     }
-    fn conn(&self) -> &Connection {
+    pub(crate) fn conn(&self) -> &Connection {
         self.reader().0
     }
 

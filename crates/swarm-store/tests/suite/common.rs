@@ -231,6 +231,7 @@ pub(crate) fn council(round_id: &str, fix_round: u32) -> Res<CouncilRound> {
         status: CouncilStatus::Fixing,
         dropped_judges: Vec::new(),
         judge_coverage: BTreeMap::new(),
+        scope_disposition: None,
         scope_base_sha: (fix_round >= 1).then(|| sha(4)).transpose()?,
         findings: vec![
             finding(

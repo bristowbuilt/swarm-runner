@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use swarm_core::council::{
-    CouncilFinding, CouncilPlan, CouncilRound, JudgeFindingInput, ReviewCoverage,
+    CouncilFinding, CouncilPlan, CouncilRound, CouncilScopeDisposition, JudgeFindingInput,
+    ReviewCoverage,
 };
 use swarm_core::ids::{CommitSha, MemberName, TreeOid};
 use swarm_core::scheduler::{JudgeFollowup, SchedulerAction, SchedulerEvent};
@@ -30,52 +31,94 @@ mod rotation;
 /// unreviewed (still bounded by the judge's configured time limit).
 const MAX_COVERAGE_FOLLOWUPS: usize = 2;
 
-/// Resolves `(diff_from, scoped_reverification)` for `round` at `head`:
-/// - `fix_round == 0` -> `(base_sha, false)` (full PR diff).
-/// - `fix_round >= 1` -> uses `round.scope_base_sha` (or `prev_council_head`) when
-///   it differs from `head` and is a valid git ancestor of `head`, returning `(prev, true)`;
-///   otherwise logs a warning and falls back cleanly to `(base_sha, false)`.
+/// Resolve only for a round that has no committed scope yet.
 pub(crate) async fn resolve_council_diff_base(
     repo: &Path,
     base_sha: &CommitSha,
     round: Option<&CouncilRound>,
     prev_council_head: Option<&CommitSha>,
     head: &CommitSha,
-) -> (CommitSha, bool) {
+) -> (CommitSha, CouncilScopeDisposition) {
+    use CouncilScopeDisposition as Scope;
     if round.is_none_or(|r| r.fix_round == 0) {
-        return (base_sha.clone(), false);
+        return (base_sha.clone(), Scope::InitialFull);
     }
-    let round_id = round.map(|r| r.id.as_str());
-    let Some(prev) = round
+    let disposition = match round
         .and_then(|r| r.scope_base_sha.as_ref())
         .or(prev_council_head)
-    else {
-        tracing::warn!(
-            round = round_id,
-            %head,
-            "missing prior council head; falling back to full base_sha..head diff"
-        );
-        return (base_sha.clone(), false);
-    };
-    let valid = prev != head
-        && match crate::gitx::is_ancestor(repo, prev, head).await {
-            Ok(ok) => ok,
-            Err(err) => {
-                tracing::warn!(round = round_id, %prev, %head, %err, "ancestry check failed");
-                false
+    {
+        None => Scope::FallbackMissingPreviousHead,
+        Some(prev) if prev == head => Scope::FallbackIdenticalHead,
+        Some(prev) => {
+            // gitx::is_ancestor collapses Git errors and negative answers into false.
+            let status = swarm_sandbox::platform::command_with_path("git")
+                .args(["merge-base", "--is-ancestor", prev.as_str(), head.as_str()])
+                .current_dir(repo)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .await;
+            match status {
+                Ok(out) if out.status.success() => return (prev.clone(), Scope::Scoped),
+                Ok(out) if out.status.code() == Some(1) => Scope::FallbackNonAncestor,
+                _ => Scope::FallbackAncestryCheckFailed,
             }
+        }
+    };
+    tracing::warn!(%head, ?disposition, "falling back to full council diff");
+    (base_sha.clone(), disposition)
+}
+
+struct ReviewScope {
+    round: CouncilRound,
+    diff_from: CommitSha,
+    disposition: CouncilScopeDisposition,
+}
+
+async fn review_scope(ctx: &RunCtx, round_id: &str) -> Result<Option<ReviewScope>, EngineError> {
+    // expand_action dispatches judges separately. Use one run-local lock key
+    // for the read/resolve/submit sequence, releasing it before any turns.
+    let scope_lock = ctx.member_lock(&MemberName::parse("council-scope")?);
+    let _guard = scope_lock.lock().await;
+    let snap = ctx.snap();
+    let Some(mut round) = snap.council.filter(|r| r.id == round_id) else {
+        return Ok(None);
+    };
+    if round.scope_disposition.is_none() {
+        let (base, disposition) = resolve_council_diff_base(
+            ctx.repo_path(),
+            &ctx.base_sha,
+            Some(&round),
+            snap.prev_council_head.as_ref(),
+            &round.head_sha,
+        )
+        .await;
+        ctx.submit(SchedulerEvent::CouncilScopeRecorded {
+            round_id: round.id,
+            disposition,
+            scope_base_sha: (disposition == CouncilScopeDisposition::Scoped).then_some(base),
+        })
+        .await?;
+        let Some(saved) = active_round(ctx, round_id) else {
+            return Ok(None);
         };
-    if valid {
-        (prev.clone(), true)
-    } else {
-        tracing::warn!(
-            round = round_id,
-            %prev,
-            %head,
-            "prior council head unusable for scoped diff; falling back to full base_sha..head diff"
-        );
-        (base_sha.clone(), false)
+        round = saved;
     }
+    let disposition = round
+        .scope_disposition
+        .ok_or_else(|| EngineError::Conflict(format!("missing scope for {round_id}")))?;
+    let diff_from = if disposition == CouncilScopeDisposition::Scoped {
+        round
+            .scope_base_sha
+            .clone()
+            .ok_or_else(|| EngineError::Conflict(format!("missing scoped base for {round_id}")))?
+    } else {
+        ctx.base_sha.clone()
+    };
+    Ok(Some(ReviewScope {
+        round,
+        diff_from,
+        disposition,
+    }))
 }
 
 /// `StartBlindCouncil`: every judge reviews the same export of `head` concurrently. Each
@@ -90,16 +133,14 @@ pub(crate) async fn start(
     tree: &TreeOid,
     followup: Option<JudgeFollowup>,
 ) -> Result<(), EngineError> {
-    let snap = ctx.snap();
-    let round = active_round(ctx, round_id);
-    let (diff_from, scoped) = resolve_council_diff_base(
-        ctx.repo_path(),
-        &ctx.base_sha,
-        round.as_ref(),
-        snap.prev_council_head.as_ref(),
-        head,
-    )
-    .await;
+    let Some(ReviewScope {
+        diff_from,
+        disposition,
+        ..
+    }) = review_scope(ctx, round_id).await?
+    else {
+        return Ok(());
+    };
     let export_id = format!("{round_id}-{}", short_uuid(8));
     let export = ctx
         .workspaces
@@ -149,7 +190,7 @@ pub(crate) async fn start(
                 path,
                 &packet,
                 wiring_audit.as_deref(),
-                scoped,
+                disposition,
                 step,
                 followup,
             )
@@ -195,7 +236,7 @@ async fn judge_turn(
     export: PathBuf,
     packet: &ReviewPacket,
     wiring_audit: Option<&str>,
-    scoped: bool,
+    disposition: CouncilScopeDisposition,
     step: SchedulerAction,
     followup: Option<JudgeFollowup>,
 ) -> Result<Option<SchedulerEvent>, EngineError> {
@@ -251,7 +292,7 @@ async fn judge_turn(
                     total,
                     missing,
                     wiring_audit,
-                    scoped,
+                    disposition,
                 )
             },
             |step, st, findings, round| save_followup(step, st, findings, round),

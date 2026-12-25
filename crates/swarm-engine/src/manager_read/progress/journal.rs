@@ -154,7 +154,7 @@ impl Batch {
             }
             stored.pending.retain(|_, guard| {
                 serde_json::from_value(guard["pending"].clone())
-                    .is_ok_and(|p| self.view.decisions.contains(&p))
+                    .is_ok_and(|p| self.view.decisions.iter().any(|d| d.identity() == p))
             });
             stored.projection = to_value(&self.view).map_err(|_err| invalid())?;
             Ok(())

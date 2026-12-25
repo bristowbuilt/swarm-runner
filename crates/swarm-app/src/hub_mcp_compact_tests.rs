@@ -295,3 +295,53 @@ fn compact_snapshot_shrinks_50kb_payload_while_preserving_orchestration_fields()
     assert!(v["proofs"][0]["passed"] == true && v["proofs"][0].get("output").is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_council_preserves_fallback_and_separate_counts_after_reopen() -> Res<()> {
+    use swarm_core::council::{AuditVerdict, CouncilScopeDisposition};
+    use swarm_store::RunStore;
+
+    let mut full = heavy_snapshot_fixture()?;
+    let round = full.snapshot.council.as_mut().ok_or("missing council")?;
+    round.fix_round = 1;
+    round.scope_base_sha = None;
+    round.scope_disposition = Some(CouncilScopeDisposition::FallbackIdenticalHead);
+    for (severity, verdict) in [
+        (FindingSeverity::P0, Some(AuditVerdict::Confirmed)),
+        (FindingSeverity::P1, Some(AuditVerdict::Confirmed)),
+        (FindingSeverity::P1, Some(AuditVerdict::Duplicate)),
+        (FindingSeverity::P1, Some(AuditVerdict::FalsePositive)),
+        (FindingSeverity::P0, Some(AuditVerdict::OutOfScope)),
+        (FindingSeverity::P2, None),
+        (FindingSeverity::P2, None),
+    ] {
+        let mut finding = round.findings[0].clone();
+        finding.id = u64::try_from(round.findings.len())? + 1;
+        finding.severity = severity;
+        finding.audit_verdict = verdict;
+        round.findings.push(finding);
+    }
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("run.db");
+    RunStore::open(&db)
+        .await?
+        .save_snapshot(&full.snapshot)
+        .await?;
+    let store = RunStore::open(&db).await?;
+    full.snapshot = store.load_snapshot().await?.ok_or("missing snapshot")?;
+    full.council_rounds = store.list_council_rounds().await?;
+    let active = compact_snapshot(&full);
+    let council = &active["council"];
+    assert_eq!(council["scope_disposition"], "fallback_identical_head");
+    assert_eq!(
+        council["summary"],
+        serde_json::json!({
+            "raw_reports":8,"confirmed_blockers":2,
+            "confirmed_p0":1,"confirmed_p1":1,"duplicates":1,"false_positives":1,
+            "out_of_scope":1,"advisories":2,"pending_audits":1
+        })
+    );
+    full.snapshot.council = None;
+    assert_eq!(&compact_snapshot(&full)["council"], council);
+    Ok(())
+}

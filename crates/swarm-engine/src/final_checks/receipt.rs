@@ -1,7 +1,10 @@
 //! Evidence comes from committed proofs, never the check task's unaccepted output.
 use super::{CheckStatus, CommitSha, ProofKind, RunSnapshot};
-use crate::execution::{ExecutionSnapshotReply, ExecutionState, Identifier, NamedStatus, Receipt};
-use swarm_core::{council::CouncilStatus, scheduler::RunState};
+use crate::execution::{
+    ExecutionSnapshotReply, ExecutionState, Identifier, IssueEvidence, NamedStatus, Receipt, Uuid,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use swarm_core::{council::CouncilStatus, scheduler::RunState, ticket::TicketState};
 
 impl ExecutionSnapshotReply {
     /// Consumers must also bind the reply to the requested execution context.
@@ -15,6 +18,8 @@ impl ExecutionSnapshotReply {
                     && base != head
                     && r.landed
                     && r.approved
+                    && r.unresolved_blockers.is_empty()
+                    && r.issue_evidence.iter().all(|e| e.covered)
                     && !r.checks.is_empty()
                     && !r.verdicts.is_empty()
                     && r.checks
@@ -27,7 +32,12 @@ impl ExecutionSnapshotReply {
     }
 }
 
-pub(crate) fn build(s: &RunSnapshot, base: &CommitSha, landed: bool) -> Option<Receipt> {
+pub(crate) fn build(
+    s: &RunSnapshot,
+    base: &CommitSha,
+    landed: bool,
+    requirements: &BTreeMap<Uuid, Vec<String>>,
+) -> Option<Receipt> {
     let head = s.run_root_head.as_ref()?;
     let tree = s.code_tree_oid.as_ref()?;
     if head == base || s.state == RunState::Cancelled {
@@ -70,8 +80,14 @@ pub(crate) fn build(s: &RunSnapshot, base: &CommitSha, landed: bool) -> Option<R
         .council
         .as_ref()
         .filter(|r| &r.head_sha == head && &r.code_tree_oid == tree);
+    let unresolved_blockers: Vec<_> = council
+        .into_iter()
+        .flat_map(|r| r.open_findings())
+        .map(|f| format!("{:?}:{}", f.severity, f.id))
+        .collect();
     let approved = council.is_some_and(|r| {
         r.status == CouncilStatus::Passed
+            && unresolved_blockers.is_empty()
             && !r.degraded_single_family
             && !r.is_reduced()
             && !r.expected_judges.is_empty()
@@ -89,6 +105,11 @@ pub(crate) fn build(s: &RunSnapshot, base: &CommitSha, landed: bool) -> Option<R
     Some(Receipt {
         base_sha: base.clone(),
         result_sha: head.clone(),
+        unresolved_blockers,
+        issue_evidence: requirements
+            .iter()
+            .map(|(issue, ids)| evidence(s, issue, ids, &checks))
+            .collect(),
         checks,
         verdicts: vec![NamedStatus {
             name: "blind_council".into(),
@@ -99,4 +120,47 @@ pub(crate) fn build(s: &RunSnapshot, base: &CommitSha, landed: bool) -> Option<R
         landed,
         approved,
     })
+}
+
+fn evidence(
+    s: &RunSnapshot,
+    issue: &Uuid,
+    ids: &[String],
+    checks: &[NamedStatus],
+) -> IssueEvidence {
+    let required: BTreeSet<_> = ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut matched = BTreeSet::new();
+    let mut ticket_ids = Vec::new();
+    let mut merged_shas = Vec::new();
+    for ticket in &s.tickets {
+        let Some(sha) = &ticket.merged_sha else {
+            continue;
+        };
+        if ticket.state != TicketState::Merged {
+            continue;
+        }
+        let mut contributes = false;
+        for id in &ticket.covers_requirements {
+            if required.contains(id.trim()) {
+                matched.insert(id.trim());
+                contributes = true;
+            }
+        }
+        if contributes {
+            ticket_ids.push(ticket.id.clone());
+            merged_shas.push(sha.clone());
+        }
+    }
+    IssueEvidence {
+        issue_uuid: issue.clone(),
+        covered: !required.is_empty() && matched.len() == required.len(),
+        requirement_ids: required.into_iter().map(str::to_owned).collect(),
+        ticket_ids,
+        merged_shas,
+        checks: checks.to_vec(),
+    }
 }

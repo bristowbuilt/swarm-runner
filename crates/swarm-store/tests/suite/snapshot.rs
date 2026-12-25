@@ -94,9 +94,9 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
 }
 
 #[tokio::test]
-async fn schema_v15_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
+async fn schema_v16_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
 -> TestResult {
-    assert_eq!(RUN_SCHEMA_VERSION, 15);
+    assert_eq!(RUN_SCHEMA_VERSION, 16);
     let (_dir, path, store) = run_store().await?;
     let snap = populated_snapshot()?;
     assert!(snap.models_override.is_some());
@@ -328,9 +328,55 @@ async fn duplicate_and_historical_false_positive_round_trip() -> TestResult {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows, ["false_positive", "duplicate"]);
-    assert_eq!(RUN_SCHEMA_VERSION, 15);
+    assert_eq!(RUN_SCHEMA_VERSION, 16);
     let reopened = RunStore::open(&path).await?;
     assert_eq!(reopened.load_snapshot().await?, Some(snap));
     assert_eq!(reopened.list_council_rounds().await?, [round]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
+    use swarm_core::council::{CouncilScopeDisposition, FindingSeverity, UnresolvedDefectRef};
+    let (_dir, path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    let historical = snap.council.clone().ok_or("round")?;
+    let historical_run = RunId::parse("prior-run")?;
+    store.save_snapshot(&snap).await?;
+    drop(store);
+    crate::common::raw(&path)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
+         ALTER TABLE council_rounds DROP COLUMN scope_disposition;
+         PRAGMA user_version=15;",
+    )?;
+    let store = RunStore::open(&path).await?;
+    assert_eq!(store.load_snapshot().await?.as_ref(), Some(&snap));
+    assert_eq!(
+        store.list_council_rounds().await?,
+        std::slice::from_ref(&historical)
+    );
+    let mut active = council("council-2", 2)?;
+    active.scope_disposition = Some(CouncilScopeDisposition::Scoped);
+    snap.council = Some(active.clone());
+    snap.unresolved_defects = (1..=21)
+        .map(|finding_id| UnresolvedDefectRef {
+            origin_run_id: historical_run.clone(),
+            round_id: "council-4".into(),
+            finding_id,
+            severity: FindingSeverity::P1,
+            file_path: "src/a.rs".into(),
+            summary: "β".repeat(501),
+        })
+        .collect();
+    store.save_snapshot(&snap).await?;
+    drop(store);
+    let scopes = crate::common::raw(&path)?
+        .prepare("SELECT scope_disposition FROM council_rounds ORDER BY ord")?
+        .query_map([], |row| row.get::<_, Option<String>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(scopes, [None, Some("scoped".to_owned())]);
+    let reopened = RunStore::open(&path).await?;
+    assert_eq!(reopened.load_snapshot().await?, Some(snap));
+    assert_eq!(reopened.list_council_rounds().await?, [historical, active]);
     Ok(())
 }

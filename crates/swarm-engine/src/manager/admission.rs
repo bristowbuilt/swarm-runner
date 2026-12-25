@@ -19,6 +19,12 @@ use tokio::sync::{Mutex, RwLock};
 #[cfg(test)]
 mod tests;
 
+enum DispatchStage {
+    Reserved,
+    Preparing,
+    Launching,
+}
+
 #[derive(Default)]
 pub(super) struct Locks {
     pub(super) lifecycle: RwLock<()>,
@@ -86,12 +92,18 @@ impl EngineManager {
         let claim_key = request.claim_key()?;
         let gate = self.admissions.for_key(&claim_key);
         let _owner = gate.lock().await;
-        let candidate = Binding {
+        let mut candidate = Binding {
             claim_key,
             run_id: RunId::parse(&format!("run-{}", crate::time::short_uuid(32)))?,
             identity: serde_json::to_value(c)?,
             policy: json!({"title":request.title,"goal":request.goal,"policy":policy,"resource":resource,"prerequisites":prerequisites,"recovery":prerequisites.get("recovery")}),
         };
+        if let Some(id) = &request.predecessor_run_id {
+            candidate.policy["predecessor_run_id"] = json!(id);
+        }
+        if !request.issue_requirements.is_empty() {
+            candidate.policy["issue_requirements"] = json!(request.issue_requirements);
+        }
         let (binding, fresh) =
             self.shared
                 .hub
@@ -109,7 +121,7 @@ impl EngineManager {
                     return Err(error);
                 }
             };
-            let mut launching = false;
+            let mut stage = DispatchStage::Reserved;
             let result = async {
                 if permit.context != *c
                     || permit.binding != binding
@@ -125,7 +137,7 @@ impl EngineManager {
                     return Err(EngineError::Conflict("invalid admission permit".into()));
                 }
                 guard.revalidate(&permit).await?;
-                self.dispatch(request, &permit, guard, lifecycle, &mut launching)
+                self.dispatch(request, &permit, guard, lifecycle, &mut stage)
                     .await
             }
             .await;
@@ -133,10 +145,15 @@ impl EngineManager {
                 // Do not release a possibly accepted run's resources.
                 if self.shared.hub.admission_run(&binding).await?.is_none() {
                     if permit.binding == binding && permit.reservation.run_id == binding.run_id {
-                        guard.release(&permit).await?;
-                        if !launching {
+                        // Either cleanup hook can release the scope. Publish the denial
+                        // first so a replacement never looks like an abandoned launch.
+                        if !matches!(stage, DispatchStage::Launching) {
                             self.retryable_denial(binding).await?;
                         }
+                        if !matches!(stage, DispatchStage::Reserved) {
+                            lifecycle.cleanup(&permit).await?;
+                        }
+                        guard.release(&permit).await?;
                     }
                     return Err(err);
                 }
@@ -158,13 +175,46 @@ impl EngineManager {
         Ok(())
     }
 
+    async fn replacement(
+        &self,
+        binding: &Binding,
+    ) -> Result<Option<launch::Replacement>, EngineError> {
+        let Some(value) = binding.policy.get("predecessor_run_id") else {
+            return Ok(None);
+        };
+        let invalid = || EngineError::Conflict("invalid predecessor checkpoint".into());
+        let id: RunId = serde_json::from_value(value.clone()).map_err(|_err| invalid())?;
+        let db = self.shared.run_db_dir(&id).join("run.db");
+        if !db.is_file() {
+            return Err(invalid());
+        }
+        let snapshot = swarm_store::RunStore::open(db)
+            .await
+            .map_err(|_err| invalid())?
+            .load_snapshot()
+            .await
+            .map_err(|_err| invalid())?
+            .ok_or_else(invalid)?;
+        if snapshot.run_id != id
+            || binding.identity["repo_id"] != snapshot.repo_id.as_str()
+            || !snapshot.state.is_terminal()
+        {
+            return Err(invalid());
+        }
+        Ok(Some(launch::Replacement {
+            completed_council_fix_rounds: snapshot.completed_council_fix_rounds,
+            unresolved_defects: snapshot.unresolved_defects,
+            prev_council_head: snapshot.prev_council_head,
+        }))
+    }
+
     async fn dispatch(
         &self,
         request: &AdmitRunRequest,
         permit: &AdmissionPermit,
         guard: &dyn Admission,
         lifecycle: &dyn ResourceLifecycle,
-        launching: &mut bool,
+        stage: &mut DispatchStage,
     ) -> Result<(), EngineError> {
         let repo = self.repo(&request.context.repo_id).await?;
         if swarm_git::tree::rev_parse_head(std::path::Path::new(&repo.path)).await?
@@ -175,6 +225,7 @@ impl EngineManager {
             ));
         }
         let req = LaunchRequest {
+            replacement: self.replacement(&permit.binding).await?,
             spec: LaunchSpec {
                 repo_id: repo.id.clone(),
                 title: request.title.clone(),
@@ -189,33 +240,15 @@ impl EngineManager {
             cli_override_reason: None,
         };
         self.reap().await;
-        let launched = async {
-            lifecycle.prepare(permit).await?;
-            *launching = true;
-            launch::launch(&self.shared, req, Some((permit, guard))).await
-        }
-        .await;
-        match launched {
-            Ok(runtime) => {
-                self.runs
-                    .lock()
-                    .await
-                    .insert(runtime.ctx.run_id.clone(), runtime);
-                Ok(())
-            }
-            Err(err) => {
-                if self
-                    .shared
-                    .hub
-                    .admission_run(&permit.binding)
-                    .await?
-                    .is_none()
-                {
-                    lifecycle.cleanup(permit).await?;
-                }
-                Err(err)
-            }
-        }
+        *stage = DispatchStage::Preparing;
+        lifecycle.prepare(permit).await?;
+        *stage = DispatchStage::Launching;
+        let runtime = launch::launch(&self.shared, req, Some((permit, guard))).await?;
+        self.runs
+            .lock()
+            .await
+            .insert(runtime.ctx.run_id.clone(), runtime);
+        Ok(())
     }
 
     async fn read_admission(

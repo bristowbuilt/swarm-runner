@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use swarm_core::controls::Actor;
-use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
+use swarm_core::council::{
+    AuditVerdict, CouncilScopeDisposition as Scope, CouncilStatus, FindingSeverity,
+};
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId, TreeOid};
 use swarm_core::ports::{RunRootState, TurnOutcome, TurnRequest};
 use swarm_core::scheduler::{
@@ -96,6 +98,7 @@ fn assert_scoped_council_prompts(reqs: &[TurnRequest]) -> Res<()> {
     assert_eq!(judges_r2.len(), 2);
 
     for req in &judges_r1 {
+        assert!(req.prompt.contains(r#"Council scope: "initial_full""#));
         assert!(!req.prompt.contains("## Re-verification scope"));
         let files = manifest_review_files(&req.prompt);
         assert!(files.iter().any(|f| f == "src/feature_a.rs"));
@@ -103,6 +106,7 @@ fn assert_scoped_council_prompts(reqs: &[TurnRequest]) -> Res<()> {
     }
 
     for req in &judges_r2 {
+        assert!(req.prompt.contains(r#"Council scope: "scoped""#));
         assert!(
             req.prompt
                 .contains("## Re-verification scope (post-fix diff only)")
@@ -156,6 +160,7 @@ async fn council_2_scopes_diff_and_coverage_to_post_fix_commit_with_blind_prior_
         |_| {},
     )
     .await?;
+    crate::common::git(&h.repo, &["config", "core.eol", "lf"])?;
     // Explicitly set max_council_fix_rounds = 2 so this test does not depend on default Rigour::Standard cap.
     let cfg_path = h.home.join("owner-config.toml");
     let mut cfg = std::fs::read_to_string(&cfg_path)?;
@@ -196,6 +201,9 @@ async fn council_2_scopes_diff_and_coverage_to_post_fix_commit_with_blind_prior_
         .iter()
         .find(|r| r.id == "council-2")
         .ok_or("missing council-2")?;
+    assert_eq!(r1.scope_disposition, Some(Scope::InitialFull));
+    assert_eq!(r2.scope_disposition, Some(Scope::Scoped));
+    assert_eq!(r1.summary().confirmed_p1, 1);
     assert_eq!(r1.scope_base_sha, None);
     assert_eq!(r1.findings.len(), 1);
     assert_eq!(r1.findings[0].severity, FindingSeverity::P1);
@@ -325,5 +333,103 @@ fn tickets_appended_clears_prev_council_head_and_findings() -> Res<()> {
     assert_eq!(snap.prev_council_head, None);
     assert_eq!(snap.prev_council_findings, Vec::new());
     assert_eq!(snap.council, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_survives_judge_retry_and_trace_audit() -> Res<()> {
+    use crate::common::{git, open_engine};
+    use crate::support::{approve_card, quota, run_judge_turn, wait_env_card};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let script = Script::default();
+    let hold = Arc::new(AtomicBool::new(true));
+    let block_judge = Arc::clone(&hold);
+    let h = Harness::with_handler(true, swarm_checks::ProjectCheckRegistry::new(), move |req| {
+        if req.member.as_str() == "judge-2-2" {
+            if block_judge.load(Ordering::SeqCst) {
+                return Ok(quota(req));
+            }
+            return Ok(run_judge_turn(req, "retry".to_owned(), &serde_json::json!([{
+                "severity":"P1","file_path":"src/feature_a.rs","summary":"check again"
+            }])));
+        }
+        if req.lens == Some(VerifierLens::TraceAudit) && req.member.as_str().ends_with("council-2") {
+            return Ok(MockDriverExecutor::completed("audit-retry",
+                r#"{"verdicts":[{"finding_id":1,"verdict":"false_positive","note":"already fixed"}]}"#,
+                UsageMetrics::default()));
+        }
+        mock_scoped_turn(req, &script)
+    }, |_| {}).await?;
+    git(&h.repo, &["config", "core.eol", "lf"])?;
+    let config = h.home.join("owner-config.toml");
+    let mut cfg = std::fs::read_to_string(&config)?;
+    cfg.push_str("\n[budget]\nmax_council_fix_rounds = 2\n");
+    std::fs::write(&config, cfg)?;
+    let run = h
+        .engine
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "fallback",
+                "tickets: feature_a feature_b",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
+        .await?;
+    let card = wait_env_card(&h, &run).await?;
+    h.engine.shutdown().await;
+
+    // Simulate recovery before scope selection with an unusable candidate.
+    // The valid prev_council_head would win on retry if scope were resolved again.
+    let db = h.home.join("runs").join(run.as_str()).join("run.db");
+    let store = RunStore::open(&db).await?;
+    let mut snap = store.load_snapshot().await?.ok_or("snapshot")?;
+    let round = snap.council.as_mut().ok_or("council")?;
+    assert_eq!(round.scope_disposition, Some(Scope::Scoped));
+    assert_eq!(round.scope_base_sha, snap.prev_council_head);
+    round.scope_disposition = None;
+    round.scope_base_sha = Some(round.head_sha.clone());
+    store.save_snapshot(&snap).await?;
+    drop(store);
+
+    let engine = open_engine(&h.home, &config, Arc::clone(&h.mock)).await?;
+    approve_card(&engine, &run, &card, Some("Approve & Re-run")).await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    let snap = engine.snapshot(&run).await?;
+    let round = snap.council.as_ref().ok_or("missing retry round")?;
+    assert_eq!(round.scope_disposition, Some(Scope::FallbackIdenticalHead));
+    assert_eq!(round.scope_base_sha, None);
+    hold.store(false, Ordering::SeqCst);
+    approve_card(
+        &engine,
+        &run,
+        snap.pending_card().ok_or("retry card")?,
+        Some("Approve & Re-run"),
+    )
+    .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    engine.shutdown().await;
+
+    let rounds = RunStore::open(&db).await?.list_council_rounds().await?;
+    let saved = rounds.iter().find(|r| r.id == "council-2").ok_or("round")?;
+    assert_eq!(saved.scope_disposition, Some(Scope::FallbackIdenticalHead));
+    assert_eq!(saved.summary().false_positives, 1);
+    let requests = h.mock.requests();
+    for lens in [VerifierLens::BlindJudge, VerifierLens::TraceAudit] {
+        let req = requests
+            .iter()
+            .rev()
+            .find(|r| r.lens == Some(lens))
+            .ok_or("missing turn")?;
+        assert!(
+            req.prompt
+                .contains(r#"Council scope: "fallback_identical_head""#)
+        );
+        assert!(req.prompt.contains("src/feature_b.rs"));
+    }
     Ok(())
 }

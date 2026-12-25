@@ -24,6 +24,7 @@ struct Fixture {
     denied: AtomicBool,
     prepared: Notify,
     cleaned: AtomicUsize,
+    competitor: Option<Binding>,
 }
 
 impl Fixture {
@@ -35,6 +36,8 @@ impl Fixture {
         std::fs::write(repo.join(".swarm/jigs/sh/check"), "#!/bin/sh\nexit 0\n")?;
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["config", "core.autocrlf", "false"],
+            &["config", "core.eol", "lf"],
             &["add", "."],
             &[
                 "-c",
@@ -96,11 +99,24 @@ impl Fixture {
             denied: AtomicBool::default(),
             prepared: Notify::new(),
             cleaned: AtomicUsize::default(),
+            competitor: None,
         })
     }
 
     fn hub(&self) -> &HubStore {
         &self.engine.shared.hub
+    }
+
+    async fn release_and_probe(&self, p: &AdmissionPermit) -> Result<(), EngineError> {
+        self.engine.cleanup(p).await?;
+        // Race a different key after scope release, before returning to admission.
+        if let Some(other) = &self.competitor {
+            assert!(matches!(
+                self.hub().claim_admission(other.clone()).await,
+                Err(StoreError::ConstraintViolation(_))
+            ));
+        }
+        Ok(())
     }
 
     async fn restart(&mut self) -> ResultTest {
@@ -175,7 +191,7 @@ impl Admission for Fixture {
         self.engine.prepare(p)
     }
     fn release<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
-        self.engine.cleanup(p)
+        Box::pin(self.release_and_probe(p))
     }
 }
 impl ResourceLifecycle for Fixture {
@@ -191,10 +207,10 @@ impl ResourceLifecycle for Fixture {
             Ok(())
         })
     }
-    fn cleanup<'a>(&'a self, _: &'a AdmissionPermit) -> Call<'a, ()> {
+    fn cleanup<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
         Box::pin(async move {
             self.cleaned.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            self.release_and_probe(p).await
         })
     }
 }
@@ -495,4 +511,123 @@ async fn live_cancel_releases_after_restart_owner_read_error() -> ResultTest {
     wait_for_stop(&f, &id).await?;
     assert_eq!(ctx.snap().state, RunState::Cancelled);
     verify_capacity(&f, id).await
+}
+
+#[tokio::test]
+async fn replacement_requires_matching_terminal_checkpoint() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    let mut r = f.request.clone();
+    r.context.attempt = 2.try_into()?;
+    r.predecessor_run_id = Some(id.clone());
+    assert!(matches!(f.admit(&r).await, Err(EngineError::Conflict(_))));
+    f.engine.cancel_run(&id, Actor::Owner).await?;
+    f.restart().await?;
+    for (key, value) in [
+        ("workspace_id", "other"),
+        ("repo_id", "other"),
+        ("predecessor_run_id", "missing"),
+        ("issue_uuid", "81a29442-b59a-4508-99cf-0865702f6301"),
+    ] {
+        let mut bad = serde_json::to_value(&r)?;
+        bad[key] = json!(value);
+        assert!(
+            matches!(
+                f.admit(&serde_json::from_value(bad)?).await,
+                Err(EngineError::Conflict(_))
+            ),
+            "{key}"
+        );
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    // Move the WAL and shared memory too, so SQLite cannot recover the original.
+    let dir = f.engine.shared.run_db_dir(&id);
+    let db = dir.join("run.db");
+    let backup = dir.with_extension("backup");
+    std::fs::rename(&dir, &backup)?;
+    std::fs::create_dir(&dir)?;
+    std::fs::write(&db, b"corrupt checkpoint")?;
+    let mut competitor = r.clone();
+    competitor.context.attempt = 3.try_into()?;
+    f.competitor = Some(Binding {
+        claim_key: competitor.claim_key()?,
+        run_id: RunId::parse("competitor")?,
+        identity: serde_json::to_value(&competitor.context)?,
+        policy: json!({"predecessor_run_id":id}),
+    });
+    let result = f.admit(&r).await;
+    assert!(
+        matches!(result, Err(EngineError::Conflict(_))),
+        "{result:?}"
+    );
+    assert_eq!(f.hub().list_runs(None).await?.len(), 1);
+    std::fs::remove_dir_all(&dir)?;
+    std::fs::rename(backup, dir)?;
+    f.denied.store(true, Ordering::SeqCst);
+    assert!(matches!(f.admit(&r).await, Err(EngineError::Conflict(_))));
+    f.denied.store(false, Ordering::SeqCst);
+    f.competitor = None;
+    assert!(matches!(
+        f.admit(&competitor).await,
+        Err(EngineError::Conflict(_))
+    ));
+    let next = f.admit(&r).await?;
+    assert_ne!(next.state, ExecutionState::Held);
+    assert_eq!(f.admit(&r).await?.run_id, next.run_id);
+    r.predecessor_run_id = None;
+    assert!(matches!(f.admit(&r).await, Err(EngineError::Conflict(_))));
+    f.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inferred_batch_retries_without_rebinding() -> ResultTest {
+    let mut f = Fixture::new().await?;
+    let id = parked(&f).await?;
+    f.engine.cancel_run(&id, Actor::Owner).await?;
+    f.restart().await?;
+    let mut r = f.request.clone();
+    r.context.attempt = 2.try_into()?;
+    r.issue_requirements = serde_json::from_value(
+        json!({"71a29442-b59a-4508-99cf-0865702f6301":["a"],"81a29442-b59a-4508-99cf-0865702f6301":["b"]}),
+    )?;
+    let path = f.engine.options().hub_home.join("resources.json");
+    let bytes = std::fs::read(&path)?;
+    let mut config: Value = serde_json::from_slice(&bytes)?;
+    config["capacity"]["provider"] = json!(0);
+    std::fs::write(&path, config.to_string())?;
+    assert!(f.admit(&r).await.is_err());
+    let key = r.claim_key()?;
+    let binding = f
+        .hub()
+        .execution_read(move |reader| reader.by_key(&key))
+        .await?
+        .ok_or("claim")?
+        .binding;
+    assert_eq!(binding.policy["predecessor_run_id"], json!(id));
+    assert_eq!(
+        binding.policy["issue_requirements"],
+        json!(r.issue_requirements)
+    );
+    std::fs::write(path, bytes)?;
+    let mut changed = r.clone();
+    changed.predecessor_run_id = Some(id);
+    assert!(matches!(
+        f.admit(&changed).await,
+        Err(EngineError::Conflict(_))
+    ));
+    changed = r.clone();
+    changed.issue_requirements.clear();
+    assert!(matches!(
+        f.admit(&changed).await,
+        Err(EngineError::Conflict(_))
+    ));
+    let accepted = f.admit(&r).await?;
+    assert_ne!(accepted.state, ExecutionState::Held);
+    assert_eq!(accepted.run_id, binding.run_id);
+    f.restart().await?;
+    assert_eq!(f.admit(&r).await?.run_id, accepted.run_id);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 3);
+    f.engine.shutdown().await;
+    Ok(())
 }

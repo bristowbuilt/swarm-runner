@@ -21,6 +21,8 @@ fn inventory(h: &Hub, repo: &str) -> Res<()> {
     };
     #[cfg(not(unix))]
     let identity = (0, 0);
+    git(&h.repo, &["config", "core.autocrlf", "false"])?;
+    git(&h.repo, &["config", "core.eol", "lf"])?;
     let slots = json!({"provider":1,"xcode":0,"simulator":0});
     let bundle = json!({"policy":config(repo)["policy"],"paths":["."],"slots":slots,"max_cost_usd":10,"mount":h.home,"mount_identity":identity,"large_build":false,"prerequisites":[],
         "recovery":{"models":["anthropic/claude-sonnet"],"owned_paths":["src/**"],"max_cost_usd":10,
@@ -92,6 +94,12 @@ async fn isolated_reconnect_and_replay() -> Res<()> {
         let mut admit = c.clone();
         admit["title"] = json!("Synthetic");
         admit["goal"] = json!("private fixture goal");
+        let legacy: swarm_engine::execution::AdmitRunRequest =
+            serde_json::from_value(admit.clone())?;
+        assert_eq!(
+            serde_json::to_vec(&serde_json::to_value(legacy)?)?,
+            serde_json::to_vec(&admit)?
+        );
         let mut bad = admit.clone();
         bad["owner"] = Value::Null;
         for (name, args) in [
@@ -164,14 +172,32 @@ async fn isolation(h: &Hub, t: &HubMcpTarget, repo: &str) -> Res<()> {
     assert!(rpc(t, "", json!({})).await?.is_null());
     let mut settings = config(repo);
     save(h, &settings)?;
+    let tools = rpc(t, "", json!({})).await?;
+    let tools = tools.as_array().ok_or("missing tools")?;
     assert_eq!(
-        rpc(t, "", json!({}))
-            .await?
-            .as_array()
-            .ok_or("missing tools")?
-            .len(),
-        4
+        tools.iter().map(|v| &v["name"]).collect::<Vec<_>>(),
+        [
+            "admit_run_v1",
+            "execution_snapshot_v1",
+            "execution_events_v1",
+            "recover_run_v1"
+        ]
     );
+    let schema = &tools[0]["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    for (key, kind) in [
+        ("predecessor_run_id", "string"),
+        ("issue_requirements", "object"),
+    ] {
+        assert_eq!(schema["properties"][key]["type"], kind);
+        assert!(
+            !schema["required"]
+                .as_array()
+                .ok_or("required")?
+                .contains(&json!(key))
+        );
+    }
+    assert_eq!(schema["required"].as_array().ok_or("required")?.len(), 10);
     for user in ["a", "b"] {
         let credential = format!("SwarmPrivate {}", user.repeat(40));
         let tools = stream(t, "", json!({}), &credential).await?;
@@ -219,6 +245,137 @@ async fn check_events(target: &HubMcpTarget, mut args: Value, approved: bool) ->
         assert!(kinds.contains(&json!("recovery_applied")));
     } else {
         assert!(kinds.contains(&json!("decision_refused")));
+    }
+    Ok(())
+}
+
+async fn execution_hub(quota: bool) -> Res<Hub> {
+    use swarm_core::{
+        ports::DriverKind,
+        types::{RoleId, UsageMetrics, VerifierLens},
+    };
+    use swarm_drivers::{DriverError, MockDriverExecutor};
+    let mut h = Hub::new().await?;
+    h.shutdown().await;
+    let driver = MockDriverExecutor::with_handler(move |req| {
+        if quota {
+            let mut result = MockDriverExecutor::quota_exhausted();
+            result.usage.cost_usd = Some(0.01);
+            return Ok(result);
+        }
+        let text = match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if req.prompt.contains("tool `submit_spec_brief`") => {
+                json!({"requirements":[{"id":"R1","summary":"Deliver task","source":"goal"}],"invariants":[{"id":"I1","rule":"Keep clean","source":"goal"}],"existing_patterns":[],"non_goals":[]})
+            }
+            (RoleId::Coordinator, _) => {
+                json!({"tickets":[{"id":"t1","title":"Ticket","goal":"build","owned_paths":["src/t1.*"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]})
+            }
+            (RoleId::Builder, _) => {
+                std::fs::write(std::path::Path::new(&req.workspace_path).join("src/t1.rs"),
+                "fn value()->u8{1}\n#[test] fn test_s1(){assert_eq!(value(),1);}\n#[test] fn test_s2(){assert_ne!(value(),0);}\n#[test] fn test_s3(){assert!(value()>0);}\n")
+                    .map_err(|e|DriverError::Protocol(e.to_string()))?;
+                json!({"summary":"built","scenario_tests":[{"scenario":"s1","test":"test_s1"},{"scenario":"s2","test":"test_s2"},{"scenario":"s3","test":"test_s3"}]})
+            }
+            (_, Some(VerifierLens::PlanReview)) => json!({"verdict":"approve"}),
+            (_, Some(VerifierLens::BlindJudge)) => {
+                json!({"findings":[],"reviewed_files":["src/t1.rs"]})
+            }
+            _ => json!({"approved":true,"summary":"ok","reviewed_files":["src/t1.rs"]}),
+        };
+        Ok(MockDriverExecutor::completed(
+            &format!("sess-{}", req.member),
+            &text.to_string(),
+            UsageMetrics {
+                cost_usd: Some(0.01),
+                ..UsageMetrics::default()
+            },
+        ))
+    });
+    h.service = Arc::new(
+        swarm_app::AppService::open(
+            crate::common::base_engine_opts(&h.home, vec![DriverKind::ClaudeCli]),
+            Arc::new(driver),
+            swarm_checks::ProjectCheckRegistry::new(),
+            Arc::clone(&h.github) as Arc<dyn swarm_github::GithubClient>,
+        )
+        .await?,
+    );
+    Ok(h)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_receipt_requires_every_issue() -> Res<()> {
+    for (http, quota) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = execution_hub(quota).await?;
+        let repo = h
+            .service
+            .engine()
+            .register_repo(&h.repo, None)
+            .await?
+            .id
+            .to_string();
+        inventory(&h, &repo)?;
+        save(&h, &config(&repo))?;
+        let listener = bind_loopback(0).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
+        let target = if http {
+            HubMcpTarget::Http(
+                HubHttpClient::connect_scoped(&url, &h.home)
+                    .await?
+                    .ok_or("hub")?,
+            )
+        } else {
+            HubMcpTarget::Local(Arc::clone(&h.service))
+        };
+        let first = "71a29442-b59a-4508-99cf-0865702f6301";
+        let second = "81a29442-b59a-4508-99cf-0865702f6301";
+        let mut c = json!({"workspace_id":"ws","repo_id":repo,"policy_version":"v1","attempt":1,"issue_uuid":first,"brief_revision":"rev","base_sha":git(&h.repo,&["rev-parse","HEAD"])?,"correlation_id":"c"});
+        let mut admit = c.clone();
+        admit["title"] = json!("Batch");
+        admit["goal"] = json!("Deliver task");
+        admit["issue_requirements"] = json!({(first):["R1"],(second):["R2"]});
+        let reply = rpc(&target, "admit_run_v1", admit.clone()).await?;
+        let id = reply["run_id"].as_str().ok_or("admission")?;
+        assert_eq!(rpc(&target, "admit_run_v1", admit).await?["run_id"], id);
+        c["run_id"] = json!(id);
+        h.wait_state(id, |s| {
+            s == swarm_core::scheduler::RunState::Paused || s.is_terminal()
+        })
+        .await?;
+        let raw = rpc(&target, "execution_snapshot_v1", c).await?;
+        if quota {
+            assert_eq!(raw["decisions"][0]["private_only"], false, "{raw}");
+            assert_eq!(raw["decisions"][0]["blocker_reason"], "environment_fault");
+            server.abort();
+            h.shutdown().await;
+            continue;
+        }
+        let mut view: swarm_engine::execution::ExecutionSnapshotReply =
+            serde_json::from_value(raw.clone())?;
+        let receipt = view
+            .receipt
+            .as_mut()
+            .ok_or_else(|| format!("missing receipt {raw}"))?;
+        assert_eq!(receipt.issue_evidence.len(), 2);
+        assert_eq!(json!(receipt.issue_evidence[0].issue_uuid), first);
+        assert!(receipt.issue_evidence[0].covered);
+        assert_eq!(json!(receipt.issue_evidence[1].issue_uuid), second);
+        assert!(!receipt.issue_evidence[1].covered);
+        // Isolate the coverage gate from the fixture's single-family council and landing.
+        receipt.landed = true;
+        receipt.approved = true;
+        for verdict in &mut receipt.verdicts {
+            verdict.status = "approved".into();
+        }
+        let (base, head) = (receipt.base_sha.clone(), receipt.result_sha.clone());
+        view.state = swarm_engine::execution::ExecutionState::Completed;
+        view.decisions.clear();
+        assert!(!view.verified_delivery(&base, &head));
+        view.receipt.as_mut().ok_or("receipt")?.issue_evidence[1].covered = true;
+        assert!(view.verified_delivery(&base, &head));
+        server.abort();
+        h.shutdown().await;
     }
     Ok(())
 }

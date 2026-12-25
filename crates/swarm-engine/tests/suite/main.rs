@@ -22,6 +22,7 @@ mod pause_drills;
 mod plan_gate;
 mod quota_failover;
 mod refused_tool_retry;
+mod replacement_continuity;
 mod respec;
 mod restart_gc;
 mod review_coverage;

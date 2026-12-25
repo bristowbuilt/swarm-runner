@@ -269,6 +269,19 @@ impl WorkflowScheduler {
                 )?;
                 handle_final_checks_completed(snapshot, results)
             }
+            SchedulerEvent::CouncilScopeRecorded {
+                round_id,
+                disposition,
+                scope_base_sha,
+            } => {
+                require_state(snapshot, RunState::BlindCouncil, "CouncilScopeRecorded")?;
+                crate::scheduler_council::record_scope(
+                    snapshot,
+                    &round_id,
+                    disposition,
+                    scope_base_sha,
+                )
+            }
             SchedulerEvent::CouncilJudgeFamilyRotated {
                 round_id,
                 judge,
