@@ -576,3 +576,40 @@ async fn released_initial_launch_allows_new_attempt() -> TestResult {
     assert_eq!(hub.claim_admission(next.clone()).await?, (next, true));
     Ok(())
 }
+
+#[tokio::test]
+async fn released_replacements_leave_terminal_predecessor_available() -> TestResult {
+    use serde_json::json;
+    use swarm_store::execution::Binding;
+    let (_dir, _path, hub) = hub_store().await?;
+    hub.register_repo(&repo("repo-a", "/src/a")?).await?;
+    let mut prior = run("previous", "repo-a")?;
+    prior.state = RunState::Cancelled;
+    let original = Binding {
+        claim_key: "original".into(),
+        run_id: prior.id.clone(),
+        identity: json!({"workspace_id":"ws","repo_id":"repo-a","issue_uuid":"issue"}),
+        policy: json!({"resource":"scope"}),
+    };
+    hub.claim_admission(original.clone()).await?;
+    hub.create_run(&prior).await?;
+    for key in ["explicit", "inferred", "retry"] {
+        let mut request = Binding {
+            claim_key: key.into(),
+            run_id: RunId::parse(key)?,
+            ..original.clone()
+        };
+        if key == "explicit" {
+            request.policy["predecessor_run_id"] = json!(prior.id);
+        }
+        let (binding, fresh) = hub.claim_admission(request).await?;
+        assert!(fresh);
+        assert_eq!(binding.policy["predecessor_run_id"], json!(prior.id));
+        hub.execution_write(move |w| {
+            let lease = w.reserve(&binding, &format!("scope:{key}"), 0, i64::MAX)?;
+            w.release(&lease)
+        })
+        .await?;
+    }
+    Ok(())
+}

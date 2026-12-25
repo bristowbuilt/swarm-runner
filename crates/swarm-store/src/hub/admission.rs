@@ -10,7 +10,8 @@ fn conflict() -> StoreError {
 
 // A successor's immutable policy is the lock. Include in-flight claims so a
 // second writer cannot skip a replacement while its run row is still absent.
-// Initial claims without a run cease blocking after denial or scope release.
+// A denied replacement retains its slot for retry. A released launch without
+// a run must disappear from both the predecessor and successor lookups.
 // A missing scope row can still mean the first writer is about to reserve.
 fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Result<(), StoreError> {
     let c = &candidate.identity;
@@ -25,22 +26,26 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
     if !candidate.policy.is_object() {
         return Err(conflict());
     }
-    let sql = "SELECT e.run_id, r.repo_id, r.state, json_extract(e.binding_json,'$.repo_id') AS bound_repo,
-                EXISTS(SELECT 1 FROM execution_reservations WHERE run_id=e.run_id
-                       AND resource NOT GLOB 'execution-request:*') AS active,
-                EXISTS(SELECT 1 FROM execution_claims successor
-                       WHERE json_extract(successor.policy_json,'$.predecessor_run_id')=e.run_id
-                       AND successor.run_id<>?3) AS superseded
+    let sql = "WITH claims AS (
+         SELECT e.run_id, r.repo_id, r.state, r.rowid AS run_order,
+                json_extract(e.binding_json,'$.repo_id') AS bound_repo,
+                json_extract(e.policy_json,'$.predecessor_run_id') AS predecessor
          FROM execution_claims e LEFT JOIN runs r ON r.id=e.run_id
          WHERE json_extract(e.binding_json,'$.workspace_id')=?1
            AND json_extract(e.binding_json,'$.issue_uuid')=?2 AND e.run_id<>?3
-           AND (r.id IS NOT NULL OR json_extract(e.policy_json,'$.predecessor_run_id') IS NOT NULL
-                OR (json_extract(e.state_json,'$.outcomes.admission:denied') IS NOT 1
-                    AND NOT EXISTS(SELECT 1 FROM execution_reservations
-                                   WHERE resource='scope:'||e.run_id AND run_id IS NULL
-                                   AND fence > COALESCE(json_extract(e.state_json,
-                                       '$.outcomes.admission:prior_fence'),0))))
-         ORDER BY r.id IS NULL DESC, r.rowid DESC LIMIT 1";
+           AND (r.id IS NOT NULL OR CASE
+                WHEN json_extract(e.state_json,'$.outcomes.admission:denied') IS 1
+                THEN json_extract(e.policy_json,'$.predecessor_run_id') IS NOT NULL
+                ELSE NOT EXISTS(SELECT 1 FROM execution_reservations
+                                WHERE resource='scope:'||e.run_id AND run_id IS NULL
+                                  AND fence > COALESCE(json_extract(e.state_json,
+                                      '$.outcomes.admission:prior_fence'),0))
+                END))
+         SELECT c.*,
+                EXISTS(SELECT 1 FROM execution_reservations WHERE run_id=c.run_id
+                       AND resource NOT GLOB 'execution-request:*') AS active,
+                EXISTS(SELECT 1 FROM claims WHERE predecessor=c.run_id) AS superseded
+         FROM claims c ORDER BY run_order IS NULL DESC, run_order DESC LIMIT 1";
     let previous = query_opt(
         writer.conn(),
         sql,
