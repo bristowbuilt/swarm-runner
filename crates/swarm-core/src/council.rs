@@ -147,6 +147,40 @@ pub enum CouncilOutcome {
     },
 }
 
+/// The diff selected before dispatching the first judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilScopeDisposition {
+    InitialFull,
+    Scoped,
+    FallbackMissingPreviousHead,
+    FallbackIdenticalHead,
+    FallbackNonAncestor,
+    FallbackAncestryCheckFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedDefectRef {
+    pub origin_run_id: crate::ids::RunId,
+    pub round_id: String,
+    pub finding_id: u64,
+    pub severity: FindingSeverity,
+    pub file_path: String,
+    pub summary: String,
+}
+
+/// Mutually exclusive finding counts, independent of round status.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilRoundSummary {
+    pub confirmed_p0: usize,
+    pub confirmed_p1: usize,
+    pub duplicate: usize,
+    pub false_positive: usize,
+    pub out_of_scope: usize,
+    pub advisory_p2: usize,
+    pub unaudited_blocking: usize,
+}
+
 /// State machine for one blind council evaluation + Stage-2 trace audit round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilRound {
@@ -170,6 +204,8 @@ pub struct CouncilRound {
     /// re-verification after a council fix (`None` on `council-1` or full-diff rounds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_base_sha: Option<CommitSha>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_disposition: Option<CouncilScopeDisposition>,
 }
 
 impl CouncilRound {
@@ -225,7 +261,24 @@ impl CouncilRound {
             dropped_judges: Vec::new(),
             judge_coverage: BTreeMap::new(),
             scope_base_sha: None,
+            scope_disposition: None,
         })
+    }
+
+    pub fn summary(&self) -> CouncilRoundSummary {
+        let mut counts = CouncilRoundSummary::default();
+        for finding in &self.findings {
+            match (finding.severity, finding.audit_verdict) {
+                (FindingSeverity::P2, _) => counts.advisory_p2 += 1,
+                (FindingSeverity::P0, Some(AuditVerdict::Confirmed)) => counts.confirmed_p0 += 1,
+                (FindingSeverity::P1, Some(AuditVerdict::Confirmed)) => counts.confirmed_p1 += 1,
+                (_, Some(AuditVerdict::Duplicate)) => counts.duplicate += 1,
+                (_, Some(AuditVerdict::FalsePositive)) => counts.false_positive += 1,
+                (_, Some(AuditVerdict::OutOfScope)) => counts.out_of_scope += 1,
+                (_, None) => counts.unaudited_blocking += 1,
+            }
+        }
+        counts
     }
 
     /// Number of judges this round started with before any owner drop.

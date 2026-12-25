@@ -51,6 +51,11 @@ pub(crate) fn open_surviving_findings_card(
         .as_mut()
         .ok_or_else(|| CoreError::CorruptState("missing CouncilRound".to_owned()))?;
     round.status = CouncilStatus::Escalated;
+    crate::scheduler_council::record_defects(
+        round,
+        &snapshot.run_id,
+        &mut snapshot.unresolved_defects,
+    );
     let can_grant_fix = round.fix_round < MAX_COUNCIL_FIX_ROUNDS_LIMIT;
     let intro = if can_grant_fix {
         "Choose `Grant One More Fix Round` to run another fix round, `Re-run Judges`".to_owned()

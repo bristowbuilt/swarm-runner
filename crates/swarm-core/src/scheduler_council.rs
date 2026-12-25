@@ -1,7 +1,8 @@
 use crate::controls::DecisionChoice;
 use crate::council::{
-    AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilStatus, JudgeFindingInput,
-    ReviewCoverage, confirmed_blocking_blind_summary,
+    AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilScopeDisposition,
+    CouncilStatus, JudgeFindingInput, ReviewCoverage, UnresolvedDefectRef,
+    confirmed_blocking_blind_summary,
 };
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
@@ -106,6 +107,40 @@ fn active_round_mut<'a>(
     }
 }
 
+pub(crate) fn record_scope(
+    snapshot: &mut RunSnapshot,
+    round_id: &str,
+    disposition: CouncilScopeDisposition,
+    scope_base_sha: Option<CommitSha>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let round = active_round_mut(snapshot, round_id)?;
+    let invalid = |reason| {
+        CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "CouncilScopeRecorded",
+            reason,
+        )
+    };
+    let base = if disposition == CouncilScopeDisposition::Scoped {
+        Some(
+            scope_base_sha
+                .or_else(|| round.scope_base_sha.clone())
+                .ok_or_else(|| invalid("scoped review requires a base SHA"))?,
+        )
+    } else {
+        None
+    };
+    if let Some(saved) = round.scope_disposition {
+        if saved != disposition || round.scope_base_sha != base {
+            return Err(invalid("council scope already recorded"));
+        }
+    } else {
+        round.scope_base_sha = base;
+        round.scope_disposition = Some(disposition);
+    }
+    Ok(Vec::new())
+}
+
 pub(crate) fn handle_council_judge_rotated(
     snapshot: &mut RunSnapshot,
     round_id: &str,
@@ -160,6 +195,36 @@ pub(crate) fn handle_council_audit(
     apply_council_outcome(snapshot, prev_status, outcome)
 }
 
+pub(crate) fn record_defects(
+    round: &CouncilRound,
+    run_id: &crate::ids::RunId,
+    defects: &mut Vec<UnresolvedDefectRef>,
+) {
+    if round.status == CouncilStatus::Passed && round.confirmed_blocking().next().is_none() {
+        defects.clear();
+        return;
+    }
+    // A grant followed by another escalation can revisit the same findings.
+    let recorded: std::collections::BTreeSet<_> = defects
+        .iter()
+        .filter(|d| &d.origin_run_id == run_id && d.round_id == round.id)
+        .map(|d| d.finding_id)
+        .collect();
+    defects.extend(
+        round
+            .confirmed_blocking()
+            .filter(|f| !recorded.contains(&f.id))
+            .map(|f| UnresolvedDefectRef {
+                origin_run_id: run_id.clone(),
+                round_id: round.id.clone(),
+                finding_id: f.id,
+                severity: f.severity,
+                file_path: f.file_path.clone(),
+                summary: f.summary.clone(),
+            }),
+    );
+}
+
 pub(crate) fn apply_council_outcome(
     snapshot: &mut RunSnapshot,
     prev_status: CouncilStatus,
@@ -169,6 +234,12 @@ pub(crate) fn apply_council_outcome(
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
     let round_id = round.id.clone();
+    if matches!(
+        outcome,
+        CouncilOutcome::Passed { .. } | CouncilOutcome::IncompleteCoverage { .. }
+    ) {
+        record_defects(round, &snapshot.run_id, &mut snapshot.unresolved_defects);
+    }
     match outcome {
         CouncilOutcome::WaitingForJudges => Ok(Vec::new()),
         CouncilOutcome::NeedsTraceAudit if prev_status == CouncilStatus::Auditing => Ok(Vec::new()),

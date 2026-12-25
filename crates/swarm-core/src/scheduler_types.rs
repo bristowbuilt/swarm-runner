@@ -184,6 +184,9 @@ pub struct RunSnapshot {
     /// `TicketsAppended`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prev_council_findings: Vec<PriorCouncilFinding>,
+    /// Uncapped lineage retained across ticket additions and replacement runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_defects: Vec<crate::council::UnresolvedDefectRef>,
 }
 
 impl RunSnapshot {
@@ -248,6 +251,7 @@ impl RunSnapshot {
             spec_brief: None,
             prev_council_head: None,
             prev_council_findings: Vec::new(),
+            unresolved_defects: Vec::new(),
         })
     }
 

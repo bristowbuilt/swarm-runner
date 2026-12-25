@@ -93,12 +93,12 @@ fn rotation(id: &str, seat: &str, from_family: ModelFamily) -> R<SchedulerEvent>
 }
 
 fn rejected(snap: &mut RunSnapshot, event: SchedulerEvent) {
-    let before = snap.council.clone();
+    let before = snap.clone();
     assert!(matches!(
         adv(snap, event),
         Err(CoreError::InvalidTransition { .. })
     ));
-    assert_eq!(snap.council, before);
+    assert_eq!(snap, &before);
 }
 
 #[test]
@@ -197,5 +197,182 @@ fn rotation_discards_only_replaced_seat_progress() -> R {
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn summary_separates_verdicts_and_advisories() -> R {
+    use swarm_core::council::{
+        AuditVerdict::{FalsePositive, OutOfScope},
+        CouncilRoundSummary,
+    };
+    let mut snap = council(0, 3)?;
+    judge(
+        &mut snap,
+        0,
+        [P0, P1, P0, P1, P0, FindingSeverity::P2, P1]
+            .into_iter()
+            .map(|s| finding(s, "a"))
+            .collect(),
+    )?;
+    judge(&mut snap, 1, vec![])?;
+    audit(&mut snap, 1, "auditor-1", Confirmed)?;
+    assert_eq!(
+        snap.council.as_ref().ok_or("round")?.summary(),
+        CouncilRoundSummary {
+            confirmed_p0: 1,
+            advisory_p2: 1,
+            unaudited_blocking: 5,
+            ..CouncilRoundSummary::default()
+        }
+    );
+    for (id, verdict) in (2..).zip([Confirmed, Duplicate, FalsePositive, OutOfScope]) {
+        audit(&mut snap, id, "auditor-1", verdict)?;
+    }
+    assert_eq!(
+        snap.council.ok_or("round")?.summary(),
+        CouncilRoundSummary {
+            confirmed_p0: 1,
+            confirmed_p1: 1,
+            duplicate: 1,
+            false_positive: 1,
+            out_of_scope: 1,
+            advisory_p2: 1,
+            unaudited_blocking: 1
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn scope_wire_names_and_legacy_defaults() -> R {
+    use swarm_core::council::{CouncilRound, CouncilScopeDisposition as Scope};
+    for (scope, name) in [
+        (Scope::InitialFull, "initial_full"),
+        (Scope::Scoped, "scoped"),
+        (
+            Scope::FallbackMissingPreviousHead,
+            "fallback_missing_previous_head",
+        ),
+        (Scope::FallbackIdenticalHead, "fallback_identical_head"),
+        (Scope::FallbackNonAncestor, "fallback_non_ancestor"),
+        (
+            Scope::FallbackAncestryCheckFailed,
+            "fallback_ancestry_check_failed",
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(scope)?, name);
+        assert_eq!(serde_json::from_value::<Scope>(name.into())?, scope);
+    }
+    let wire = serde_json::to_value(council(0, 3)?)?;
+    assert!(wire.get("unresolved_defects").is_none());
+    assert_eq!(
+        serde_json::from_value::<RunSnapshot>(wire.clone())?.unresolved_defects,
+        Vec::new()
+    );
+    let round = serde_json::from_value::<CouncilRound>(wire["council"].clone())?;
+    assert_eq!(round.scope_disposition, None);
+    assert!(
+        serde_json::to_value(round)?
+            .get("scope_disposition")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn scope_is_write_once_for_active_round() -> R {
+    use swarm_core::council::CouncilScopeDisposition::{FallbackNonAncestor, Scoped};
+    let event = |id: &str, disposition, scope_base_sha| SchedulerEvent::CouncilScopeRecorded {
+        round_id: id.into(),
+        disposition,
+        scope_base_sha,
+    };
+    let mut snap = council(1, 3)?;
+    let id = "council-1";
+    let scoped = event(id, Scoped, None);
+    let fallback = event(id, FallbackNonAncestor, None);
+    snap.state = RunState::FinalVerification;
+    rejected(&mut snap, fallback.clone());
+    snap.state = RunState::BlindCouncil;
+    rejected(&mut snap, event("old", Scoped, None));
+    let mut full = snap.clone();
+    adv(&mut full, fallback.clone())?;
+    let round = full.council.ok_or("round")?;
+    assert_eq!(round.scope_disposition, Some(FallbackNonAncestor));
+    assert_eq!(round.scope_base_sha, None);
+    assert_eq!(adv(&mut snap, scoped.clone())?, Vec::new());
+    let saved = snap.council.clone().ok_or("round")?;
+    assert_eq!(saved.scope_disposition, Some(Scoped));
+    assert_eq!(saved.scope_base_sha, Some(sha('5')?));
+    adv(&mut snap, scoped)?;
+    rejected(&mut snap, fallback);
+    rejected(&mut snap, event(id, Scoped, Some(sha('6')?)));
+    assert_eq!(snap.council, Some(saved));
+    let mut unset = council(0, 3)?;
+    adv(&mut unset, event(id, Scoped, Some(sha('6')?)))?;
+    assert_eq!(
+        unset.council.ok_or("round")?.scope_base_sha,
+        Some(sha('6')?)
+    );
+    Ok(())
+}
+
+#[test]
+fn unresolved_lineage_survives_append_until_clean_pass() -> R {
+    use swarm_core::types::MAX_COUNCIL_FIX_ROUNDS_LIMIT as LIMIT;
+    let mut snap = council(LIMIT, LIMIT)?;
+    let mut input = finding(P1, "src/a.rs");
+    input.summary = "x".repeat(501);
+    judge(&mut snap, 0, vec![input.clone(); 21])?;
+    judge(&mut snap, 1, vec![])?;
+    for id in 1..=21 {
+        audit(&mut snap, id, "auditor-1", Confirmed)?;
+    }
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.unresolved_defects.len(), 21);
+    for (id, d) in (1..).zip(&snap.unresolved_defects) {
+        assert_eq!(d.origin_run_id, snap.run_id);
+        assert_eq!(d.round_id, "council-1");
+        assert_eq!(d.finding_id, id);
+        assert_eq!(d.severity, P1);
+        assert_eq!(d.file_path, input.file_path);
+        assert_eq!(d.summary, input.summary);
+    }
+    let mut next = council(0, 3)?;
+    next.run_id = swarm_core::ids::RunId::parse("replacement")?;
+    next.unresolved_defects.clone_from(&snap.unresolved_defects);
+    adv(
+        &mut next,
+        SchedulerEvent::TicketsAppended {
+            tickets: vec![ticket("t2", &["src/b.rs"], &[])?],
+        },
+    )?;
+    assert_eq!(next.unresolved_defects, snap.unresolved_defects);
+    finish_ticket(&mut next, "t2", "unused", '2')?;
+    pass_final_checks(&mut next)?;
+    judge(&mut next, 0, vec![])?;
+    judge(&mut next, 1, vec![])?;
+    assert_eq!(next.state, RunState::Completed);
+    assert_eq!(next.unresolved_defects, Vec::new());
+
+    let mut escalated = council(LIMIT, LIMIT)?;
+    escalated.run_id = next.run_id;
+    escalated
+        .unresolved_defects
+        .push(snap.unresolved_defects[0].clone());
+    judge(&mut escalated, 0, vec![finding(P0, "a"), finding(P1, "b")])?;
+    judge(&mut escalated, 1, vec![])?;
+    audit(&mut escalated, 1, "auditor-1", Confirmed)?;
+    audit(&mut escalated, 2, "auditor-1", Confirmed)?;
+    assert_eq!(escalated.state, RunState::Paused);
+    assert_eq!(
+        escalated
+            .unresolved_defects
+            .iter()
+            .map(|d| d.severity)
+            .collect::<Vec<_>>(),
+        [P1, P0, P1]
+    );
     Ok(())
 }

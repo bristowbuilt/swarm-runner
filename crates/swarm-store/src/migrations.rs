@@ -18,7 +18,7 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 15;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 16;
 
 /// Single folded schema spec for `run.db`.
 pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
@@ -141,7 +141,8 @@ CREATE TABLE run_meta (
     unreported_cost_turns INTEGER NOT NULL DEFAULT 0,
     spec_brief_json TEXT,
     prev_council_head TEXT,
-    prev_council_findings_json TEXT NOT NULL DEFAULT '[]'
+    prev_council_findings_json TEXT NOT NULL DEFAULT '[]',
+    unresolved_defects_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE tickets (
     id TEXT PRIMARY KEY,
@@ -242,6 +243,7 @@ CREATE TABLE council_rounds (
     dropped_judges_json TEXT NOT NULL DEFAULT '[]',
     judge_coverage_json TEXT NOT NULL DEFAULT '{}',
     scope_base_sha TEXT,
+    scope_disposition TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE council_findings (

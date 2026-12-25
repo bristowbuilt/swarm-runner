@@ -180,6 +180,12 @@ pub enum SchedulerEvent {
     FinalChecksCompleted {
         results: Vec<FinalCheckResult>,
     },
+    CouncilScopeRecorded {
+        round_id: String,
+        disposition: crate::council::CouncilScopeDisposition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_base_sha: Option<CommitSha>,
+    },
     CouncilJudgeFamilyRotated {
         round_id: String,
         judge: MemberName,
