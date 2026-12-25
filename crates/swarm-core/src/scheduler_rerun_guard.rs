@@ -453,6 +453,13 @@ pub(crate) fn clear_stale_followup(snapshot: &mut RunSnapshot, action: &Schedule
         }
         _ => {}
     };
+    visit_recorded_actions(snapshot, strip);
+}
+
+pub(crate) fn visit_recorded_actions(
+    snapshot: &mut RunSnapshot,
+    strip: impl Fn(&mut SchedulerAction),
+) {
     for stored in snapshot.step_reruns.values_mut() {
         strip(stored);
     }

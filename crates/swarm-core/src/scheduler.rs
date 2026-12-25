@@ -10,7 +10,7 @@ use crate::scheduler_control_rules::{
 use crate::scheduler_controls::handle_step_rerun_requested;
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
-    handle_council_judge,
+    handle_council_judge, handle_council_judge_rotated,
 };
 use crate::scheduler_fence::handle_ticket_fence_expanded;
 use crate::scheduler_final::{
@@ -268,6 +268,16 @@ impl WorkflowScheduler {
                     "FinalChecksCompleted",
                 )?;
                 handle_final_checks_completed(snapshot, results)
+            }
+            SchedulerEvent::CouncilJudgeFamilyRotated {
+                round_id,
+                judge,
+                from_family,
+                to_family,
+            } => {
+                let event_name = "CouncilJudgeFamilyRotated";
+                require_state(snapshot, RunState::BlindCouncil, event_name)?;
+                handle_council_judge_rotated(snapshot, &round_id, &judge, &from_family, to_family)
             }
             SchedulerEvent::CouncilJudgeSubmitted {
                 round_id,

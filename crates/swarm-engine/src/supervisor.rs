@@ -29,7 +29,12 @@ use swarm_store::MemberSessionRow;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
+use crate::model_router::ModelChoice;
+
+#[path = "supervisor_failover.rs"]
+mod failover;
+#[path = "supervisor_route.rs"]
+mod routing;
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
 use crate::turn_attempt::{delivery_correction, minutes, usd_to_micros};
@@ -111,6 +116,8 @@ impl RunCtx {
         let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
         let mut retry_spec = None;
+        let mut approval = None;
+        let mut failed = None;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
             if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
@@ -125,8 +132,16 @@ impl RunCtx {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
+            let retry = approval.get_or_insert_with(|| self.take_quota_retry(spec));
+            let next = match self.route_turn(spec, &excluded, retry.as_ref()) {
+                Ok(next) => next,
+                Err(err) => {
+                    return self.route_failed(spec, &excluded, failed, err).await;
+                }
+            };
+            failed = None;
             let (cur_choice, cur_record) = self
-                .sync_routed_member(spec, &excluded, &mut active)
+                .sync_routed_member(spec, next, !excluded.is_empty(), &mut active)
                 .await?;
             let attempt_start = Instant::now();
             let activity_guard = self.member_activity.start_turn(&spec.member);
@@ -150,6 +165,10 @@ impl RunCtx {
                 .await;
             let Some(class) = classify_turn_failure(&result) else {
                 crate::context::lock(&self.failover_excluded).remove(&spec.member);
+                if retry.as_ref().is_some_and(|m| m.same_model(cur_choice)) {
+                    crate::context::lock(&self.quota_exhausted_models)
+                        .retain(|m| !m.same_model(cur_choice));
+                }
                 let text = result.map(|o| o.final_text).unwrap_or_default();
                 return Ok(Some(TurnReply {
                     text,
@@ -178,15 +197,9 @@ impl RunCtx {
                     tokio::time::sleep(delay).await;
                 }
                 RecoveryDecision::FailOver => {
-                    if !self.apply_failover(
-                        spec,
-                        (cur_choice, cur_record),
-                        &mut excluded,
-                        step,
-                        &result,
-                    ) {
-                        return Ok(None);
-                    }
+                    *retry = None;
+                    self.exclude_failed_model(spec, cur_choice, class, &mut excluded);
+                    failed = Some((step, result, cur_record.clone()));
                     attempts = 0;
                 }
                 RecoveryDecision::Escalate => {
@@ -198,44 +211,19 @@ impl RunCtx {
         }
     }
 
-    fn initial_excluded(&self, member: &MemberName) -> Vec<ModelChoice> {
-        crate::context::lock(&self.failover_excluded)
-            .get(member)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn apply_failover(
-        &self,
-        spec: &TurnSpec,
-        (cur_choice, cur_record): (&mut ModelChoice, &mut MemberRecord),
-        excluded: &mut Vec<ModelChoice>,
-        step: String,
-        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
-    ) -> bool {
-        excluded.push(cur_choice.clone());
-        let Ok(next) = self.route_turn(spec, excluded) else {
-            crate::context::lock(&self.failover_excluded).remove(&spec.member);
-            self.report_turn_failure(spec, cur_record, step, result);
-            return false;
-        };
-        crate::context::lock(&self.failover_excluded).insert(spec.member.clone(), excluded.clone());
-        cur_record.provider.clone_from(&next.provider);
-        cur_record.model.clone_from(&next.model);
-        cur_record.session_id = None;
-        *cur_choice = next;
-        true
-    }
-
     async fn sync_routed_member<'a>(
         &self,
         spec: &TurnSpec,
-        excluded: &[ModelChoice],
+        next_choice: ModelChoice,
+        failing_over: bool,
         slot: &'a mut Option<(ModelChoice, MemberRecord)>,
     ) -> Result<&'a mut (ModelChoice, MemberRecord), EngineError> {
-        let next_choice = self.route_turn(spec, excluded)?;
         if slot.as_ref().is_none_or(|(c, _)| c != &next_choice) {
-            let next_record = self.member_record(spec, &next_choice).await?;
+            let mut next_record = self.member_record(spec, &next_choice).await?;
+            // A driver change can keep the same provider/model strings.
+            if slot.is_some() || failing_over {
+                next_record.session_id = None;
+            }
             *slot = Some((next_choice, next_record));
         }
         match slot {
@@ -248,45 +236,6 @@ impl RunCtx {
         self.snap()
             .council
             .is_some_and(|c| c.expected_judges.iter().any(|(m, _)| m == judge))
-    }
-
-    fn route_turn(
-        &self,
-        spec: &TurnSpec,
-        exclude: &[ModelChoice],
-    ) -> Result<ModelChoice, EngineError> {
-        let snap = self.snap();
-        let active = snap.active_model_reassignment(&spec.member, spec.role, spec.lens);
-        let override_choice =
-            active.map(|r| choice_for_reassignment(&self.config, &self.available, r));
-        let author_override_matches = spec.role == RoleId::Verifier
-            && spec.avoid_family.as_ref().is_some_and(|avoid| {
-                snap.model_reassignments
-                    .iter()
-                    .any(|r| r.family_rule_override.is_some() && &r.family == avoid)
-            });
-        let override_family_rule =
-            active.is_some_and(|r| r.family_rule_override.is_some()) || author_override_matches;
-        let want_family = if spec.lens == Some(VerifierLens::BlindJudge) {
-            snap.council
-                .as_ref()
-                .and_then(|c| c.expected_judges.iter().find(|(m, _)| m == &spec.member))
-                .map(|(_, f)| f.clone())
-                .or_else(|| spec.want_family.clone())
-        } else {
-            spec.want_family.clone()
-        };
-        let req = RouteRequest {
-            role: spec.role,
-            lens: spec.lens,
-            avoid_family: spec.avoid_family.as_ref(),
-            extra_avoid_families: &spec.extra_avoid_families,
-            want_family: want_family.as_ref(),
-            exclude,
-            override_choice: override_choice.as_ref(),
-            override_family_rule,
-        };
-        route(&self.config, &self.available, &req)
     }
 
     /// The persisted member (keeping its warm session when the model is unchanged).

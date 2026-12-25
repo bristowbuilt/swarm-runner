@@ -33,7 +33,7 @@ impl ModelChoice {
         }
     }
 
-    fn same_model(&self, other: &Self) -> bool {
+    pub(crate) fn same_model(&self, other: &Self) -> bool {
         self.driver == other.driver && self.provider == other.provider && self.model == other.model
     }
 }
@@ -43,7 +43,7 @@ impl ModelChoice {
 pub(crate) struct RouteRequest<'a> {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
-    /// Family of the author/builder whose work a verifier reviews.
+    /// Family of the other author or the member whose work is being reviewed.
     pub avoid_family: Option<&'a ModelFamily>,
     /// Additional families to avoid on a best-effort basis (e.g. `TraceAudit` avoiding
     /// both builder and finding-judge families when a third healthy family exists).
@@ -56,6 +56,70 @@ pub(crate) struct RouteRequest<'a> {
     pub override_choice: Option<&'a ModelChoice>,
     /// True when the owner explicitly overrode cross-family rules for `override_choice`.
     pub override_family_rule: bool,
+}
+
+impl<'a> RouteRequest<'a> {
+    pub(crate) fn author(role: RoleId, pin: Option<&'a ModelChoice>) -> Self {
+        Self {
+            role,
+            lens: None,
+            avoid_family: None,
+            extra_avoid_families: &[],
+            want_family: None,
+            exclude: &[],
+            override_choice: pin,
+            override_family_rule: false,
+        }
+    }
+
+    /// Borrow only the explicit planning model. Coordinator pins still take precedence.
+    pub(crate) fn route_kickoff(
+        &self,
+        config: &EffectiveConfig,
+        available: &[DriverKind],
+        snap: &swarm_core::scheduler::RunSnapshot,
+    ) -> Result<ModelChoice, EngineError> {
+        self.kickoff_with_planner(config, available, snap, None)
+    }
+
+    pub(crate) fn kickoff_with_planner(
+        &self,
+        config: &EffectiveConfig,
+        available: &[DriverKind],
+        snap: &swarm_core::scheduler::RunSnapshot,
+        proposed: Option<ModelChoice>,
+    ) -> Result<ModelChoice, EngineError> {
+        let builder = snap
+            .active_role_reassignment(RoleId::Builder)
+            .map(|r| r.family.clone())
+            .or_else(|| {
+                config
+                    .role_models
+                    .get(&RoleId::Builder)
+                    .filter(|o| available.contains(&o.driver))
+                    .map(|o| classify_model_family(&o.provider, &o.model))
+            });
+        let planner = proposed
+            .or_else(|| {
+                snap.active_role_reassignment(RoleId::SpecAuthor)
+                    .map(|r| choice_for_reassignment(config, available, r))
+            })
+            .or_else(|| {
+                config
+                    .role_models
+                    .get(&RoleId::SpecAuthor)
+                    .map(ModelChoice::from_override)
+            });
+        route_preferred(
+            config,
+            available,
+            &RouteRequest {
+                avoid_family: builder.as_ref().or(self.avoid_family),
+                ..*self
+            },
+            planner,
+        )
+    }
 }
 
 /// The model a zero-config Hub uses for an installed agent CLI.
@@ -144,37 +208,61 @@ pub(crate) fn route(
     available_drivers: &[DriverKind],
     req: &RouteRequest<'_>,
 ) -> Result<ModelChoice, EngineError> {
+    route_preferred(config, available_drivers, req, None)
+}
+
+fn route_reassigned(
+    config: &EffectiveConfig,
+    available_drivers: &[DriverKind],
+    req: &RouteRequest<'_>,
+    reassigned: &ModelChoice,
+) -> Result<ModelChoice, EngineError> {
+    if !available_drivers.contains(&reassigned.driver) {
+        return Err(EngineError::Preflight(format!(
+            "reassigned driver {:?} for {}/{} is not available on this host",
+            reassigned.driver, reassigned.provider, reassigned.model
+        )));
+    }
+    if !req.override_family_rule {
+        if let Some(want) = req.want_family
+            && want != &reassigned.family
+        {
+            return Err(EngineError::Conflict(format!(
+                "reassigned model {}/{} (family {:?}) does not match required judge family \
+                     {want:?} without an owner family-rule override",
+                reassigned.provider, reassigned.model, reassigned.family
+            )));
+        }
+        if req.role == RoleId::Verifier
+            && cross_family_lens(req.lens)
+            && req.avoid_family == Some(&reassigned.family)
+            && configured_models(config, available_drivers)
+                .iter()
+                .any(|c| {
+                    c.family != reassigned.family
+                        && available_drivers.contains(&c.driver)
+                        && !req.exclude.iter().any(|x| x.same_model(c))
+                })
+        {
+            return Err(EngineError::Conflict(format!(
+                "reassigned verifier model {}/{} shares family {:?} with the author it reviews without an owner family-rule override",
+                reassigned.provider, reassigned.model, reassigned.family
+            )));
+        }
+    }
+    Ok(reassigned.clone())
+}
+
+fn route_preferred(
+    config: &EffectiveConfig,
+    available_drivers: &[DriverKind],
+    req: &RouteRequest<'_>,
+    planner: Option<ModelChoice>,
+) -> Result<ModelChoice, EngineError> {
     if let Some(reassigned) = req.override_choice
         && !req.exclude.iter().any(|x| x.same_model(reassigned))
     {
-        if !available_drivers.contains(&reassigned.driver) {
-            return Err(EngineError::Preflight(format!(
-                "reassigned driver {:?} for {}/{} is not available on this host",
-                reassigned.driver, reassigned.provider, reassigned.model
-            )));
-        }
-        if !req.override_family_rule {
-            if let Some(want) = req.want_family
-                && want != &reassigned.family
-            {
-                return Err(EngineError::Conflict(format!(
-                    "reassigned model {}/{} (family {:?}) does not match required judge family \
-                     {want:?} without an owner family-rule override",
-                    reassigned.provider, reassigned.model, reassigned.family
-                )));
-            }
-            if req.role == RoleId::Verifier
-                && cross_family_lens(req.lens)
-                && req.avoid_family == Some(&reassigned.family)
-            {
-                return Err(EngineError::Conflict(format!(
-                    "reassigned verifier model {}/{} shares family {:?} with the author it \
-                     reviews without an owner family-rule override",
-                    reassigned.provider, reassigned.model, reassigned.family
-                )));
-            }
-        }
-        return Ok(reassigned.clone());
+        return route_reassigned(config, available_drivers, req, reassigned);
     }
     let preferred = req
         .lens
@@ -184,8 +272,9 @@ pub(crate) fn route(
         .map(ModelChoice::from_override)
         .or_else(|| zero_config_lens_choice(config, available_drivers, req));
     let mut pool: Vec<ModelChoice> = Vec::new();
-    for choice in preferred
+    for choice in planner
         .into_iter()
+        .chain(preferred)
         .chain(configured_models(config, available_drivers))
     {
         let usable = available_drivers.contains(&choice.driver)
@@ -203,8 +292,10 @@ pub(crate) fn route(
             ))
         });
     }
-    if req.role == RoleId::Verifier
-        && cross_family_lens(req.lens)
+    if (matches!(
+        req.role,
+        RoleId::Coordinator | RoleId::Builder | RoleId::SpecAuthor
+    ) || (req.role == RoleId::Verifier && cross_family_lens(req.lens)))
         && let Some(avoid) = req.avoid_family
         && let Some(idx) = pool.iter().position(|c| &c.family != avoid)
     {

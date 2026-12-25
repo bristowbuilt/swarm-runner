@@ -92,8 +92,8 @@ verification. It is alpha: the command line and Hub API may still change.
   (`blind_judge`, `diff_review`, `spec_review`) report `reviewed_files`; coverage counts only
   files from delivered batches (unshown claims are recorded in `ignored_unshown_claims` and
   do not count), missing files receive bounded follow-up turns, and an incomplete review never
-  passes (`trace_audit` checks only the cited blocking findings and fails safe to `confirmed`
-  if any finding is omitted). `blind_judge` also checks **state-trap / reversibility** (no
+  passes (`trace_audit` checks only the cited blocking findings and retries omissions
+  twice after the final batch, then halts if any finding remains unresolved). `blind_judge` also checks **state-trap / reversibility** (no
   non-terminal open, pending, or requested state lacking a reachable UI action to cancel,
   withdraw, or replace it) and audits the `wiring_check` table against `RunSpecBrief.non_goals`.
 - **Blind judge tools and recovery.** Judges can search the exported tree with
@@ -103,18 +103,18 @@ verification. It is alpha: the command line and Hub API may still change.
   share one corrective retry per judge batch. An accepted MCP submission counts even
   when the judge returns no text. A second failure opens a decision card.
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
-  verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
-  baseline). Confirmed findings pointing to the same root cause can link via optional
-  `duplicate_of` (`finding_id`) to one canonical confirmed finding; duplicates collapse to
-  `false_positive` with a `"duplicate of finding #<id>"` note (self-cycles, mutual cycles,
-  missing targets, and non-`confirmed` targets are ignored safely so findings are never
-  dropped, and a P0 never collapses into a lesser finding). Confirmed findings trigger up to 3 council fix rounds per run (attempts that fail to land
-  count). The owner can lower
-  that in `~/.swarm-runner/config.toml` via `budget.max_council_fix_rounds`, never raise it.
+  verifier, which marks it `confirmed`, `duplicate`, `false_positive` or `out_of_scope`
+  (pre-existing on the baseline). Each duplicate requires a structured `duplicate_of` finding ID
+  that resolves to a confirmed finding in this round, including candidates shown from earlier
+  batches. Chains resolve to the canonical ID in the audit note, and a P0 never collapses into a
+  lesser finding. Missing or cyclic links, unconfirmed targets and prose-only duplicate claims
+  require correction. Historical `false_positive` verdicts remain unchanged. Confirmed findings
+  trigger up to 3 council fix rounds per run (attempts that fail to land count). The owner can
+  lower that in `~/.swarm-runner/config.toml` via `budget.max_council_fix_rounds`, never raise it.
   Each fixer sees what earlier rounds fixed, and must simplify or replace a file that failed
-  again. After the third round a run with only P1 findings left completes and lists them as
-  known issues (in the Hub and the PR body). A confirmed P0 still goes to you as a decision
-  card, as does anything left over under a lower limit.
+  again. After the third round a run with only P1 findings left completes and lists them as known
+  issues (in the Hub and the PR body). A confirmed P0 still goes to you as a decision card, as
+  does anything left over under a lower limit.
 - **Decision cards.** When a run needs you (a `plan_review` escalation, spec dispute, budget
   cap, gate override, or findings that survived the council), it pauses with a decision card.
   Approve or reject it in the Hub or with `swarm-runner decisions`.

@@ -74,6 +74,9 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
         ticket_id: ticket_id.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
+    if let Some(spec) = &locked {
+        turn.avoid_family = ctx.member_family(&spec.author).await?;
+    }
     turn.ticket_id = Some(ticket_id.clone());
     let contract_example = if enforce_scenarios {
         r#"{"summary": "what changed and why", "scenario_tests": [{"scenario": "<exact scenario>", "test": "<test symbol>"}]}"#

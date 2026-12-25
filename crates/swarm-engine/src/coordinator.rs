@@ -160,7 +160,7 @@ async fn propose_valid_dag(
 
 /// Marker in `WakeCoordinatorKickoff::feedback` distinguishing a re-run of the post-revision
 /// `plan_review` verification pass from a re-run of `@coordinator`'s revision turn.
-const RECHECK_FEEDBACK_PREFIX: &str = "[plan_review_recheck]\n";
+pub(crate) const RECHECK_FEEDBACK_PREFIX: &str = "[plan_review_recheck]\n";
 
 fn normalize_review_feedback(feedback: Option<&str>) -> String {
     feedback

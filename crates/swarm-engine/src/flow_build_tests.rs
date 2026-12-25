@@ -66,3 +66,30 @@ fn non_empty_summary_trims_and_maps_blank_to_none() {
     assert_eq!(non_empty_summary(""), None);
     assert_eq!(non_empty_summary("   \t\n  "), None);
 }
+
+#[test]
+fn builder_avoids_actual_spec_family_after_failover() -> R {
+    use crate::model_router::{RouteRequest, route};
+    use swarm_core::{
+        config::EffectiveConfig,
+        ports::DriverKind,
+        types::{ModelFamily, RoleId},
+    };
+    let cfg = EffectiveConfig::default();
+    let drivers = [DriverKind::Acp, DriverKind::ClaudeCli];
+    let mut build = RouteRequest::author(RoleId::Builder, None);
+    let intended = route(&cfg, &drivers, &build)?;
+    let mut spec = RouteRequest::author(RoleId::SpecAuthor, None);
+    spec.avoid_family = Some(&intended.family);
+    let first = route(&cfg, &drivers, &spec)?;
+    assert_eq!(first.family, ModelFamily::Claude);
+    spec.exclude = std::slice::from_ref(&first);
+    let actual = route(&cfg, &drivers, &spec)?;
+    assert!(actual.same_model(&intended));
+    build.avoid_family = Some(&actual.family);
+    assert_eq!(route(&cfg, &drivers, &build)?.family, ModelFamily::Claude);
+    build.override_choice = Some(&actual);
+    assert_eq!(route(&cfg, &drivers, &build)?, actual);
+    assert_eq!(route(&cfg, &drivers[..1], &build)?, actual);
+    Ok(())
+}

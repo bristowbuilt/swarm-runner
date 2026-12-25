@@ -12,7 +12,7 @@ use swarm_core::types::{
 };
 
 use crate::model_controls::effective_role_models;
-use crate::model_router::ModelChoice;
+use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment};
 
 const fn diff_review_separated(rigour: Rigour) -> bool {
     rigour.requires_ticket_review() || matches!(rigour, Rigour::Standard)
@@ -31,7 +31,7 @@ fn family_conflict(target_desc: &str, choice: &ModelChoice, peer_desc: &str) -> 
 /// whether separation applies under `rigour`.
 fn separation_rules(
     rigour: Rigour,
-) -> [(RoleId, &'static str, &'static str, VerifierLens, bool); 3] {
+) -> [(RoleId, &'static str, &'static str, VerifierLens, bool); 2] {
     [
         (
             RoleId::Builder,
@@ -46,13 +46,6 @@ fn separation_rules(
             "specrev-",
             VerifierLens::SpecReview,
             rigour.requires_spec(),
-        ),
-        (
-            RoleId::Coordinator,
-            "coordinator",
-            "plan-review",
-            VerifierLens::PlanReview,
-            rigour.requires_plan_review(),
         ),
     ]
 }
@@ -85,6 +78,11 @@ pub(super) fn find_family_rule_conflict(
     if snap.healthy_families.len() < 2 {
         return None;
     }
+    if snap.rigour.requires_plan_review()
+        && let Some(rule) = planning_conflict(config, available, snap, members, target, choice)
+    {
+        return Some(rule);
+    }
     match target {
         ModelTarget::Member(member) => {
             let (peer_label, peer_family) =
@@ -95,6 +93,73 @@ pub(super) fn find_family_rule_conflict(
         ModelTarget::Lens(lens) => find_lens_conflict(config, available, snap, *lens, choice),
         ModelTarget::Role(role) => find_role_conflict(config, available, snap, *role, choice),
     }
+}
+
+fn pending_author_turn(snap: &RunSnapshot) -> bool {
+    let reruns = snap
+        .decisions
+        .iter()
+        .filter(|card| card.status == swarm_core::gates::DecisionStatus::Pending)
+        .flat_map(|card| card.reruns.iter().map(|r| &r.action));
+    snap.held.iter().chain(reruns).any(|action| {
+        matches!(action, swarm_core::scheduler::SchedulerAction::WakeCoordinatorKickoff { draft, feedback }
+            if draft.is_empty() || feedback.as_deref().is_some_and(|f|
+                !f.starts_with(crate::coordinator::RECHECK_FEEDBACK_PREFIX)))
+    })
+}
+
+fn planning_conflict(
+    config: &EffectiveConfig,
+    available: &[DriverKind],
+    snap: &RunSnapshot,
+    members: &[MemberRecord],
+    target: &ModelTarget,
+    choice: &ModelChoice,
+) -> Option<String> {
+    let coordinator = MemberName::coordinator();
+    let review = VerifierLens::PlanReview;
+    let reviewer = MemberName::parse("plan-review").ok()?;
+    let member_pin = snap.active_member_reassignment(&coordinator);
+    let coordinator_pin = member_pin.or_else(|| snap.active_role_reassignment(RoleId::Coordinator));
+    let reviewing = match target {
+        ModelTarget::Lens(VerifierLens::PlanReview) | ModelTarget::Role(RoleId::Verifier) => true,
+        ModelTarget::Member(m) if m == &reviewer => true,
+        ModelTarget::Member(m) if m == &coordinator => false,
+        ModelTarget::Role(RoleId::Coordinator) if member_pin.is_none() => false,
+        ModelTarget::Role(RoleId::SpecAuthor) if coordinator_pin.is_none() => false,
+        _ => return None,
+    };
+    let req = RouteRequest::author(RoleId::Coordinator, None);
+    let planner;
+    let effective = if matches!(target, ModelTarget::Role(RoleId::SpecAuthor)) {
+        planner = req
+            .kickoff_with_planner(config, available, snap, Some(choice.clone()))
+            .ok()?;
+        &planner
+    } else {
+        choice
+    };
+    let (label, family) = if reviewing {
+        let family = members
+            .iter()
+            .find(|m| m.name == coordinator)
+            .filter(|_| !pending_author_turn(snap))
+            .map(|m| classify_model_family(&m.provider, &m.model))
+            .or_else(|| {
+                let pin = coordinator_pin.map(|r| choice_for_reassignment(config, available, r));
+                RouteRequest::author(RoleId::Coordinator, pin.as_ref())
+                    .route_kickoff(config, available, snap)
+                    .ok()
+                    .map(|m| m.family)
+            })?;
+        ("coordinator".to_owned(), family)
+    } else if let Some(pin) = snap.active_member_reassignment(&reviewer) {
+        ("member 'plan-review'".to_owned(), pin.family.clone())
+    } else {
+        let roles = effective_role_models(config, available, &snap.model_reassignments);
+        counterpart_verifier_pin(config, available, snap, &roles, review)?
+    };
+    (family == effective.family).then(|| family_conflict(&target.to_string(), effective, &label))
 }
 
 fn find_lens_conflict(
@@ -267,58 +332,43 @@ fn member_counterpart_family(
                 })
                 .or_else(|| role_models.get(&fallback).map(|e| e.family.clone()))
         };
-    let (peer_name, fallback_role, peer_lens, label) =
-        if raw == "plan-review" && snap.rigour.requires_plan_review() {
-            (
-                "coordinator".to_owned(),
-                RoleId::Coordinator,
-                None,
-                "coordinator".to_owned(),
-            )
-        } else if raw == "coordinator" && snap.rigour.requires_plan_review() {
-            (
-                "plan-review".to_owned(),
-                RoleId::Verifier,
-                Some(VerifierLens::PlanReview),
-                "plan reviewer 'plan-review'".to_owned(),
-            )
-        } else if let Some(t) = raw
-            .strip_prefix("review-")
-            .filter(|_| diff_review_separated(snap.rigour))
-        {
-            let b = snap
-                .ticket_builders
-                .iter()
-                .find(|(id, _)| id.as_str() == t)
-                .map_or_else(|| format!("build-{t}"), |(_, b)| b.as_str().to_owned());
-            let label = format!("builder '{b}'");
-            (b, RoleId::Builder, None, label)
-        } else if let Some(t) = raw
-            .strip_prefix("build-")
-            .filter(|_| diff_review_separated(snap.rigour))
-        {
-            let r = format!("review-{t}");
-            let label = format!("diff reviewer '{r}'");
-            (r, RoleId::Verifier, Some(VerifierLens::DiffReview), label)
-        } else if let Some(t) = raw
-            .strip_prefix("specrev-")
-            .filter(|_| snap.rigour.requires_spec())
-        {
-            let a = snap
-                .specs
-                .iter()
-                .rev()
-                .find(|s| s.ticket_id.as_str() == t)
-                .map_or_else(|| format!("spec-{t}"), |s| s.author.as_str().to_owned());
-            let label = format!("spec author '{a}'");
-            (a, RoleId::SpecAuthor, None, label)
-        } else {
-            let t = raw
-                .strip_prefix("spec-")
-                .filter(|_| snap.rigour.requires_spec())?;
-            let r = format!("specrev-{t}");
-            let label = format!("spec reviewer '{r}'");
-            (r, RoleId::Verifier, Some(VerifierLens::SpecReview), label)
-        };
+    let (peer_name, fallback_role, peer_lens, label) = if let Some(t) = raw
+        .strip_prefix("review-")
+        .filter(|_| diff_review_separated(snap.rigour))
+    {
+        let b = snap
+            .ticket_builders
+            .iter()
+            .find(|(id, _)| id.as_str() == t)
+            .map_or_else(|| format!("build-{t}"), |(_, b)| b.as_str().to_owned());
+        let label = format!("builder '{b}'");
+        (b, RoleId::Builder, None, label)
+    } else if let Some(t) = raw
+        .strip_prefix("build-")
+        .filter(|_| diff_review_separated(snap.rigour))
+    {
+        let r = format!("review-{t}");
+        let label = format!("diff reviewer '{r}'");
+        (r, RoleId::Verifier, Some(VerifierLens::DiffReview), label)
+    } else if let Some(t) = raw
+        .strip_prefix("specrev-")
+        .filter(|_| snap.rigour.requires_spec())
+    {
+        let a = snap
+            .specs
+            .iter()
+            .rev()
+            .find(|s| s.ticket_id.as_str() == t)
+            .map_or_else(|| format!("spec-{t}"), |s| s.author.as_str().to_owned());
+        let label = format!("spec author '{a}'");
+        (a, RoleId::SpecAuthor, None, label)
+    } else {
+        let t = raw
+            .strip_prefix("spec-")
+            .filter(|_| snap.rigour.requires_spec())?;
+        let r = format!("specrev-{t}");
+        let label = format!("spec reviewer '{r}'");
+        (r, RoleId::Verifier, Some(VerifierLens::SpecReview), label)
+    };
     lookup(&peer_name, fallback_role, peer_lens).map(|f| (label, f))
 }

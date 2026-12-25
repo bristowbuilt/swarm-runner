@@ -32,6 +32,7 @@ impl FindingSeverity {
 #[serde(rename_all = "snake_case")]
 pub enum AuditVerdict {
     Confirmed,
+    Duplicate,
     FalsePositive,
     OutOfScope,
 }

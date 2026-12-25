@@ -4,7 +4,9 @@ use swarm_core::council::{AuditVerdict, CouncilFinding, FindingSeverity};
 use swarm_core::ids::MemberName;
 use swarm_core::types::ModelFamily;
 
-use super::{AuditItem, describe, resolve_audit_verdicts};
+use super::council_audit::{collect_audit, resolve_audit_verdicts};
+use super::describe;
+use crate::prompts::{AuditItem, AuditReply};
 
 fn item(id: u64, verdict: AuditVerdict, dup: Option<u64>, note: Option<&str>) -> AuditItem {
     AuditItem {
@@ -21,121 +23,163 @@ fn map(items: impl IntoIterator<Item = AuditItem>) -> BTreeMap<u64, AuditItem> {
 
 #[test]
 fn deduplicates_valid_and_chained_duplicates_preserving_notes() {
-    let (c, fp, oos) = (
-        AuditVerdict::Confirmed,
-        AuditVerdict::FalsePositive,
-        AuditVerdict::OutOfScope,
-    );
+    use AuditVerdict::{Confirmed, Duplicate, FalsePositive};
     let verdicts = map([
-        item(1, c, None, Some("root cause")),
-        item(2, c, Some(1), Some("same branch")),
-        item(3, c, Some(2), None),
-        item(4, c, Some(1), Some("   ")),
-        item(6, c, Some(5), None),
-        item(7, c, Some(10), Some("prior round")),
-        item(8, oos, Some(1), Some("pre-existing")),
-        item(9, fp, Some(1), Some("not a bug")),
+        item(1, Confirmed, None, Some("root cause")),
+        item(2, Confirmed, Some(1), Some("same branch")),
+        item(3, Duplicate, Some(2), None),
+        item(4, FalsePositive, Some(3), Some("   ")),
+        item(5, Duplicate, Some(10), Some("prior batch")),
     ]);
-    let prior = BTreeSet::from([10]);
-    let res = resolve_audit_verdicts(
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
-        &BTreeSet::new(),
-        &prior,
-        &verdicts,
-    );
-    let got: Vec<_> = res
-        .iter()
-        .map(|(id, v, n)| (*id, *v, n.as_deref()))
-        .collect();
     assert_eq!(
-        got,
-        vec![
-            (1, c, Some("root cause")),
-            (2, fp, Some("duplicate of finding #1; same branch")),
-            (3, fp, Some("duplicate of finding #1")),
-            (4, fp, Some("duplicate of finding #1")),
-            (5, c, None),
-            (6, fp, Some("duplicate of finding #5")),
-            (7, fp, Some("duplicate of finding #10; prior round")),
-            (8, oos, Some("pre-existing")),
-            (9, fp, Some("duplicate of finding #1; not a bug")),
-        ]
+        resolve_audit_verdicts(
+            &[1, 2, 3, 4, 5],
+            &BTreeSet::new(),
+            &BTreeSet::from([10]),
+            &verdicts
+        ),
+        Ok(vec![
+            (1, Confirmed, Some("root cause".into())),
+            (
+                2,
+                Duplicate,
+                Some("duplicate of finding #1; same branch".into())
+            ),
+            (3, Duplicate, Some("duplicate of finding #1".into())),
+            (4, Duplicate, Some("duplicate of finding #1".into())),
+            (
+                5,
+                Duplicate,
+                Some("duplicate of finding #10; prior batch".into())
+            ),
+        ])
     );
 }
 
 #[test]
 fn cycles_missing_and_non_confirmed_targets_never_drop_findings() {
-    let (c, fp, oos) = (
-        AuditVerdict::Confirmed,
-        AuditVerdict::FalsePositive,
-        AuditVerdict::OutOfScope,
-    );
+    use AuditVerdict::{Confirmed, Duplicate, FalsePositive, OutOfScope};
     let verdicts = map([
-        item(1, c, Some(1), Some("self")),
-        item(2, c, Some(3), Some("a")),
-        item(3, c, Some(2), Some("b")),
-        item(4, c, Some(2), None),
-        item(5, c, Some(99), Some("missing")),
-        item(6, fp, None, Some("fp")),
-        item(7, c, Some(6), Some("targets fp")),
-        item(8, oos, None, Some("oos")),
-        item(9, c, Some(8), Some("targets oos")),
+        item(1, Duplicate, Some(1), None),
+        item(2, Duplicate, Some(3), None),
+        item(3, Confirmed, Some(2), None),
+        item(4, FalsePositive, Some(2), None),
+        item(5, Duplicate, Some(99), None),
+        item(6, FalsePositive, None, None),
+        item(7, Duplicate, Some(6), None),
+        item(8, OutOfScope, None, None),
+        item(9, Duplicate, Some(8), None),
+        item(10, Duplicate, None, None),
+        item(11, Duplicate, Some(12), None),
+        item(99, Confirmed, None, None), // outside this round
     ]);
-    let ids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-    for (id, verdict, note) in
-        resolve_audit_verdicts(&ids, &BTreeSet::new(), &BTreeSet::new(), &verdicts)
-    {
-        assert!(
-            note.as_deref().is_none_or(|n| !n.starts_with("duplicate")),
-            "finding {id} rewritten as duplicate: {note:?}"
-        );
-        if matches!(id, 1..=5 | 7 | 9) {
-            assert_eq!(verdict, c, "finding {id} dropped");
-        }
-    }
+    let ids = (1..=12).collect::<Vec<_>>();
+    assert_eq!(
+        resolve_audit_verdicts(&ids, &BTreeSet::new(), &BTreeSet::new(), &verdicts),
+        Err(vec![1, 2, 3, 4, 5, 7, 9, 10, 11, 12])
+    );
 }
 
-#[test]
-fn a_p0_stays_confirmed_when_its_duplicate_target_is_a_lesser_finding() {
-    let (c, fp) = (AuditVerdict::Confirmed, AuditVerdict::FalsePositive);
-    // 1 is a P1; 2, 3 and 4 are P0s.
-    let verdicts = map([
-        item(1, c, None, None),
-        item(2, c, Some(1), None),
-        item(3, fp, Some(1), None),
-        item(4, c, Some(2), None),
-    ]);
-    let p0 = BTreeSet::from([2, 3, 4, 5]);
-    let res = resolve_audit_verdicts(&[1, 2, 3, 4], &p0, &BTreeSet::from([5]), &verdicts);
-    assert!(res.iter().all(|(_, verdict, _)| *verdict == c), "{res:?}");
-    // A P0 duplicate of another confirmed P0 still collapses.
-    let same = map([item(4, c, Some(5), None)]);
-    let res = resolve_audit_verdicts(&[4], &p0, &BTreeSet::from([5]), &same);
-    assert_eq!(res[0].1, fp);
+fn expected_pair() -> Vec<(u64, AuditVerdict, Option<String>)> {
+    vec![
+        (1, AuditVerdict::Confirmed, None),
+        (
+            2,
+            AuditVerdict::Duplicate,
+            Some("duplicate of finding #1".into()),
+        ),
+    ]
+}
+
+fn audit_fixture(id: u64) -> Result<CouncilFinding, Box<dyn std::error::Error>> {
+    Ok(CouncilFinding {
+        id,
+        judge_member: MemberName::parse("judge-secret")?,
+        judge_family: ModelFamily::Claude,
+        severity: FindingSeverity::P1,
+        file_path: "a.rs".into(),
+        summary: format!("issue {id}"),
+        auditor: None,
+        audit_verdict: None,
+        audit_note: None,
+    })
+}
+
+#[tokio::test]
+async fn later_batches_see_anonymous_confirmed_candidates() -> Result<(), Box<dyn std::error::Error>>
+{
+    use AuditVerdict::{Confirmed, Duplicate};
+    let round = [audit_fixture(1)?, audit_fixture(2)?];
+    let result = collect_audit(
+        &[1, 2],
+        &round,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        2,
+        |idx, text| async move {
+            let entry = if idx == 0 {
+                item(1, Confirmed, None, None)
+            } else {
+                let (pending, references) = text
+                    .split_once("Confirmed canonical candidates")
+                    .ok_or_else(|| super::EngineError::InvalidInput(text.clone()))?;
+                assert!(pending.contains("issue 2") && !pending.contains("issue 1"));
+                assert!(references.contains("finding 1 [P1] `a.rs`: issue 1"));
+                assert!(!text.contains("judge-secret") && !text.contains("Claude"));
+                item(2, Duplicate, Some(1), None)
+            };
+            Ok(Some(AuditReply {
+                verdicts: vec![entry],
+            }))
+        },
+    )
+    .await?;
+    assert_eq!(result.ok_or("missing verdicts")?, expected_pair());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prose_duplicate_requires_structured_correction() -> Result<(), Box<dyn std::error::Error>>
+{
+    use AuditVerdict::{Confirmed, Duplicate};
+    let mut attempts = 0;
+    let result = collect_audit(
+        &[1, 2],
+        &[audit_fixture(1)?, audit_fixture(2)?],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        1,
+        |_, text| {
+            attempts += 1;
+            let verdicts = if attempts == 1 {
+                vec![
+                    item(1, Confirmed, None, None),
+                    item(2, Confirmed, None, Some("Duplicate of finding #1")),
+                ]
+            } else {
+                assert!(text.contains("Correction") && text.contains("issue 2"));
+                vec![item(2, Duplicate, Some(1), None)]
+            };
+            std::future::ready(Ok(Some(AuditReply { verdicts })))
+        },
+    )
+    .await?;
+    assert_eq!(attempts, 2);
+    assert_eq!(result.ok_or("missing verdicts")?, expected_pair());
+    Ok(())
 }
 
 #[test]
 fn describe_includes_only_non_empty_audit_notes() -> Result<(), Box<dyn std::error::Error>> {
-    let mk = |id, note: Option<&str>| -> Result<CouncilFinding, Box<dyn std::error::Error>> {
-        Ok(CouncilFinding {
-            id,
-            judge_member: MemberName::parse("judge-1-1")?,
-            judge_family: ModelFamily::Claude,
-            severity: FindingSeverity::P1,
-            file_path: "src/a.rs".to_owned(),
-            summary: "bad state".to_owned(),
-            auditor: None,
-            audit_verdict: Some(AuditVerdict::Confirmed),
-            audit_note: note.map(ToOwned::to_owned),
-        })
-    };
-    let f1 = mk(1, Some("  line 42  "))?;
-    let f2 = mk(2, Some("   "))?;
-    let f3 = mk(3, None)?;
+    let mut f1 = audit_fixture(1)?;
+    f1.audit_note = Some("  line 42  ".into());
+    let mut f2 = audit_fixture(2)?;
+    f2.audit_note = Some("   ".into());
+    let f3 = audit_fixture(3)?;
     let text = describe(&[&f1, &f2, &f3]);
-    assert!(text.contains("- finding 1 [P1] `src/a.rs`: bad state (audit note: line 42)\n"));
-    assert!(text.contains("- finding 2 [P1] `src/a.rs`: bad state\n"));
-    assert!(text.contains("- finding 3 [P1] `src/a.rs`: bad state\n"));
+    assert!(text.contains("- finding 1 [P1] `a.rs`: issue 1 (audit note: line 42)\n"));
+    assert!(text.contains("- finding 2 [P1] `a.rs`: issue 2\n"));
+    assert!(text.contains("- finding 3 [P1] `a.rs`: issue 3\n"));
     assert_eq!(text.matches("audit note:").count(), 1);
     Ok(())
 }
@@ -231,20 +275,13 @@ fn pending_audit_and_blocking_confirmed_helpers_filter_accurately()
     use swarm_core::ids::{CommitSha, TreeOid};
 
     let judge = MemberName::parse("judge-1-1")?;
-    let mk = |id, severity, verdict| CouncilFinding {
-        id,
-        judge_member: judge.clone(),
-        judge_family: ModelFamily::Claude,
-        severity,
-        file_path: "src/a.rs".to_owned(),
-        summary: format!("f{id}"),
-        auditor: None,
-        audit_verdict: verdict,
-        audit_note: None,
-    };
-    let f1 = mk(1, FindingSeverity::P1, Some(AuditVerdict::Confirmed));
-    let f2 = mk(2, FindingSeverity::P2, Some(AuditVerdict::Confirmed));
-    let f3 = mk(3, FindingSeverity::P0, None);
+    let mut f1 = audit_fixture(1)?;
+    f1.audit_verdict = Some(AuditVerdict::Confirmed);
+    let mut f2 = audit_fixture(2)?;
+    f2.severity = FindingSeverity::P2;
+    f2.audit_verdict = Some(AuditVerdict::Confirmed);
+    let mut f3 = audit_fixture(3)?;
+    f3.severity = FindingSeverity::P0;
     let pending =
         crate::council_audit_brief::pending_audit_findings(&[&f1, &f2, &f3], &BTreeSet::from([1]));
     assert_eq!(pending.iter().map(|f| f.id).collect::<Vec<_>>(), vec![2, 3]);

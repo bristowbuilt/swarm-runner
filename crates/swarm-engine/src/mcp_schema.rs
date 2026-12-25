@@ -126,7 +126,7 @@ fn audit_verdicts_schema() -> Value {
                     ("finding_id", ty("integer")),
                     (
                         "verdict",
-                        str_enum(&["confirmed", "false_positive", "out_of_scope"]),
+                        str_enum(&["confirmed", "duplicate", "false_positive", "out_of_scope"]),
                     ),
                     ("note", json!({ "type": ["string", "null"] })),
                     ("duplicate_of", json!({ "type": ["integer", "null"] })),
@@ -361,6 +361,10 @@ mod tests {
         let schema = tool_input_schema(SUBMIT_AUDIT_VERDICTS);
         let item = &schema["properties"]["verdicts"]["items"];
         assert_eq!(item["required"], json!(["finding_id", "verdict"]));
+        assert_eq!(
+            item["properties"]["verdict"]["enum"],
+            json!(["confirmed", "duplicate", "false_positive", "out_of_scope"])
+        );
         assert_eq!(
             item["properties"]["duplicate_of"],
             json!({ "type": ["integer", "null"] })
