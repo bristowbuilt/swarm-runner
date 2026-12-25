@@ -114,6 +114,19 @@ pub(crate) fn handle_council_judge_rotated(
     to: ModelFamily,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     active_round_mut(snapshot, round_id)?.rotate_judge_family(judge, from, to)?;
+    crate::scheduler_rerun_guard::visit_recorded_actions(snapshot, |stored| {
+        if let SchedulerAction::StartBlindCouncil {
+            round_id: id,
+            judges,
+            followup,
+            ..
+        } = stored
+            && id == round_id
+            && judges.iter().any(|(name, _)| name == judge)
+        {
+            *followup = None;
+        }
+    });
     Ok(Vec::new())
 }
 

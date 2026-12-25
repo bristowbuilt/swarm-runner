@@ -89,7 +89,7 @@ fn builder_avoids_actual_spec_family_after_failover() -> R {
     build.avoid_family = Some(&actual.family);
     assert_eq!(route(&cfg, &drivers, &build)?.family, ModelFamily::Claude);
     build.override_choice = Some(&actual);
-    assert_eq!(route(&cfg, &drivers, &build)?.family, ModelFamily::Claude);
+    assert_eq!(route(&cfg, &drivers, &build)?, actual);
     assert_eq!(route(&cfg, &drivers[..1], &build)?, actual);
     Ok(())
 }

@@ -389,3 +389,110 @@ async fn exhausted_auditor_rotates_next_round_and_duplicate_stall_escalates() ->
     h.engine.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_retry_restores_only_faulted_model_across_followups() -> Res<()> {
+    let attempts = AtomicUsize::new(0);
+    let (h, run) = launch(&ALL[..3], true, Rigour::Standard, move |req| {
+        if blind(req) && req.driver == DriverKind::Acp {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => return Ok(quota(req)),
+                2 => {
+                    return Ok(ok_json(
+                        "partial",
+                        &serde_json::json!({
+                            "findings":[], "reviewed_files":["src/t1.txt"]
+                        }),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        respond(req, &Script::default())
+    })
+    .await?;
+    let card = wait_env_card(&h, &run).await?;
+    approve_card(&h.engine, &run, &card, Some("Approve & Re-run")).await?;
+    let turns = done(&h, &run).await?;
+    let models: Vec<_> = turns
+        .iter()
+        .filter(|r| blind(r) && r.driver == DriverKind::Acp)
+        .map(|r| r.model.as_str())
+        .collect();
+    assert_eq!(
+        models,
+        [
+            "gemini-4-neon-high",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-medium"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_judge_has_reassignable_quota_turn() -> Res<()> {
+    let (h, run) = launch(&ALL[..3], true, Rigour::Standard, |req| {
+        if blind(req) && req.model == "gpt-6.3-astra" {
+            return Err(DriverError::SpawnFailed("missing".into()));
+        }
+        if req.lens == Some(VerifierLens::PlanReview) && req.driver == DriverKind::CodexCli {
+            return Ok(quota(req));
+        }
+        respond(req, &Script::default())
+    })
+    .await?;
+    let card = wait_env_card(&h, &run).await?;
+    assert!(card.options.iter().any(|o| o == "Reassign & Re-run"));
+    let id = card.reruns[0]
+        .step
+        .strip_prefix("turn-")
+        .ok_or("turn")?
+        .parse()?;
+    let row = h.engine.get_turn_usage(&run, id).await?.ok_or("row")?;
+    assert_eq!(row.outcome, TurnStatus::QuotaExhausted);
+    assert!(!h.mock.requests().iter().any(|req| req.member == row.member));
+    // The first approval permits one probe. Approving its spawn failure cannot
+    // reuse the original quota approval, even though the action is identical.
+    approve_card(&h.engine, &run, &card, Some("Approve & Re-run")).await?;
+    let spawn = wait_env_card(&h, &run).await?;
+    approve_card(&h.engine, &run, &spawn, Some("Approve & Re-run")).await?;
+    let card = wait_env_card(&h, &run).await?;
+    assert!(card.title.contains("quota"));
+    assert_eq!(
+        h.mock
+            .requests()
+            .iter()
+            .filter(|r| r.member == row.member)
+            .count(),
+        1
+    );
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            swarm_engine::DecisionResolution {
+                approved: true,
+                choice: Some("reassign".into()),
+                reassign: Some(swarm_core::controls::ModelReassignmentInput {
+                    target: None,
+                    driver: Some(DriverKind::CodexCli),
+                    provider: "openai".into(),
+                    model: "gpt-replacement".into(),
+                    override_family_rule: false,
+                    reason: None,
+                }),
+                ..swarm_engine::DecisionResolution::default()
+            },
+            Actor::Owner,
+        )
+        .await?;
+    assert!(
+        done(&h, &run)
+            .await?
+            .iter()
+            .any(|r| r.member == row.member && r.model == "gpt-replacement")
+    );
+    Ok(())
+}

@@ -410,3 +410,58 @@ fn kickoff_fallback_and_member_permissions() -> R {
     assert_eq!(pinned.route_kickoff(&cfg, &DRIVERS, &s)?, planner);
     Ok(())
 }
+
+#[test]
+fn runtime_planner_and_locked_builder_pins() -> R {
+    use crate::model_router::{RouteRequest, route};
+    let mut cfg = multi_cfg();
+    cfg.role_models.clear();
+    let mut s = snap(Rigour::Formal, three_fams())?;
+    let gemini = choice(DriverKind::Acp, "antigravity", "gemini-pro");
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    s.model_reassignments
+        .push(pin(ModelTarget::Role(RoleId::SpecAuthor), &gemini));
+    for (pinned, expected) in [(None, &gemini), (Some(&claude), &claude)] {
+        let req = RouteRequest::author(RoleId::Coordinator, pinned);
+        assert_eq!(&req.route_kickoff(&cfg, &DRIVERS, &s)?, expected);
+    }
+    let mut builder = RouteRequest::author(RoleId::Builder, Some(&gemini));
+    builder.avoid_family = Some(&gemini.family);
+    assert_eq!(route(&cfg, &DRIVERS, &builder)?, gemini);
+    Ok(())
+}
+
+#[test]
+fn planning_checks_builder_avoidance_and_recorded_kickoff() -> R {
+    let mut cfg = multi_cfg();
+    cfg.role_models.insert(
+        RoleId::Builder,
+        ov(DriverKind::CodexCli, "openai", "gpt-build"),
+    );
+    let mut s = snap(Rigour::Standard, three_fams())?;
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let openai = choice(DriverKind::CodexCli, "openai", "gpt-plan");
+    let author = ModelTarget::Role(RoleId::SpecAuthor);
+    let lens = ModelTarget::Lens(VerifierLens::PlanReview);
+    s.model_reassignments.push(pin(lens.clone(), &claude));
+    assert!(find_family_rule_conflict(&cfg, &DRIVERS, &s, &[], &author, &openai).is_some());
+    s.model_reassignments.clear();
+    s.model_reassignments.push(pin(author, &openai));
+    assert!(find_family_rule_conflict(&cfg, &DRIVERS, &s, &[], &lens, &claude).is_some());
+    let members = [member_row(
+        "coordinator",
+        RoleId::Coordinator,
+        None,
+        "openai",
+        "gpt-failover",
+    )?];
+    for target in [lens, ModelTarget::Member(MemberName::parse("plan-review")?)] {
+        assert!(
+            find_family_rule_conflict(&cfg, &DRIVERS, &s, &members, &target, &openai).is_some()
+        );
+        assert!(
+            find_family_rule_conflict(&cfg, &DRIVERS, &s, &members, &target, &claude).is_none()
+        );
+    }
+    Ok(())
+}

@@ -7,15 +7,28 @@ impl RunCtx {
         &self,
         spec: &TurnSpec,
         exclude: &[ModelChoice],
+        retry: Option<&ModelChoice>,
     ) -> Result<ModelChoice, EngineError> {
-        let local = exclude;
-        let merged;
-        let exclude = if spec.role == RoleId::Verifier {
-            merged = self.verifier_exclusions(exclude);
-            &merged[..]
-        } else {
-            exclude
-        };
+        if spec.role != RoleId::Verifier {
+            return self.route_with_exclusions(spec, exclude);
+        }
+        let mut merged = self.verifier_exclusions(exclude);
+        let result = self.route_with_exclusions(spec, &merged);
+        if matches!(result, Err(EngineError::Preflight(_)))
+            && exclude.is_empty()
+            && let Some(model) = retry
+        {
+            merged.retain(|m| !m.same_model(model));
+            return self.route_with_exclusions(spec, &merged);
+        }
+        result
+    }
+
+    pub(super) fn route_with_exclusions(
+        &self,
+        spec: &TurnSpec,
+        exclude: &[ModelChoice],
+    ) -> Result<ModelChoice, EngineError> {
         let snap = self.snap();
         let active = snap.active_model_reassignment(&spec.member, spec.role, spec.lens);
         let override_choice =
@@ -52,31 +65,25 @@ impl RunCtx {
         {
             return req.route_kickoff(&self.config, &self.available, &snap);
         }
-        let result = route(&self.config, &self.available, &req);
-        // After the owner fixes a provider, an explicit rerun of this exact faulted
-        // step may retry its model if automatic routing has no candidate. Ordinary
-        // resumes and other seats still see the full run exclusion set.
-        if matches!(result, Err(EngineError::Preflight(_)))
-            && spec.role == RoleId::Verifier
-            && local.is_empty()
-            && !exclude.is_empty()
-            && snap.decisions.iter().rev().any(|card| {
+        route(&self.config, &self.available, &req)
+    }
+
+    pub(super) fn take_quota_retry(&self, spec: &TurnSpec) -> Option<ModelChoice> {
+        let (step, model) = crate::context::lock(&self.quota_faults).remove(&spec.member)?;
+        self.snap()
+            .decisions
+            .iter()
+            .rev()
+            .any(|card| {
                 card.kind == swarm_core::gates::DecisionKind::EnvironmentFault
                     && card.status == swarm_core::gates::DecisionStatus::Approved
                     && card.resolution_choice.as_deref()
                         == Some(swarm_core::controls::DecisionChoice::OPTION_RERUN)
-                    && card.reruns.iter().any(|r| r.action == spec.step)
+                    && card
+                        .reruns
+                        .iter()
+                        .any(|r| r.step == step && r.action == spec.step)
             })
-        {
-            return route(
-                &self.config,
-                &self.available,
-                &RouteRequest {
-                    exclude: local,
-                    ..req
-                },
-            );
-        }
-        result
+            .then_some(model)
     }
 }

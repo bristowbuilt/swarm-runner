@@ -79,6 +79,16 @@ impl<'a> RouteRequest<'a> {
         available: &[DriverKind],
         snap: &swarm_core::scheduler::RunSnapshot,
     ) -> Result<ModelChoice, EngineError> {
+        self.kickoff_with_planner(config, available, snap, None)
+    }
+
+    pub(crate) fn kickoff_with_planner(
+        &self,
+        config: &EffectiveConfig,
+        available: &[DriverKind],
+        snap: &swarm_core::scheduler::RunSnapshot,
+        proposed: Option<ModelChoice>,
+    ) -> Result<ModelChoice, EngineError> {
         let builder = snap
             .active_role_reassignment(RoleId::Builder)
             .map(|r| r.family.clone())
@@ -89,13 +99,17 @@ impl<'a> RouteRequest<'a> {
                     .filter(|o| available.contains(&o.driver))
                     .map(|o| classify_model_family(&o.provider, &o.model))
             });
-        let planner = config.role_models.get(&RoleId::SpecAuthor).map(|o| {
-            snap.active_role_reassignment(RoleId::SpecAuthor)
-                .map_or_else(
-                    || ModelChoice::from_override(o),
-                    |r| choice_for_reassignment(config, available, r),
-                )
-        });
+        let planner = proposed
+            .or_else(|| {
+                snap.active_role_reassignment(RoleId::SpecAuthor)
+                    .map(|r| choice_for_reassignment(config, available, r))
+            })
+            .or_else(|| {
+                config
+                    .role_models
+                    .get(&RoleId::SpecAuthor)
+                    .map(ModelChoice::from_override)
+            });
         route_preferred(
             config,
             available,
@@ -219,26 +233,21 @@ fn route_reassigned(
                 reassigned.provider, reassigned.model, reassigned.family
             )));
         }
-        // A late builder change can collide with an already locked spec.
-        if req.avoid_family == Some(&reassigned.family)
-            && let Some(alternative) = configured_models(config, available_drivers)
-                .into_iter()
-                .find(|c| {
+        if req.role == RoleId::Verifier
+            && cross_family_lens(req.lens)
+            && req.avoid_family == Some(&reassigned.family)
+            && configured_models(config, available_drivers)
+                .iter()
+                .any(|c| {
                     c.family != reassigned.family
                         && available_drivers.contains(&c.driver)
                         && !req.exclude.iter().any(|x| x.same_model(c))
                 })
         {
-            if req.role == RoleId::Builder {
-                return Ok(alternative);
-            }
-            if req.role == RoleId::Verifier && cross_family_lens(req.lens) {
-                return Err(EngineError::Conflict(format!(
-                    "reassigned verifier model {}/{} shares family {:?} with the author it \
-                     reviews without an owner family-rule override",
-                    reassigned.provider, reassigned.model, reassigned.family
-                )));
-            }
+            return Err(EngineError::Conflict(format!(
+                "reassigned verifier model {}/{} shares family {:?} with the author it reviews without an owner family-rule override",
+                reassigned.provider, reassigned.model, reassigned.family
+            )));
         }
     }
     Ok(reassigned.clone())

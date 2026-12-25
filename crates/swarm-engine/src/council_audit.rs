@@ -22,8 +22,13 @@ type Resolution = (u64, AuditVerdict, Option<String>);
 fn prose_duplicate(note: &str) -> bool {
     let lower = note.to_ascii_lowercase();
     let words = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let claim = ["this finding is ", "this issue is ", "this is ", "this "]
+        .iter()
+        .find_map(|prefix| words.strip_prefix(prefix))
+        .unwrap_or(&words);
+    let claim = claim.strip_prefix("a ").unwrap_or(claim);
     [
-        "duplicate of",
+        "duplicate of ",
         "dupe of",
         "dup of",
         "duplicates finding",
@@ -36,7 +41,7 @@ fn prose_duplicate(note: &str) -> bool {
         "same as #",
     ]
     .iter()
-    .any(|phrase| words.contains(phrase))
+    .any(|phrase| claim.starts_with(phrase))
 }
 
 pub(crate) fn validate_audit_item(item: &AuditItem) -> Result<(), EngineError> {
@@ -282,4 +287,31 @@ pub(crate) async fn audit(
         });
     }
     Ok(())
+}
+
+#[test]
+fn canonical_notes_may_discuss_duplicates() {
+    for note in [
+        "root cause; finding 2 is a duplicate of this",
+        "not a duplicate of #3",
+        "inserts a duplicate of the row",
+        "finding 2 is a duplicate of this",
+    ] {
+        assert!(
+            validate_audit_item(&AuditItem {
+                finding_id: 1,
+                verdict: AuditVerdict::Confirmed,
+                note: Some(note.into()),
+                duplicate_of: None
+            })
+            .is_ok()
+        );
+    }
+    for claim in [
+        "Duplicate of #2",
+        "This finding is a duplicate of finding 3",
+        " same as #4",
+    ] {
+        assert!(prose_duplicate(claim));
+    }
 }

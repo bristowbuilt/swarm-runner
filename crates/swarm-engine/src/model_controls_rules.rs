@@ -79,7 +79,7 @@ pub(super) fn find_family_rule_conflict(
         return None;
     }
     if snap.rigour.requires_plan_review()
-        && let Some(rule) = planning_conflict(config, available, snap, target, choice)
+        && let Some(rule) = planning_conflict(config, available, snap, members, target, choice)
     {
         return Some(rule);
     }
@@ -99,6 +99,7 @@ fn planning_conflict(
     config: &EffectiveConfig,
     available: &[DriverKind],
     snap: &RunSnapshot,
+    members: &[MemberRecord],
     target: &ModelTarget,
     choice: &ModelChoice,
 ) -> Option<String> {
@@ -112,27 +113,39 @@ fn planning_conflict(
         ModelTarget::Member(m) if m == &reviewer => true,
         ModelTarget::Member(m) if m == &coordinator => false,
         ModelTarget::Role(RoleId::Coordinator) if member_pin.is_none() => false,
-        ModelTarget::Role(RoleId::SpecAuthor)
-            if coordinator_pin.is_none()
-                && config.role_models.contains_key(&RoleId::SpecAuthor) =>
-        {
-            false
-        }
+        ModelTarget::Role(RoleId::SpecAuthor) if coordinator_pin.is_none() => false,
         _ => return None,
     };
-    let (label, family) = if reviewing {
-        let pin = coordinator_pin.map(|r| choice_for_reassignment(config, available, r));
-        let planner = RouteRequest::author(RoleId::Coordinator, pin.as_ref())
-            .route_kickoff(config, available, snap)
+    let req = RouteRequest::author(RoleId::Coordinator, None);
+    let planner;
+    let effective = if matches!(target, ModelTarget::Role(RoleId::SpecAuthor)) {
+        planner = req
+            .kickoff_with_planner(config, available, snap, Some(choice.clone()))
             .ok()?;
-        ("coordinator".to_owned(), planner.family)
+        &planner
+    } else {
+        choice
+    };
+    let (label, family) = if reviewing {
+        let family = members
+            .iter()
+            .find(|m| m.name == coordinator)
+            .map(|m| classify_model_family(&m.provider, &m.model))
+            .or_else(|| {
+                let pin = coordinator_pin.map(|r| choice_for_reassignment(config, available, r));
+                RouteRequest::author(RoleId::Coordinator, pin.as_ref())
+                    .route_kickoff(config, available, snap)
+                    .ok()
+                    .map(|m| m.family)
+            })?;
+        ("coordinator".to_owned(), family)
     } else if let Some(pin) = snap.active_member_reassignment(&reviewer) {
         ("member 'plan-review'".to_owned(), pin.family.clone())
     } else {
         let roles = effective_role_models(config, available, &snap.model_reassignments);
         counterpart_verifier_pin(config, available, snap, &roles, review)?
     };
-    (family == choice.family).then(|| family_conflict(&target.to_string(), choice, &label))
+    (family == effective.family).then(|| family_conflict(&target.to_string(), effective, &label))
 }
 
 fn find_lens_conflict(

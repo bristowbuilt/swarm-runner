@@ -131,7 +131,8 @@ impl RunCtx {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
-            let next = match self.route_turn(spec, &excluded) {
+            let retry = self.take_quota_retry(spec);
+            let next = match self.route_turn(spec, &excluded, retry.as_ref()) {
                 Ok(next) => next,
                 Err(err) => {
                     return self.route_failed(spec, &excluded, failed, err).await;
@@ -163,6 +164,10 @@ impl RunCtx {
                 .await;
             let Some(class) = classify_turn_failure(&result) else {
                 crate::context::lock(&self.failover_excluded).remove(&spec.member);
+                if retry.is_some_and(|m| m.same_model(cur_choice)) {
+                    crate::context::lock(&self.quota_exhausted_models)
+                        .retain(|m| !m.same_model(cur_choice));
+                }
                 let text = result.map(|o| o.final_text).unwrap_or_default();
                 return Ok(Some(TurnReply {
                     text,

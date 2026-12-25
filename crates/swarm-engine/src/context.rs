@@ -139,6 +139,7 @@ pub(crate) fn start_run(
         member_locks: Mutex::new(HashMap::new()),
         member_activity: MemberActivityTracker::new(),
         quota_exhausted_models: Mutex::new(Vec::new()),
+        quota_faults: Mutex::new(HashMap::new()),
         failover_excluded: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
         exc_lock: tokio::sync::Mutex::new(()),
@@ -228,6 +229,8 @@ pub(crate) struct RunCtx {
     pub member_activity: MemberActivityTracker,
     /// Run-only set keyed by `ModelChoice::same_model`, independent of launch health.
     pub quota_exhausted_models: Mutex<Vec<ModelChoice>>,
+    /// Latest blocked turn and its exact model, consumed on the member's next dispatch.
+    pub quota_faults: Mutex<HashMap<MemberName, (String, ModelChoice)>>,
     /// Per-member models excluded by in-run `auto_failover` so parking across a pause preserves
     /// a pending failover choice when the held action re-spawns on resume.
     pub failover_excluded: Mutex<HashMap<MemberName, Vec<ModelChoice>>>,

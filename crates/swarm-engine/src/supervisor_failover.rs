@@ -47,34 +47,66 @@ impl RunCtx {
         failed: Option<FailedAttempt>,
         err: EngineError,
     ) -> Result<Option<TurnReply>, EngineError> {
+        // For a blocked dispatch, identify the model this member would have used.
+        // Another exhausted model may belong to an unrelated lens or pin.
         let exhausted = if spec.role == RoleId::Verifier && matches!(err, EngineError::Preflight(_))
         {
-            lock(&self.quota_exhausted_models)
-                .iter()
-                .find(|m| spec.want_family.as_ref().is_none_or(|f| f == &m.family))
-                .cloned()
+            let candidate = match &failed {
+                Some((_, result, _))
+                    if swarm_drivers::recovery::classify_turn_failure(result)
+                        == Some(FailureClass::QuotaExhausted) =>
+                {
+                    local.last().cloned()
+                }
+                Some(_) => None,
+                None => self.route_with_exclusions(spec, local).ok(),
+            };
+            candidate.filter(|model| {
+                lock(&self.quota_exhausted_models)
+                    .iter()
+                    .any(|m| m.same_model(model))
+            })
         } else {
             None
         };
-        let quota_failure = failed.as_ref().is_none_or(|(_, result, _)| {
-            swarm_drivers::recovery::classify_turn_failure(result)
-                == Some(FailureClass::QuotaExhausted)
-        });
-        if exhausted.is_some() && quota_failure && self.rotate_exhausted_judge(spec, local).await {
+        if exhausted.is_some() && self.rotate_exhausted_judge(spec, local).await {
             // judge_turn observes the committed family and rebuilds the entire pass.
             return Ok(None);
         }
         lock(&self.failover_excluded).remove(&spec.member);
         if let Some((step, result, record)) = failed {
+            if let Some(model) = exhausted {
+                lock(&self.quota_faults).insert(spec.member.clone(), (step.clone(), model));
+            }
             self.report_turn_failure(spec, &record, step, &result);
         } else if let Some(model) = exhausted {
             // A different member used the last available model before this dispatch.
+            let error = format!("Quota exhausted: {err}");
+            let id = self
+                .store
+                .record_turn_usage(&swarm_store::TurnUsageRow {
+                    id: 0,
+                    member: spec.member.clone(),
+                    role: Some(spec.role),
+                    ticket_id: spec.ticket_id.clone(),
+                    provider: model.provider.clone(),
+                    model: model.model.clone(),
+                    usage: swarm_core::types::UsageMetrics::default(),
+                    outcome: TurnStatus::QuotaExhausted,
+                    final_text: String::new(),
+                    error_message: Some(error.clone()),
+                    review_coverage: None,
+                    created_at_utc: crate::time::now_utc(),
+                })
+                .await?;
+            let step = format!("turn-{id}");
+            lock(&self.quota_faults).insert(spec.member.clone(), (step.clone(), model.clone()));
             self.send(SchedulerEvent::TurnFailed {
                 member: spec.member.clone(),
-                step: format!("quota-{}-{}", spec.member, crate::time::short_uuid(8)),
+                step,
                 model: format!("{}/{}", model.provider, model.model),
                 status: TurnStatus::QuotaExhausted,
-                error: format!("Quota exhausted: {err}"),
+                error,
                 rerun: spec.step.clone(),
             });
         } else {

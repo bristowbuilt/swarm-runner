@@ -297,3 +297,66 @@ fn rotation_validates_and_serializes_competing_seats_atomically() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn rotation_discards_only_replaced_seat_progress() -> R {
+    let mut snap = council(0, 3)?;
+    let round = snap.council.as_ref().ok_or("round")?;
+    for (step, seat) in ["turn-1", "turn-2"].into_iter().zip(&round.expected_judges) {
+        snap.step_reruns.insert(
+            step.into(),
+            SchedulerAction::StartBlindCouncil {
+                round_id: round.id.clone(),
+                plan: swarm_core::council::CouncilPlan::from_healthy_families(
+                    &snap.healthy_families,
+                )?,
+                judges: vec![seat.clone()],
+                head_sha: round.head_sha.clone(),
+                code_tree_oid: round.code_tree_oid.clone(),
+                followup: Some(swarm_core::scheduler::JudgeFollowup {
+                    covered_files: vec!["src/a.rs".into()],
+                    findings: vec![finding(P1, "src/a.rs")],
+                    followup_round: 1,
+                    ignored_unshown_claims: vec![],
+                }),
+            },
+        );
+    }
+    let fault = SchedulerEvent::TurnFailed {
+        member: member("judge-1-1")?,
+        step: "turn-3".into(),
+        model: "anthropic/sonnet".into(),
+        status: swarm_core::ports::TurnStatus::QuotaExhausted,
+        error: "quota exhausted".into(),
+        rerun: snap.step_reruns["turn-1"].clone(),
+    };
+    let card = opened_card(&adv(&mut snap, fault)?)?;
+    approve_choice(&mut snap, &card, "Approve & Re-run")?;
+    let progress = |s: &RunSnapshot| {
+        s.decisions.iter().any(|c| {
+            c.id == card
+                && matches!(
+                    &c.reruns[0].action,
+                    SchedulerAction::StartBlindCouncil {
+                        followup: Some(_),
+                        ..
+                    }
+                )
+        })
+    };
+    assert!(progress(&snap));
+    adv(&mut snap, rotation("council-1", "judge-1-1", Claude)?)?;
+    assert!(!progress(&snap));
+    assert!(matches!(
+        &snap.step_reruns["turn-1"],
+        SchedulerAction::StartBlindCouncil { followup: None, .. }
+    ));
+    assert!(matches!(
+        &snap.step_reruns["turn-2"],
+        SchedulerAction::StartBlindCouncil {
+            followup: Some(_),
+            ..
+        }
+    ));
+    Ok(())
+}
