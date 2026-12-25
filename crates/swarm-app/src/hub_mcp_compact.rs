@@ -169,6 +169,8 @@ fn compact_council(round: &CouncilRound) -> Value {
         "findings": findings,
         "open_finding_ids": round.open_findings().iter().map(|f| f.id).collect::<Vec<_>>(),
         "judge_coverage": round.judge_coverage,
+        "summary": round.summary(),
+        "scope_disposition": round.scope_disposition,
         "scope_base_sha": round.scope_base_sha,
     })
 }

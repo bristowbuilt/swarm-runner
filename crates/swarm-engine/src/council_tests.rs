@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_core::council::{AuditVerdict, CouncilFinding, FindingSeverity};
+use swarm_core::council::{
+    AuditVerdict, CouncilFinding, CouncilScopeDisposition as Scope, FindingSeverity,
+};
 use swarm_core::ids::MemberName;
 use swarm_core::types::ModelFamily;
 
@@ -254,7 +256,7 @@ fn trace_audit_brief_includes_anonymized_scenarios_invariants_non_goals_and_base
         &snap,
         "original",
         "base1",
-        true,
+        Scope::Scoped,
         "head1",
         "manifest",
         "",
@@ -348,6 +350,8 @@ async fn resolve_council_diff_base_scopes_valid_ancestor_and_falls_back_on_missi
         &["init", "-q", "-b", "main"][..],
         &["config", "user.email", "t@e.com"],
         &["config", "user.name", "t"],
+        &["config", "core.autocrlf", "false"],
+        &["config", "core.eol", "lf"],
         &["config", "commit.gpgsign", "false"],
     ] {
         git_cmd(repo, args).await?;
@@ -384,14 +388,30 @@ async fn resolve_council_diff_base_scopes_valid_ancestor_and_falls_back_on_missi
     let r1_missing = mk_round(1, Some(missing))?;
 
     for (round, prev, expected) in [
-        (Some(&r0), Some(&h1), (base_sha.clone(), false)),
-        (Some(&r1), None, (h1.clone(), true)),
-        (Some(&r1_none), Some(&h1), (h1.clone(), true)),
-        (Some(&r1_none), None, (base_sha.clone(), false)),
-        (Some(&r1_same), Some(&h2), (base_sha.clone(), false)),
-        (Some(&r1_orphan), None, (base_sha.clone(), false)),
-        (Some(&r1_missing), None, (base_sha.clone(), false)),
-        (None, Some(&h1), (base_sha.clone(), false)),
+        (Some(&r0), Some(&h1), (base_sha.clone(), Scope::InitialFull)),
+        (Some(&r1), None, (h1.clone(), Scope::Scoped)),
+        (Some(&r1_none), Some(&h1), (h1.clone(), Scope::Scoped)),
+        (
+            Some(&r1_none),
+            None,
+            (base_sha.clone(), Scope::FallbackMissingPreviousHead),
+        ),
+        (
+            Some(&r1_same),
+            Some(&h2),
+            (base_sha.clone(), Scope::FallbackIdenticalHead),
+        ),
+        (
+            Some(&r1_orphan),
+            None,
+            (base_sha.clone(), Scope::FallbackNonAncestor),
+        ),
+        (
+            Some(&r1_missing),
+            None,
+            (base_sha.clone(), Scope::FallbackAncestryCheckFailed),
+        ),
+        (None, Some(&h1), (base_sha.clone(), Scope::InitialFull)),
     ] {
         assert_eq!(
             super::resolve_council_diff_base(repo, &base_sha, round, prev, &h2).await,
