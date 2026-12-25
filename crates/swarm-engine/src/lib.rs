@@ -43,6 +43,7 @@ mod model_controls;
 mod model_router;
 mod options;
 mod plan_gate;
+mod prompt_slicing;
 mod prompts;
 mod recover;
 mod review_batches;

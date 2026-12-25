@@ -93,6 +93,7 @@ async fn propose_valid_dag(
     let snap = ctx.snap();
     let enforce_brief = snap.rigour.requires_plan_review() && snap.spec_brief.is_some();
     let mut spec = turn(ctx, step);
+    spec.coordinator_stage = Some(crate::prompt_slicing::CoordinatorStage::Planning);
     spec.contract = reply_contract(
         SUBMIT_PLAN,
         if enforce_brief {
@@ -403,6 +404,7 @@ pub(crate) async fn exception(
         return Ok(());
     }
     let mut spec = turn(ctx, SchedulerAction::WakeCoordinatorException(exc.clone()));
+    spec.coordinator_stage = Some(crate::prompt_slicing::CoordinatorStage::Exception);
     let mut brief = format!(
         "# Exception\n\n```json\n{}\n```\n\nRun state: {}\n\nRun goal:\n{}\n{}\n## Tickets\n",
         serde_json::to_string_pretty(&exc)?,

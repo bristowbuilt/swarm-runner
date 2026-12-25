@@ -37,10 +37,13 @@ pub(crate) const fn role_prompt(role: RoleId) -> &'static str {
 pub(crate) struct PromptInput<'a> {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
+    pub coordinator_stage: Option<crate::prompt_slicing::CoordinatorStage>,
+    pub builder_preamble_only: bool,
+    pub has_locked_spec: bool,
     /// `(path, body)` of the base-commit `.swarm/rules/*.md`.
     pub rules: &'a [(String, String)],
     /// Prompt hints of the run's jigs.
-    pub jig_hints: &'a [String],
+    pub jig_hints: &'a [crate::prompt_slicing::JigPromptHint],
     /// The task: ticket prompt, diff, findings, exception...
     pub brief: &'a str,
     /// The reply contract (see [`reply_contract`]).
@@ -48,14 +51,20 @@ pub(crate) struct PromptInput<'a> {
 }
 
 /// Role prompt, lens, project rules, jig hints, brief and reply contract, each appended once.
-pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
-    let mut out = String::from(role_prompt(input.role));
+pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> Result<String, EngineError> {
+    let mut out = crate::prompt_slicing::slice_role_prompt(role_prompt(input.role), input)?;
     if let Some(lens) = input.lens {
         let _ = write!(
             out,
             "\n\nYou are acting through the `{}` lens.",
             lens.as_str()
         );
+        if lens == VerifierLens::BlindJudge {
+            out.push_str(
+                " Calling `run_command`, `bash` or any shell command immediately aborts the turn. \
+                 Use `read_file`/`Read`, `search_export`, `list_export_files`, `Glob` or `Grep`.",
+            );
+        }
     }
     if !input.rules.is_empty() {
         out.push_str("\n\n# Project rules\n");
@@ -63,11 +72,10 @@ pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
             let _ = write!(out, "\n## {path}\n{}\n", body.trim());
         }
     }
-    let hints: Vec<&str> = input
+    let hints: Vec<String> = input
         .jig_hints
         .iter()
-        .map(|h| h.trim())
-        .filter(|h| !h.is_empty())
+        .filter_map(|h| crate::prompt_slicing::filter_jig_hint(h, input))
         .collect();
     if !hints.is_empty() {
         out.push_str("\n\n# Toolchain hints\n");
@@ -77,7 +85,7 @@ pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
     }
     let _ = write!(out, "\n\n# Task\n\n{}\n", input.brief.trim());
     let _ = write!(out, "\n# Reply\n\n{}\n", input.contract.trim());
-    out
+    Ok(out)
 }
 
 pub(crate) const SUBMIT_SPEC_BRIEF: &str = "submit_spec_brief";

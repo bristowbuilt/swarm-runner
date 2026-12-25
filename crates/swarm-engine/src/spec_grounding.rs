@@ -200,6 +200,7 @@ pub(crate) async fn ground_spec_brief(
         run_root.clone(),
         step,
     );
+    spec.coordinator_stage = Some(crate::prompt_slicing::CoordinatorStage::Grounding);
     spec.contract = reply_contract(SUBMIT_SPEC_BRIEF, SPEC_BRIEF_EXAMPLE);
 
     ground_spec_brief_with(
