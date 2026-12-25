@@ -229,6 +229,7 @@ impl EngineManager {
     ) -> Result<RunId, EngineError> {
         self.reap().await;
         let req = LaunchRequest {
+            replacement: None,
             repo: self.repo(&spec.repo_id).await?,
             spec,
             cli_override_reason,

@@ -221,6 +221,10 @@ fn schema(name: &str) -> Value {
             }
         }
     }
+    if name == AdmitRunRequest::NAME {
+        fields["predecessor_run_id"] = json!({"type":"string"});
+        fields["issue_requirements"] = json!({"type":"object","propertyNames":{"format":"uuid"},"additionalProperties":{"type":"array","items":{"type":"string"}}});
+    }
     json!({"name":name,"inputSchema":{"type":"object","properties":fields,"required":required,"additionalProperties":false}})
 }
 

@@ -468,3 +468,54 @@ async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResul
     assert_eq!(decoded.unreported_cost_turns, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_replacements_bind_one_successor() -> TestResult {
+    use serde_json::json;
+    use swarm_store::execution::Binding;
+    let (_dir, path, hub) = hub_store().await?;
+    let other = HubStore::open(path).await?;
+    hub.register_repo(&repo("repo-a", "/src/a")?).await?;
+    let mut prior = run("previous", "repo-a")?;
+    let binding = Binding {
+        claim_key: "original".into(),
+        run_id: prior.id.clone(),
+        identity: json!({"workspace_id":"ws","repo_id":"repo-a","issue_uuid":"issue"}),
+        policy: json!({}),
+    };
+    hub.claim_admission(binding.clone()).await?;
+    prior.state = RunState::Cancelled;
+    hub.create_run(&prior).await?;
+    let explicit = Binding {
+        claim_key: "explicit".into(),
+        run_id: RunId::parse("explicit")?,
+        policy: json!({"predecessor_run_id":prior.id}),
+        ..binding.clone()
+    };
+    let inferred = Binding {
+        claim_key: "inferred".into(),
+        run_id: RunId::parse("inferred")?,
+        ..binding
+    };
+    let (a, b) = tokio::join!(
+        hub.claim_admission(explicit.clone()),
+        other.claim_admission(inferred.clone())
+    );
+    let (winner, loser, request) = match (a, b) {
+        (Ok((winner, true)), Err(StoreError::ConstraintViolation(_))) => {
+            (winner, inferred, explicit)
+        }
+        (Err(StoreError::ConstraintViolation(_)), Ok((winner, true))) => {
+            (winner, explicit, inferred)
+        }
+        result => return Err(format!("unexpected results {result:?}").into()),
+    };
+    assert_eq!(winner.policy["predecessor_run_id"], json!(prior.id));
+    assert_eq!(hub.claim_admission(request).await?, (winner, false));
+    assert!(
+        hub.execution_read(move |reader| reader.by_key(&loser.claim_key))
+            .await?
+            .is_none()
+    );
+    Ok(())
+}

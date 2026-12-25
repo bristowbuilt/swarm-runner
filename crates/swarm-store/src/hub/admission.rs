@@ -1,25 +1,108 @@
 use super::{HubRunEntry, HubStore, StoreError};
-use crate::execution::{Binding, ExecutionState};
+use crate::codec::{Cols, query_opt};
+use crate::execution::{Binding, ExecutionState, ExecutionWriter};
+use serde_json::json;
+use swarm_core::{ids::RunId, scheduler::RunState};
+
+fn conflict() -> StoreError {
+    StoreError::ConstraintViolation("invalid or superseded predecessor".into())
+}
+
+// A successor's immutable policy is the lock. Include in-flight claims so a
+// second writer cannot skip a replacement while its run row is still absent.
+// Denied initial claims have no lineage, and must recheck on retry.
+fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Result<(), StoreError> {
+    let c = &candidate.identity;
+    let requested = candidate.policy.get("predecessor_run_id");
+    let Some((workspace, issue)) = c["workspace_id"].as_str().zip(c["issue_uuid"].as_str()) else {
+        return if requested.is_some() {
+            Err(conflict())
+        } else {
+            Ok(())
+        };
+    };
+    if !candidate.policy.is_object() {
+        return Err(conflict());
+    }
+    let sql = "SELECT e.run_id, r.repo_id, r.state, json_extract(e.binding_json,'$.repo_id') AS bound_repo,
+                EXISTS(SELECT 1 FROM execution_reservations WHERE run_id=e.run_id) AS active,
+                EXISTS(SELECT 1 FROM execution_claims successor
+                       WHERE json_extract(successor.policy_json,'$.predecessor_run_id')=e.run_id
+                       AND successor.run_id<>?3) AS superseded
+         FROM execution_claims e LEFT JOIN runs r ON r.id=e.run_id
+         WHERE json_extract(e.binding_json,'$.workspace_id')=?1
+           AND json_extract(e.binding_json,'$.issue_uuid')=?2 AND e.run_id<>?3
+           AND (r.id IS NOT NULL OR json_extract(e.policy_json,'$.predecessor_run_id') IS NOT NULL
+                OR json_extract(e.state_json,'$.outcomes.admission:denied') IS NOT 1)
+         ORDER BY r.id IS NULL DESC, r.rowid DESC LIMIT 1";
+    let previous = query_opt(
+        writer.conn(),
+        sql,
+        [workspace, issue, candidate.run_id.as_str()],
+        |row| {
+            let cols = Cols::new(row, "runs");
+            let id: RunId = cols.id("run_id")?;
+            let repo = c["repo_id"].as_str().ok_or_else(conflict)?;
+            if cols.bool("active")?
+                || cols.bool("superseded")?
+                || cols.text("repo_id").map_err(|_err| conflict())? != repo
+                || cols.text("bound_repo").map_err(|_err| conflict())? != repo
+                || !cols.en::<RunState>("state")?.is_terminal()
+            {
+                return Err(conflict());
+            }
+            Ok(id)
+        },
+    )?;
+    match (previous, requested) {
+        (None, None) => Ok(()),
+        (Some(id), Some(value)) if value == id.as_str() => Ok(()),
+        (Some(id), None) => {
+            candidate.policy["predecessor_run_id"] = json!(id);
+            candidate.policy["inferred_predecessor"] = json!(true);
+            Ok(())
+        }
+        _ => Err(conflict()),
+    }
+}
 
 impl HubStore {
     /// Only a new claim or a confirmed reservation denial permits dispatch.
     /// Existing keys ignore the caller's fresh candidate id.
-    pub async fn claim_admission(&self, candidate: Binding) -> Result<(Binding, bool), StoreError> {
+    pub async fn claim_admission(
+        &self,
+        mut candidate: Binding,
+    ) -> Result<(Binding, bool), StoreError> {
         self.execution_write(move |writer| {
             if let Some(record) = writer.reader().by_key(&candidate.claim_key)? {
                 let stored = record.binding;
+                if stored.policy["inferred_predecessor"] == true
+                    && candidate.policy.get("predecessor_run_id").is_none()
+                {
+                    candidate.policy["predecessor_run_id"] =
+                        stored.policy["predecessor_run_id"].clone();
+                    candidate.policy["inferred_predecessor"] = json!(true);
+                }
                 if stored.identity != candidate.identity || stored.policy != candidate.policy {
                     return Err(StoreError::ConstraintViolation(
                         "admission payload changed".into(),
                     ));
                 }
-                let retry =
-                    writer.update(&stored, |s| {
-                        Ok(s.outcomes.remove("admission:denied")
-                            == Some(serde_json::Value::Bool(true)))
-                    })?;
-                return Ok((stored, retry));
+                if record.state.outcomes.get("admission:denied") != Some(&json!(true)) {
+                    return Ok((stored, false));
+                }
+                candidate.run_id = stored.run_id.clone();
+                bind_previous(writer, &mut candidate)?;
+                if candidate != stored {
+                    return Err(conflict());
+                }
+                writer.update(&stored, |s| {
+                    s.outcomes.remove("admission:denied");
+                    Ok(())
+                })?;
+                return Ok((stored, true));
             }
+            bind_previous(writer, &mut candidate)?;
             writer.claim(&candidate, &ExecutionState::default())?;
             Ok((candidate, true))
         })
