@@ -417,7 +417,7 @@ async fn fallback_survives_judge_retry_and_trace_audit() -> Res<()> {
     let rounds = RunStore::open(&db).await?.list_council_rounds().await?;
     let saved = rounds.iter().find(|r| r.id == "council-2").ok_or("round")?;
     assert_eq!(saved.scope_disposition, Some(Scope::FallbackIdenticalHead));
-    assert_eq!(saved.summary().false_positive, 1);
+    assert_eq!(saved.summary().false_positives, 1);
     let requests = h.mock.requests();
     for lens in [VerifierLens::BlindJudge, VerifierLens::TraceAudit] {
         let req = requests

@@ -343,6 +343,18 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
     let historical = snap.council.clone().ok_or("round")?;
     let historical_run = RunId::parse("prior-run")?;
     store.save_snapshot(&snap).await?;
+    drop(store);
+    crate::common::raw(&path)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
+         ALTER TABLE council_rounds DROP COLUMN scope_disposition;
+         PRAGMA user_version=15;",
+    )?;
+    let store = RunStore::open(&path).await?;
+    assert_eq!(store.load_snapshot().await?.as_ref(), Some(&snap));
+    assert_eq!(
+        store.list_council_rounds().await?,
+        std::slice::from_ref(&historical)
+    );
     let mut active = council("council-2", 2)?;
     active.scope_disposition = Some(CouncilScopeDisposition::Scoped);
     snap.council = Some(active.clone());

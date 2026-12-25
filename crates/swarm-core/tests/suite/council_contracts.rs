@@ -220,9 +220,11 @@ fn summary_separates_verdicts_and_advisories() -> R {
     assert_eq!(
         snap.council.as_ref().ok_or("round")?.summary(),
         CouncilRoundSummary {
+            raw_reports: 7,
+            confirmed_blockers: 1,
             confirmed_p0: 1,
-            advisory_p2: 1,
-            unaudited_blocking: 5,
+            advisories: 1,
+            pending_audits: 5,
             ..CouncilRoundSummary::default()
         }
     );
@@ -232,13 +234,15 @@ fn summary_separates_verdicts_and_advisories() -> R {
     assert_eq!(
         snap.council.ok_or("round")?.summary(),
         CouncilRoundSummary {
+            raw_reports: 7,
+            confirmed_blockers: 2,
             confirmed_p0: 1,
             confirmed_p1: 1,
-            duplicate: 1,
-            false_positive: 1,
+            duplicates: 1,
+            false_positives: 1,
             out_of_scope: 1,
-            advisory_p2: 1,
-            unaudited_blocking: 1
+            advisories: 1,
+            pending_audits: 1
         }
     );
     Ok(())
@@ -374,5 +378,21 @@ fn unresolved_lineage_survives_append_until_clean_pass() -> R {
             .collect::<Vec<_>>(),
         [P1, P0, P1]
     );
+    Ok(())
+}
+
+#[test]
+fn ordinary_repair_records_confirmed_blockers_before_dispatch() -> R {
+    let mut snap = council(0, 3)?;
+    judge(&mut snap, 0, vec![finding(P1, "a"), finding(P0, "b")])?;
+    judge(&mut snap, 1, vec![])?;
+    audit(&mut snap, 1, "auditor-1", Duplicate)?;
+    let actions = audit(&mut snap, 2, "auditor-1", Confirmed)?;
+    assert!(matches!(
+        actions.as_slice(),
+        [SchedulerAction::StartCouncilFixRound { .. }]
+    ));
+    assert_eq!(snap.unresolved_defects.len(), 1);
+    assert_eq!(snap.unresolved_defects[0].finding_id, 2);
     Ok(())
 }

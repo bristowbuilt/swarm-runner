@@ -336,8 +336,9 @@ async fn compact_council_preserves_fallback_and_separate_counts_after_reopen() -
     assert_eq!(
         council["summary"],
         serde_json::json!({
-            "confirmed_p0":1,"confirmed_p1":1,"duplicate":1,"false_positive":1,
-            "out_of_scope":1,"advisory_p2":2,"unaudited_blocking":1
+            "raw_reports":8,"confirmed_blockers":2,
+            "confirmed_p0":1,"confirmed_p1":1,"duplicates":1,"false_positives":1,
+            "out_of_scope":1,"advisories":2,"pending_audits":1
         })
     );
     full.snapshot.council = None;

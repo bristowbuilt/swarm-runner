@@ -484,6 +484,12 @@ async fn concurrent_replacements_bind_one_successor() -> TestResult {
         policy: json!({}),
     };
     hub.claim_admission(binding.clone()).await?;
+    let owner = binding.clone();
+    hub.execution_write(move |w| {
+        w.reserve(&owner, "execution-request:recovery", 0, i64::MAX)?;
+        Ok(())
+    })
+    .await?;
     prior.state = RunState::Cancelled;
     hub.create_run(&prior).await?;
     let explicit = Binding {
@@ -517,5 +523,56 @@ async fn concurrent_replacements_bind_one_successor() -> TestResult {
             .await?
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn released_initial_launch_allows_new_attempt() -> TestResult {
+    use serde_json::json;
+    use swarm_store::execution::Binding;
+    let (_dir, _path, hub) = hub_store().await?;
+    let first = Binding {
+        claim_key: "first".into(),
+        run_id: RunId::parse("first")?,
+        identity: json!({"workspace_id":"ws","repo_id":"repo-a","issue_uuid":"issue"}),
+        policy: json!({"resource":"scope"}),
+    };
+    let next = Binding {
+        claim_key: "next".into(),
+        run_id: RunId::parse("next")?,
+        ..first.clone()
+    };
+    hub.claim_admission(first.clone()).await?;
+    assert!(matches!(
+        hub.claim_admission(next.clone()).await,
+        Err(StoreError::ConstraintViolation(_))
+    ));
+    let denied = first.clone();
+    hub.execution_write(move |w| {
+        let lease = w.reserve(&denied, "scope:first", 0, i64::MAX)?;
+        w.release(&lease)?;
+        w.update(&denied, |state| {
+            state
+                .outcomes
+                .insert("admission:denied".into(), json!(true));
+            Ok(())
+        })
+    })
+    .await?;
+    assert!(hub.claim_admission(first.clone()).await?.1);
+    // The previous release must not let another writer skip a retry before reserve.
+    assert!(matches!(
+        hub.claim_admission(next.clone()).await,
+        Err(StoreError::ConstraintViolation(_))
+    ));
+    let lease = hub
+        .execution_write(move |w| w.reserve(&first, "scope:first", 0, i64::MAX))
+        .await?;
+    assert!(matches!(
+        hub.claim_admission(next.clone()).await,
+        Err(StoreError::ConstraintViolation(_))
+    ));
+    hub.execution_write(move |w| w.release(&lease)).await?;
+    assert_eq!(hub.claim_admission(next.clone()).await?, (next, true));
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! SQLite `PRAGMA user_version` schema setup for `hub.db` (incremental) and `run.db` (single
-//! folded pre-release schema; older pre-release run databases are refused rather than migrated).
+//! folded schema with an additive upgrade from v15).
 
 use rusqlite::Connection;
 
@@ -10,7 +10,7 @@ use crate::error::StoreError;
 pub(crate) enum SchemaSpec {
     /// Incremental numbered migrations (`hub.db`).
     Migrations(&'static [&'static str]),
-    /// Single folded schema at `version` (`run.db`); older pre-release DBs are refused.
+    /// Single folded schema at `version` (`run.db`); supports upgrading v15.
     Exact { version: usize, sql: &'static str },
 }
 
@@ -295,7 +295,7 @@ CREATE TABLE events (
 ";
 
 /// Applies `spec` to `conn`; refuses databases written by a newer build, and for `Exact`
-/// schemas refuses older pre-release databases with instructions to delete the run directory.
+/// schemas refuses unsupported pre-release databases with instructions to delete the run directory.
 pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), StoreError> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match spec {
@@ -321,6 +321,11 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             }
             if current == 0 {
                 return apply_step(conn, version, sql);
+            }
+            if current == 15 && version == 16 {
+                return apply_step(conn, version,
+                    "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
+                     ALTER TABLE council_rounds ADD COLUMN scope_disposition TEXT;");
             }
             if current > 0 && current < target {
                 return Err(StoreError::MigrationFailed(format!(

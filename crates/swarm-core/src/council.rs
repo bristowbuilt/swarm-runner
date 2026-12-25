@@ -169,16 +169,18 @@ pub struct UnresolvedDefectRef {
     pub summary: String,
 }
 
-/// Mutually exclusive finding counts, independent of round status.
+/// Report totals and mutually exclusive finding counts, independent of round status.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilRoundSummary {
+    pub raw_reports: usize,
+    pub confirmed_blockers: usize,
     pub confirmed_p0: usize,
     pub confirmed_p1: usize,
-    pub duplicate: usize,
-    pub false_positive: usize,
+    pub duplicates: usize,
+    pub false_positives: usize,
     pub out_of_scope: usize,
-    pub advisory_p2: usize,
-    pub unaudited_blocking: usize,
+    pub advisories: usize,
+    pub pending_audits: usize,
 }
 
 /// State machine for one blind council evaluation + Stage-2 trace audit round.
@@ -266,18 +268,22 @@ impl CouncilRound {
     }
 
     pub fn summary(&self) -> CouncilRoundSummary {
-        let mut counts = CouncilRoundSummary::default();
+        let mut counts = CouncilRoundSummary {
+            raw_reports: self.findings.len(),
+            ..CouncilRoundSummary::default()
+        };
         for finding in &self.findings {
             match (finding.severity, finding.audit_verdict) {
-                (FindingSeverity::P2, _) => counts.advisory_p2 += 1,
+                (FindingSeverity::P2, _) => counts.advisories += 1,
                 (FindingSeverity::P0, Some(AuditVerdict::Confirmed)) => counts.confirmed_p0 += 1,
                 (FindingSeverity::P1, Some(AuditVerdict::Confirmed)) => counts.confirmed_p1 += 1,
-                (_, Some(AuditVerdict::Duplicate)) => counts.duplicate += 1,
-                (_, Some(AuditVerdict::FalsePositive)) => counts.false_positive += 1,
+                (_, Some(AuditVerdict::Duplicate)) => counts.duplicates += 1,
+                (_, Some(AuditVerdict::FalsePositive)) => counts.false_positives += 1,
                 (_, Some(AuditVerdict::OutOfScope)) => counts.out_of_scope += 1,
-                (_, None) => counts.unaudited_blocking += 1,
+                (_, None) => counts.pending_audits += 1,
             }
         }
+        counts.confirmed_blockers = counts.confirmed_p0 + counts.confirmed_p1;
         counts
     }
 

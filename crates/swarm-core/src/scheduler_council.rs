@@ -236,7 +236,9 @@ pub(crate) fn apply_council_outcome(
     let round_id = round.id.clone();
     if matches!(
         outcome,
-        CouncilOutcome::Passed { .. } | CouncilOutcome::IncompleteCoverage { .. }
+        CouncilOutcome::Passed { .. }
+            | CouncilOutcome::IncompleteCoverage { .. }
+            | CouncilOutcome::TriggerFixRound { .. }
     ) {
         record_defects(round, &snapshot.run_id, &mut snapshot.unresolved_defects);
     }

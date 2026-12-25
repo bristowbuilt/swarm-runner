@@ -184,8 +184,10 @@ async fn replacement(explicit: bool) -> Res<()> {
         "{:?}",
         prior.decisions
     );
-    assert_eq!(prior.unresolved_defects.len(), 1);
-    assert_eq!(prior.unresolved_defects[0].origin_run_id, first);
+    let defects = &prior.unresolved_defects;
+    assert_eq!(defects.len(), 2);
+    assert_ne!(defects[0].round_id, defects[1].round_id);
+    assert!(defects.iter().all(|d| d.origin_run_id == first));
     assert!(prior.prev_council_head.is_some());
 
     e.cancel_run(&first, Actor::Owner).await?;
