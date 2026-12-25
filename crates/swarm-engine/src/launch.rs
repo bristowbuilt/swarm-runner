@@ -47,9 +47,25 @@ pub struct LaunchSpec {
     pub models: Option<RunModelsConfig>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Replacement {
+    pub completed_council_fix_rounds: u32,
+    pub unresolved_defects: Vec<swarm_core::council::UnresolvedDefectRef>,
+    pub prev_council_head: Option<CommitSha>,
+}
+
+impl Replacement {
+    fn seed(self, snapshot: &mut RunSnapshot) {
+        snapshot.completed_council_fix_rounds = self.completed_council_fix_rounds;
+        snapshot.unresolved_defects = self.unresolved_defects;
+        snapshot.prev_council_head = self.prev_council_head;
+    }
+}
+
 /// One launch: the owner's or agent's spec on a registered repo.
 #[derive(Debug, Clone)]
 pub(crate) struct LaunchRequest {
+    pub replacement: Option<Replacement>,
     pub repo: HubRepoEntry,
     pub spec: LaunchSpec,
     /// The audited local-CLI waiver for owner-decision-only gates.
@@ -273,7 +289,7 @@ async fn check_floor(repo: &Path, base_sha: &CommitSha, rigour: Rigour) -> Resul
 /// run root exists removes it again (workspaces, branch and `run.db`).
 pub(crate) async fn launch(
     shared: &Arc<Shared>,
-    req: LaunchRequest,
+    mut req: LaunchRequest,
     reserved: Option<(&AdmissionPermit, &dyn Admission)>,
 ) -> Result<RunRuntime, EngineError> {
     gitx::require_git().await?;
@@ -286,6 +302,7 @@ pub(crate) async fn launch(
     if let Some(models) = req.spec.models.as_ref() {
         validate_launch_models(models, req.actor)?;
     }
+    let replacement = req.replacement.take();
     let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
@@ -329,6 +346,9 @@ pub(crate) async fn launch(
         snapshot
             .cli_override_reason
             .clone_from(&req.cli_override_reason);
+        if let Some(previous) = replacement {
+            previous.seed(&mut snapshot);
+        }
         snapshot.verify_sandbox_override = verify_override;
         snapshot.models_override = resolved_models;
         let db_dir = shared.run_db_dir(&run_id);

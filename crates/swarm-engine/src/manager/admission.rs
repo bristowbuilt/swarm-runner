@@ -86,12 +86,18 @@ impl EngineManager {
         let claim_key = request.claim_key()?;
         let gate = self.admissions.for_key(&claim_key);
         let _owner = gate.lock().await;
-        let candidate = Binding {
+        let mut candidate = Binding {
             claim_key,
             run_id: RunId::parse(&format!("run-{}", crate::time::short_uuid(32)))?,
             identity: serde_json::to_value(c)?,
             policy: json!({"title":request.title,"goal":request.goal,"policy":policy,"resource":resource,"prerequisites":prerequisites,"recovery":prerequisites.get("recovery")}),
         };
+        if let Some(id) = &request.predecessor_run_id {
+            candidate.policy["predecessor_run_id"] = json!(id);
+        }
+        if !request.issue_requirements.is_empty() {
+            candidate.policy["issue_requirements"] = json!(request.issue_requirements);
+        }
         let (binding, fresh) =
             self.shared
                 .hub
@@ -158,6 +164,39 @@ impl EngineManager {
         Ok(())
     }
 
+    async fn replacement(
+        &self,
+        binding: &Binding,
+    ) -> Result<Option<launch::Replacement>, EngineError> {
+        let Some(value) = binding.policy.get("predecessor_run_id") else {
+            return Ok(None);
+        };
+        let invalid = || EngineError::Conflict("invalid predecessor checkpoint".into());
+        let id: RunId = serde_json::from_value(value.clone()).map_err(|_err| invalid())?;
+        let db = self.shared.run_db_dir(&id).join("run.db");
+        if !db.is_file() {
+            return Err(invalid());
+        }
+        let snapshot = swarm_store::RunStore::open(db)
+            .await
+            .map_err(|_err| invalid())?
+            .load_snapshot()
+            .await
+            .map_err(|_err| invalid())?
+            .ok_or_else(invalid)?;
+        if snapshot.run_id != id
+            || binding.identity["repo_id"] != snapshot.repo_id.as_str()
+            || !snapshot.state.is_terminal()
+        {
+            return Err(invalid());
+        }
+        Ok(Some(launch::Replacement {
+            completed_council_fix_rounds: snapshot.completed_council_fix_rounds,
+            unresolved_defects: snapshot.unresolved_defects,
+            prev_council_head: snapshot.prev_council_head,
+        }))
+    }
+
     async fn dispatch(
         &self,
         request: &AdmitRunRequest,
@@ -175,6 +214,7 @@ impl EngineManager {
             ));
         }
         let req = LaunchRequest {
+            replacement: self.replacement(&permit.binding).await?,
             spec: LaunchSpec {
                 repo_id: repo.id.clone(),
                 title: request.title.clone(),
