@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::controls::{DroppedJudge, ReducedCouncilRecord};
 use crate::error::CoreError;
 use crate::ids::{CommitSha, MemberName, TreeOid};
-use crate::types::ModelFamily;
+use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily};
 
 pub use crate::council_coverage::{
     MAX_PRIOR_COUNCIL_FINDINGS, PriorCouncilFinding, ReviewCoverage,
@@ -376,16 +376,12 @@ impl CouncilRound {
             return CouncilOutcome::NeedsTraceAudit;
         }
 
-        let confirmed_ids: Vec<u64> = self
-            .findings
-            .iter()
-            .filter(|f| {
-                f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed)
-            })
-            .map(|f| f.id)
-            .collect();
+        let confirmed = || self.confirmed_blocking();
+        let confirmed_ids: Vec<u64> = confirmed().map(|f| f.id).collect();
+        let ships_as_followups = self.fix_round >= MAX_COUNCIL_FIX_ROUNDS_LIMIT
+            && confirmed().all(|f| f.severity != FindingSeverity::P0);
 
-        if confirmed_ids.is_empty() {
+        if confirmed_ids.is_empty() || ships_as_followups {
             let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
                 .expected_judges
                 .iter()
@@ -411,7 +407,7 @@ impl CouncilRound {
             };
         }
 
-        if self.fix_round < self.max_fix_rounds {
+        if self.has_fix_round_left() {
             CouncilOutcome::TriggerFixRound {
                 confirmed_finding_ids: confirmed_ids,
             }
@@ -419,6 +415,27 @@ impl CouncilRound {
             CouncilOutcome::EscalateToOwner {
                 surviving_finding_ids: confirmed_ids,
             }
+        }
+    }
+
+    /// P0/P1 findings the trace audit confirmed.
+    pub fn confirmed_blocking(&self) -> impl Iterator<Item = &CouncilFinding> {
+        self.findings.iter().filter(|f| {
+            f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed)
+        })
+    }
+
+    /// Whether another fix may run. The hard cap also binds rounds saved under a higher one.
+    pub(crate) fn has_fix_round_left(&self) -> bool {
+        self.fix_round < self.max_fix_rounds.min(MAX_COUNCIL_FIX_ROUNDS_LIMIT)
+    }
+
+    /// Confirmed P0/P1 findings no fix round will address: shipped as follow-ups on a passed
+    /// round, or left on an escalated one the owner waived.
+    pub fn open_findings(&self) -> Vec<&CouncilFinding> {
+        match self.status {
+            CouncilStatus::Passed | CouncilStatus::Escalated => self.confirmed_blocking().collect(),
+            CouncilStatus::Judging | CouncilStatus::Auditing | CouncilStatus::Fixing => Vec::new(),
         }
     }
 

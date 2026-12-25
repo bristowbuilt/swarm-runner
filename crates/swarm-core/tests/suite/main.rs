@@ -4,6 +4,7 @@ mod baseline;
 mod budget_authority;
 mod config_v2;
 mod controls;
+mod council_convergence;
 mod council_flows;
 mod council_integrity;
 mod decisions;

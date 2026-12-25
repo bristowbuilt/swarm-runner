@@ -119,15 +119,12 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
             Msg::ParkIfPaused { action, reply } => {
                 let key = action_key(&action);
                 let state = ctx.snap().state;
-                let parked = if state.is_terminal() {
-                    true
-                } else if state == RunState::Paused {
-                    lp.apply(SchedulerEvent::ActionParked { action })
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                };
+                let parked = state.is_terminal()
+                    || (state == RunState::Paused
+                        && lp
+                            .apply(SchedulerEvent::ActionParked { action })
+                            .await
+                            .is_ok());
                 if parked {
                     lp.inflight.remove(&key);
                 }

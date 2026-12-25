@@ -2,9 +2,10 @@
 //! exhausted fix-bounce retries, and the silent single-family auto-pass block.
 
 use crate::controls::DecisionChoice;
-use crate::council::{CouncilOutcome, CouncilStatus};
+use crate::council::{CouncilOutcome, CouncilRound, CouncilStatus};
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
+use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::open_pause_decision;
 use crate::scheduler_types::{PauseReason, RunSnapshot};
@@ -20,6 +21,18 @@ pub(crate) const fn incomplete_judge_drop_warning(can_drop: bool) -> &'static st
     } else {
         ""
     }
+}
+
+/// Confirmed findings a card about something else must not hide (empty when there are none).
+pub(crate) fn confirmed_findings_note(round: &CouncilRound) -> String {
+    let open: Vec<String> = round
+        .confirmed_blocking()
+        .map(|f| format!("\n- [{:?}] `{}`: {}", f.severity, f.file_path, f.summary))
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    format!("\n\nConfirmed findings still open:{}", open.concat())
 }
 
 /// Opens the surviving-findings escalation card. `bounce` carries the detail of a fix that
@@ -90,10 +103,12 @@ pub(crate) fn bounce_without_environment_fault(
     let Some(round) = snapshot.council.as_mut() else {
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
-    if round.fix_round < round.max_fix_rounds {
+    if round.has_fix_round_left() {
         round.fix_round += 1;
+        // Kept on the run too, so replacing this round cannot reset the count.
+        snapshot.completed_council_fix_rounds = round.fix_round;
     }
-    if round.fix_round < round.max_fix_rounds {
+    if round.has_fix_round_left() {
         return Ok(vec![SchedulerAction::StartCouncilFixRound {
             round_id: round.id.clone(),
             confirmed_finding_ids: confirmed,
@@ -101,12 +116,14 @@ pub(crate) fn bounce_without_environment_fault(
             bounce_feedback: Some(detail),
         }]);
     }
-    round.status = CouncilStatus::Escalated;
-    let surviving = match round.evaluate() {
+    let outcome = round.evaluate();
+    round.sync_status(&outcome);
+    let surviving = match outcome {
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
         } => surviving_finding_ids,
-        _ => confirmed,
+        // Out of fix rounds with only P1s left: the reviewed tree ships without this fix.
+        other => return apply_council_outcome(snapshot, CouncilStatus::Fixing, other),
     };
     open_surviving_findings_card(snapshot, &surviving, Some(&detail))
 }
@@ -124,6 +141,12 @@ pub(crate) fn open_single_family_card(
         .iter()
         .map(|(m, f)| format!("{m} ({f:?})"))
         .collect();
+    let open = confirmed_findings_note(round);
+    let verdict = if open.is_empty() {
+        "found no confirmed P0/P1 findings"
+    } else {
+        "is out of fix rounds"
+    };
     let sole = round.expected_judges.first().map(|(_, f)| f.clone());
     let reduced = round.is_reduced();
     let builder_families: Vec<_> = snapshot
@@ -155,8 +178,8 @@ pub(crate) fn open_single_family_card(
         "Only one healthy model family was available"
     };
     let body = format!(
-        "The blind council found no confirmed P0/P1 findings with full coverage, but only one \
-         model family reviewed the code: {}. {how}. {match_note}\n\n\
+        "The blind council {verdict} with full coverage, but only one model family reviewed the \
+         code: {}. {how}. {match_note}{open}\n\n\
          Choose `Re-run Judges` to run a fresh council (it passes without owner approval only \
          with at least two distinct families), `Waive Blind Council` to accept the \
          single-family review and waive the `blind_council_passed` gate on this tree, or reject \

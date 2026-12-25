@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use swarm_checks::{ProjectCheckRegistry, load_global_config_layer};
 use swarm_core::config::{ConfigLayer, EffectiveConfig, RoleModelOverride, merge_config_layers};
+use swarm_core::council::CouncilRound;
 use swarm_core::ids::RunId;
 use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::types::RoleId;
@@ -26,6 +27,7 @@ use tokio::task::JoinHandle;
 use crate::auth::{generate_token, remove_hub_token, write_hub_token};
 use crate::dto::DEFAULT_AUTO_BABYSIT_FIX_ROUNDS;
 use crate::error::AppError;
+use crate::hub_mcp_compact::{MAX_GOAL_PREVIEW_CHARS, truncate_preview};
 
 /// The application service of one Hub home.
 #[derive(Debug)]
@@ -208,6 +210,15 @@ pub(crate) async fn pr_summary(
             rec.active_judges,
             rec.configured_judges,
             rec.dropped_judges.len()
+        ));
+    }
+    for f in last.map(CouncilRound::open_findings).unwrap_or_default() {
+        let text = f.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        summary.council_notes.push(format!(
+            "Known issue left open [{:?}] `{}`: {}",
+            f.severity,
+            f.file_path,
+            truncate_preview(&text, MAX_GOAL_PREVIEW_CHARS)
         ));
     }
     for r in &snap.model_reassignments {

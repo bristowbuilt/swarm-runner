@@ -312,7 +312,7 @@ fn approved_final_check_overrides_start_blind_council_including_after_fix_round(
     launch(&mut fix, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut fix, "t1", "spec-1", '1')?;
     pass_final_checks(&mut fix)?;
-    judge(&mut fix, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut fix, 0, vec![finding(FindingSeverity::P0, "src/a.rs")])?;
     judge(&mut fix, 1, vec![])?;
     audit(&mut fix, 1, "auditor-1", AuditVerdict::Confirmed)?;
     assert_council_fix_bounce_recovery(&fix)?;

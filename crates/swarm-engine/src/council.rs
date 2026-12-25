@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::context::RunCtx;
 use crate::council_audit_brief::{
-    blocking_confirmed_ids, format_trace_audit_brief, pending_audit_findings,
+    blocking_confirmed_ids, format_trace_audit_brief, p0_finding_ids, pending_audit_findings,
     trace_audit_avoid_families, trace_audit_batch_note,
 };
 use crate::council_brief::compose_blind_judge_brief;
@@ -328,9 +328,11 @@ pub(crate) fn describe(findings: &[&CouncilFinding]) -> String {
 /// `duplicate_of` links to a `Confirmed` canonical finding in the same round as
 /// `AuditVerdict::FalsePositive` with note `"duplicate of finding #<orig_id>"` (appending any
 /// original note). Self-cycles, mutual cycles, missing targets, and non-`Confirmed` targets are
-/// ignored safely so findings are never silently dropped.
+/// ignored safely so findings are never silently dropped. A P0 never collapses into a lesser
+/// finding: it stays `Confirmed`, since only a P0 stops a run that is out of fix rounds.
 fn resolve_audit_verdicts(
     finding_ids: &[u64],
+    p0_ids: &BTreeSet<u64>,
     already_confirmed: &BTreeSet<u64>,
     verdicts: &BTreeMap<u64, AuditItem>,
 ) -> Vec<(u64, AuditVerdict, Option<String>)> {
@@ -346,6 +348,9 @@ fn resolve_audit_verdicts(
             ) && let Some(orig_id) =
                 canonical_duplicate_target(id, finding_ids, already_confirmed, verdicts)
             {
+                if p0_ids.contains(&id) && !p0_ids.contains(&orig_id) {
+                    return (id, AuditVerdict::Confirmed, note.map(ToOwned::to_owned));
+                }
                 return (
                     id,
                     AuditVerdict::FalsePositive,
@@ -470,8 +475,9 @@ pub(crate) async fn audit(
         }
     }
     let already_confirmed = blocking_confirmed_ids(&round);
+    let p0_ids = p0_finding_ids(&round);
     for (finding_id, verdict, note) in
-        resolve_audit_verdicts(finding_ids, &already_confirmed, &verdicts)
+        resolve_audit_verdicts(finding_ids, &p0_ids, &already_confirmed, &verdicts)
     {
         ctx.send(SchedulerEvent::CouncilAuditSubmitted {
             round_id: round_id.to_owned(),

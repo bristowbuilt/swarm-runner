@@ -41,7 +41,7 @@ use crate::common::{
     write,
 };
 
-fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
+pub(crate) fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
     let (origin, repo, home) = (tmp.join("origin.git"), tmp.join("repo"), tmp.join("hub"));
     init_git_repo(&repo, Some(&origin))?;
     std::fs::create_dir_all(&home)?;
@@ -65,7 +65,11 @@ fn manifest_files(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-fn two_file_mock(with_sqlx: bool, incomplete_j1: bool) -> Arc<MockDriverExecutor> {
+pub(crate) fn two_file_mock(
+    with_sqlx: bool,
+    incomplete_j1: bool,
+    endless_p1: bool,
+) -> Arc<MockDriverExecutor> {
     Arc::new(MockDriverExecutor::with_handler(
         move |req: &TurnRequest| {
             let ws = Path::new(&req.workspace_path);
@@ -121,7 +125,15 @@ fn two_file_mock(with_sqlx: bool, incomplete_j1: bool) -> Arc<MockDriverExecutor
                 } else {
                     manifest_files(&req.prompt)
                 };
-                serde_json::json!({"findings": [], "reviewed_files": reviewed}).to_string()
+                let findings = if endless_p1 && req.member.as_str().ends_with("-1") {
+                    json!([{"severity": "P1", "file_path": "src/a.rs", "summary": "a() is\nwrong"}])
+                } else {
+                    json!([])
+                };
+                json!({"findings": findings, "reviewed_files": reviewed}).to_string()
+            }
+            (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => {
+                r#"{"verdicts":[{"finding_id":1,"verdict":"confirmed"}]}"#.to_owned()
             }
             _ => r#"{"approved":true,"summary":"ok"}"#.to_owned(),
         };
@@ -134,7 +146,7 @@ fn two_file_mock(with_sqlx: bool, incomplete_j1: bool) -> Arc<MockDriverExecutor
     ))
 }
 
-async fn mock_service(
+pub(crate) async fn mock_service(
     home: &Path,
     mock: Arc<MockDriverExecutor>,
     github: Arc<MockGithubClient>,
@@ -240,7 +252,12 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
     let tmp = tempfile::tempdir()?;
     let (repo, home) = repo_with_origin(tmp.path())?;
     let github = Arc::new(MockGithubClient::new());
-    let service = mock_service(&home, two_file_mock(true, false), Arc::clone(&github)).await?;
+    let service = mock_service(
+        &home,
+        two_file_mock(true, false, false),
+        Arc::clone(&github),
+    )
+    .await?;
     let run = register_and_launch(
         &service,
         &repo,
@@ -292,7 +309,12 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
     let tmp = tempfile::tempdir()?;
     let (repo, home) = repo_with_origin(tmp.path())?;
     let github = Arc::new(MockGithubClient::new());
-    let service = mock_service(&home, two_file_mock(false, true), Arc::clone(&github)).await?;
+    let service = mock_service(
+        &home,
+        two_file_mock(false, true, false),
+        Arc::clone(&github),
+    )
+    .await?;
     let run = register_and_launch(&service, &repo, true, "pr-cov-inc", Rigour::Standard, None)
         .await?
         .run_id;
@@ -360,8 +382,14 @@ async fn cross_slice_token_reload_compact_mcp_and_steps_run_state() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let (repo, home) = repo_with_origin(tmp.path())?;
     let github = Arc::new(MockGithubClient::new());
-    let service1 =
-        Arc::new(mock_service(&home, two_file_mock(false, false), Arc::clone(&github)).await?);
+    let service1 = Arc::new(
+        mock_service(
+            &home,
+            two_file_mock(false, false, false),
+            Arc::clone(&github),
+        )
+        .await?,
+    );
     let token1 = service1.hub_token().to_owned();
     let (url, router_slot, server) = spawn_swappable_hub(Arc::clone(&service1)).await?;
 
@@ -441,7 +469,7 @@ async fn cross_slice_token_reload_compact_mcp_and_steps_run_state() -> Res<()> {
     // Simulate Hub restart on the same hub_home (rotates hub.token on disk and in AppService).
     service1.shutdown().await;
     drop(service1);
-    let service2 = Arc::new(mock_service(&home, two_file_mock(false, false), github).await?);
+    let service2 = Arc::new(mock_service(&home, two_file_mock(false, false, false), github).await?);
     assert_ne!(service2.hub_token(), token1);
     *router_slot.write().await = build_router(Arc::clone(&service2));
 
