@@ -190,15 +190,26 @@ pub(crate) fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending>
         {
             continue;
         }
+        let recovery = &record.binding.policy["recovery"];
+        let candidate = |action| Pending {
+            decision_id: card.id.clone(),
+            action,
+            revision: head.clone(),
+            private_only: (!recovery.is_null()).then(|| {
+                recovery["private_only"]
+                    .as_array()
+                    .is_some_and(|list| list.contains(&serde_json::json!(action)))
+            }),
+            blocker_reason: card
+                .gate_id
+                .clone()
+                .or_else(|| serde_json::json!(card.kind).as_str().map(str::to_owned)),
+        };
         for option in &card.options {
             let action = match (card.kind, option.as_str()) {
                 (DecisionKind::EnvironmentFault, DecisionChoice::OPTION_RERUN) => {
                     if repairable(card) {
-                        result.push(Pending {
-                            decision_id: card.id.clone(),
-                            action: Action::Repair,
-                            revision: head.clone(),
-                        });
+                        result.push(candidate(Action::Repair));
                     }
                     Action::Retry
                 }
@@ -213,11 +224,7 @@ pub(crate) fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending>
                 }
                 _ => continue,
             };
-            result.push(Pending {
-                decision_id: card.id.clone(),
-                action,
-                revision: head.clone(),
-            });
+            result.push(candidate(action));
         }
     }
     if let Some(actions) = record.binding.policy["policy"]["actions"].as_array() {
@@ -233,6 +240,14 @@ async fn reconcile(
 ) -> Result<ExecutionSnapshotReply, EngineError> {
     let c: C = serde_json::from_value(record.binding.identity.clone())?;
     let run = record.binding.run_id.clone();
+    let requirements = record
+        .binding
+        .policy
+        .get("issue_requirements")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     loop {
         let offset = record
             .state
@@ -248,8 +263,12 @@ async fn reconcile(
         let mut view = empty(hub, &run).await?;
         view.state = serde_json::from_value(to_value(s.state)?)?;
         view.decisions = pending(&s, &record);
-        view.receipt =
-            crate::final_checks::receipt::build(&s, &c.base_sha, landed(hub, &s, &c).await?);
+        view.receipt = crate::final_checks::receipt::build(
+            &s,
+            &c.base_sha,
+            landed(hub, &s, &c).await?,
+            &requirements,
+        );
         let batch = journal::Batch::new(&record, view, rows, offset, high)?;
         let binding = record.binding.clone();
         if let Some(result) = hub

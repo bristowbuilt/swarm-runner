@@ -115,6 +115,8 @@ impl Operation {
                 decision_id: r.decision_id.clone(),
                 revision: r.revision.clone(),
                 action: r.action,
+                private_only: None,
+                blocker_reason: None,
             },
             id: r.request_id.as_str().into(),
             identity: json!({"request":r,"relay":relay,"principal":principal}),

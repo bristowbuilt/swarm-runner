@@ -33,6 +33,18 @@ async fn setup(
     RunStore,
     RunSnapshot,
 )> {
+    setup_policy(path, json!({})).await
+}
+
+async fn setup_policy(
+    path: &Path,
+    policy: serde_json::Value,
+) -> Result<(
+    EngineManager,
+    ExecutionSnapshotRequest,
+    RunStore,
+    RunSnapshot,
+)> {
     let m = open(path).await?;
     let context: C = serde_json::from_value(json!({
         "workspace_id":"ws","repo_id":"alpha","issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301",
@@ -42,7 +54,7 @@ async fn setup(
     let b = Binding {
         claim_key: "key".into(),
         identity: to_value(&context)?,
-        policy: json!({}),
+        policy,
         run_id: run_id.clone(),
     };
     m.hub()
@@ -146,7 +158,9 @@ async fn pending_resolution_and_verification() -> Result {
         vec![Pending {
             decision_id: id.clone(),
             action: Action::Retry,
-            revision: s.run_root_head.clone().ok_or("head")?
+            revision: s.run_root_head.clone().ok_or("head")?,
+            private_only: None,
+            blocker_reason: Some("environment_fault".into()),
         }]
     );
     assert!(snap.receipt.is_none());
@@ -280,36 +294,19 @@ async fn exact_head_delivery() -> Result {
     s.proofs.push(proof(&s)?);
     let mut view = empty(m.hub(), &r.run_id).await?;
     view.state = ExecutionState::Completed;
-    view.receipt = build(&s, base, true);
+    view.receipt = build(&s, base, true, &std::collections::BTreeMap::new());
     assert!(!view.verified_delivery(base, &head));
-    let judge = MemberName::parse("judge")?;
-    let peer = MemberName::parse("peer")?;
-    let mut council = CouncilRound::new(
-        "round".into(),
-        head.clone(),
-        s.code_tree_oid.clone().ok_or("tree")?,
-        0,
-        1,
-        vec![
-            (judge.clone(), ModelFamily::Claude),
-            (peer.clone(), ModelFamily::OpenAi),
-        ],
-        false,
-    )?;
-    let coverage = swarm_core::council::ReviewCoverage::from_submission(
-        vec!["lib.rs".into()],
-        vec![],
-        &["lib.rs".into()],
-    );
-    council.record_judge_submission(&peer, &ModelFamily::OpenAi, vec![], Some(coverage.clone()))?;
-    council.record_judge_submission(&judge, &ModelFamily::Claude, vec![], Some(coverage))?;
-    assert_eq!(council.status, CouncilStatus::Passed);
-    s.council = Some(council);
+    pass_council(&mut s, vec![])?;
     store.save_snapshot(&s).await?;
     let unlanded = m.execution_snapshot_v1(&r).await?;
+    assert!(
+        to_value(&unlanded)?["receipt"]
+            .get("issue_evidence")
+            .is_none()
+    );
     assert!(unlanded.receipt.as_ref().ok_or("receipt")?.approved);
     assert!(!unlanded.verified_delivery(base, &head));
-    view.receipt = build(&s, base, true);
+    view.receipt = build(&s, base, true, &std::collections::BTreeMap::new());
     let rec = lookup(m.hub(), &r.run_id).await?.ok_or("binding")?;
     let batch = journal::Batch::new(&rec, view.clone(), vec![], 1, 1)?;
     m.hub()
@@ -328,7 +325,7 @@ async fn exact_head_delivery() -> Result {
     assert!(!stored.verified_delivery(&other, &head));
     assert!(!stored.verified_delivery(base, &other));
     s.required_project_checks.push("lint".into());
-    view.receipt = build(&s, base, true);
+    view.receipt = build(&s, base, true, &std::collections::BTreeMap::new());
     assert_eq!(
         view.receipt.as_ref().ok_or("receipt")?.checks[1].status,
         "skipped"
@@ -336,7 +333,7 @@ async fn exact_head_delivery() -> Result {
     assert!(!view.verified_delivery(base, &head));
     s.required_project_checks.clear();
     s.rigour = Rigour::Formal;
-    view.receipt = build(&s, base, true);
+    view.receipt = build(&s, base, true, &std::collections::BTreeMap::new());
     let checks = &view.receipt.as_ref().ok_or("formal receipt")?.checks;
     for name in ["spec_tests", "project.formal"] {
         assert!(
@@ -351,16 +348,206 @@ async fn exact_head_delivery() -> Result {
     failed.status = CheckStatus::Failed;
     failed.passed = false;
     s.proofs.push(failed);
-    view.receipt = build(&s, base, true);
+    view.receipt = build(&s, base, true, &std::collections::BTreeMap::new());
     assert!(!view.verified_delivery(base, &head));
     s.proofs.pop();
     s.state = RunState::Cancelled;
-    assert!(build(&s, base, true).is_none());
+    assert!(build(&s, base, true, &std::collections::BTreeMap::new()).is_none());
     s.state = RunState::Completed;
     s.run_root_head = Some(other);
     store.save_snapshot(&s).await?;
     let changed = m.execution_snapshot_v1(&r).await?;
     assert!(changed.receipt.is_none());
     assert!(changed.cursor.get() > stored.cursor.get());
+    Ok(())
+}
+
+fn pass_council(
+    s: &mut RunSnapshot,
+    findings: Vec<swarm_core::council::JudgeFindingInput>,
+) -> Result {
+    let judge = MemberName::parse("judge")?;
+    let peer = MemberName::parse("peer")?;
+    let mut council = CouncilRound::new(
+        "round".into(),
+        s.run_root_head.clone().ok_or("head")?,
+        s.code_tree_oid.clone().ok_or("tree")?,
+        3,
+        3,
+        vec![
+            (judge.clone(), ModelFamily::Claude),
+            (peer.clone(), ModelFamily::OpenAi),
+        ],
+        false,
+    )?;
+    let coverage = swarm_core::council::ReviewCoverage::from_submission(
+        vec!["lib.rs".into()],
+        vec![],
+        &["lib.rs".into()],
+    );
+    council.record_judge_submission(&peer, &ModelFamily::OpenAi, vec![], Some(coverage.clone()))?;
+    council.record_judge_submission(&judge, &ModelFamily::Claude, findings, Some(coverage))?;
+    if council.status == CouncilStatus::Auditing {
+        council.record_audit_verdict(
+            1,
+            &MemberName::parse("audit")?,
+            &[],
+            swarm_core::council::AuditVerdict::Confirmed,
+            None,
+        )?;
+    }
+    assert_eq!(council.status, CouncilStatus::Passed);
+    s.council = Some(council);
+    Ok(())
+}
+
+#[tokio::test]
+async fn passed_with_confirmed_followup_blocks_delivery() -> Result {
+    use swarm_core::council::{FindingSeverity, JudgeFindingInput};
+    let dir = tempfile::tempdir()?;
+    let (m, r, store, mut s) = setup_policy(dir.path(), json!({"issue_requirements":{}})).await?;
+    s.state = RunState::Completed;
+    s.proofs.push(proof(&s)?);
+    pass_council(
+        &mut s,
+        vec![JudgeFindingInput {
+            severity: FindingSeverity::P1,
+            file_path: "lib.rs".into(),
+            summary: "SECRET".into(),
+        }],
+    )?;
+    store.save_snapshot(&s).await?;
+    let mut view = m.execution_snapshot_v1(&r).await?;
+    let receipt = view.receipt.as_mut().ok_or("receipt")?;
+    assert!(!receipt.approved);
+    assert_eq!(receipt.verdicts[0].status, "unapproved");
+    assert_eq!(receipt.unresolved_blockers, ["P1:1"]);
+    assert_eq!(
+        receipt.issue_evidence,
+        Vec::<crate::execution::IssueEvidence>::new()
+    );
+    assert!(to_value(&*receipt)?.get("issue_evidence").is_none());
+    receipt.landed = true;
+    let head = s.run_root_head.as_ref().ok_or("head")?;
+    assert!(!view.verified_delivery(&r.context.base_sha, head));
+    let receipt = view.receipt.as_mut().ok_or("receipt")?;
+    receipt.approved = true;
+    receipt.verdicts[0].status = "approved".into();
+    assert!(!view.verified_delivery(&r.context.base_sha, head));
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_delivery_requires_all_merged_requirements() -> Result {
+    let first = "12345678-1234-4321-8123-123456789abc";
+    let second = "71a29442-b59a-4508-99cf-0865702f6301";
+    for (ids, state, sha, covered) in [
+        (json!(["B"]), "merged", true, true),
+        (json!(["B", "C"]), "merged", true, false),
+        (json!([]), "merged", true, false),
+        (json!([" "]), "merged", true, false),
+        (json!(["B"]), "building", true, false),
+        (json!(["B"]), "merged", false, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let policy = json!({"issue_requirements":{(first):[" A ","A"],(second):ids}});
+        let (m, r, store, mut s) = setup_policy(dir.path(), policy).await?;
+        s.state = RunState::Completed;
+        s.proofs.push(proof(&s)?);
+        pass_council(&mut s, vec![])?;
+        for (id, req, state, sha) in [("one", "A", "merged", true), ("two", "B", state, sha)] {
+            s.tickets.push(serde_json::from_value(json!({
+                "id":id,"title":"build","goal":"goal","owned_paths":[id],"depends_on":[],
+                "state":state,"revision_count":0,"covers_requirements":[req],
+                "merged_sha":sha.then_some(s.run_root_head.as_ref())
+            }))?);
+        }
+        store.save_snapshot(&s).await?;
+        let mut view = m.execution_snapshot_v1(&r).await?;
+        let receipt = view.receipt.as_mut().ok_or("receipt")?;
+        receipt.landed = true;
+        let head = s.run_root_head.as_ref().ok_or("head")?;
+        let evidence = &receipt.issue_evidence;
+        assert_eq!(evidence.len(), 2);
+        assert_eq!(evidence[0].issue_uuid.as_str(), first);
+        assert_eq!(evidence[0].requirement_ids, ["A"]);
+        assert_eq!(to_value(&evidence[0].ticket_ids)?, json!(["one"]));
+        assert_eq!(
+            evidence[0].merged_shas.as_slice(),
+            std::slice::from_ref(head)
+        );
+        assert!(evidence[0].covered);
+        assert_eq!(evidence[1].issue_uuid.as_str(), second);
+        assert_eq!(evidence[1].covered, covered);
+        assert!(evidence.iter().all(|e| e.checks == receipt.checks));
+        assert_eq!(view.verified_delivery(&r.context.base_sha, head), covered);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_policy_and_journal_identity() -> Result {
+    for (recovery, retry, reassign) in [
+        (json!(null), None, None),
+        (json!({}), Some(false), Some(false)),
+        (json!({"private_only":["retry"]}), Some(true), Some(false)),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (m, r, store, mut s) = setup_policy(dir.path(), json!({"recovery":recovery})).await?;
+        s.decisions.push(DecisionCard {
+            id: DecisionCardId::parse("card")?,
+            run_id: r.run_id.clone(),
+            kind: DecisionKind::EnvironmentFault,
+            gate_id: Some("runtime_halt".into()),
+            code_tree_oid: s.code_tree_oid.clone(),
+            title: "SECRET".into(),
+            body: "SECRET".into(),
+            options: vec![
+                DecisionChoice::OPTION_RERUN.into(),
+                DecisionChoice::OPTION_REASSIGN.into(),
+            ],
+            status: DecisionStatus::Pending,
+            resolution_choice: None,
+            resolution_note: None,
+            reruns: vec![],
+        });
+        store.save_snapshot(&s).await?;
+        let view = m.execution_snapshot_v1(&r).await?;
+        assert_eq!(view.decisions[0].private_only, retry);
+        assert_eq!(view.decisions[1].private_only, reassign);
+        assert_eq!(
+            view.decisions[0].blocker_reason.as_deref(),
+            Some("runtime_halt")
+        );
+        assert!(!to_value(&view)?.to_string().contains("SECRET"));
+        let b = lookup(m.hub(), &r.run_id).await?.ok_or("record")?.binding;
+        m.hub()
+            .execution_write(move |w| {
+                w.update(&b, |state| {
+                    state.pending.insert(
+                        "card".into(),
+                        json!({"pending":view.decisions[0].identity()}),
+                    );
+                    Ok(())
+                })
+            })
+            .await?;
+        s.decisions[0].gate_id = None;
+        store.save_snapshot(&s).await?;
+        let refreshed = m.execution_snapshot_v1(&r).await?;
+        assert_eq!(
+            refreshed.decisions[0].blocker_reason.as_deref(),
+            Some("environment_fault")
+        );
+        assert_eq!(
+            lookup(m.hub(), &r.run_id)
+                .await?
+                .ok_or("record")?
+                .state
+                .pending
+                .len(),
+            1
+        );
+    }
     Ok(())
 }
