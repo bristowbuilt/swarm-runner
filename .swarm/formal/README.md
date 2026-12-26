@@ -22,15 +22,16 @@ without assuming fairness or guaranteeing eventual progress.
   The prior reservation cannot decrease. Replay considers the original and
   four single-field changes. Only replacement may change claim ID (1 to 2).
   All five success phases stutter.
-* **ApprovedRequirements (Q02)** follows one approved v1 design through
-  Approved, Admitted, Briefed, Accepted, Building, Resumed and Fixed.
-  One ticket per issue carries a → {R1, R2} and b → {R3}. Equality includes
-  revision and issue ownership, so swapping sets fails even with the same
-  union. Only faults introduce v2 or R4. Each handoff consumes the previous
-  output and Fixed stutters.
-* **DeliveryReceipt (Q05)** collects aggregate checks, one review round and
-  merged ticket/SHA witnesses. Each collection considers 14 inputs (clean
-  or one of 13 defects). Three or four verdict slots must provide four
+* **ApprovedRequirements (Q02)** admits one v1 design with one ticket per
+  issue, a → {R1, R2} and b → {R3}. Approval review considers v1 and v2.
+  Brief, plan, builder, resume and fix reviews each consider five candidates
+  even without faults. Only the unchanged input passes. Dropping R2, adding
+  R4, swapping issue sets or changing revision leads to Rejected without
+  changing committed outputs. Rejected and Fixed stutter.
+* **DeliveryReceipt (Q05)** builds a receipt from one of 17 inputs (clean
+  or one of 16 defects). Full checks, spec tests and the formal project
+  check must all pass. Failed or skipped checks and unapproved reviews
+  prevent signoff. Three or four verdict slots must provide four
   distinct approvals (council, maintainability, reuse, regression). Required
   coverage is A → {x, y}, B → {z}. Inherited checks, degraded or reduced
   council, blockers and pending decisions prevent signoff. Authorization
@@ -92,7 +93,7 @@ RigourFloor NoDowngrade RetryLower RecoverWeaker ReplaceStandard
 ApprovedRequirements ApprovalImmutable RewriteApproval
 ApprovedRequirements PlanComplete DropRequirement InventRequirement SwapIssues
 ApprovedRequirements HandoffFaithful TruncateResume SubstituteFixRev
-DeliveryReceipt DeliverySound BaselineCheck DegradedCouncil ReducedCouncil UnresolvedBlocker PendingDecision
+DeliveryReceipt DeliverySound BaselineCheck DegradedCouncil ReducedCouncil UnresolvedBlocker PendingDecision AcceptFailedCheck
 DeliveryReceipt IndependentVerdicts OmitMaintainability OmitReuse OmitRegression DuplicateVerdict
 DeliveryReceipt ExactCoverage EmptyEvidence PartialEvidence ExtraEvidence CrossIssueEvidence
 DeliveryReceipt FreshSignoff StaleHead StaleSameTree
@@ -102,20 +103,20 @@ TLC
 
 ## Provisional `formal.binding` map
 
-The proposed Rust test names are **future targets, not yet implemented**.
+The Q03, Q02 and Q05 Rust behavior tests are **future targets, not yet implemented**.
 Existing companion tests exercise related behavior and do not establish
 the full model guarantees. Q03 belongs to TRI-336, Q02 to TRI-335 and Q05
 to TRI-339.
 
-| ID | Model obligation | Future Rust target | Existing companion tests |
+| ID | Group | Future Rust target | Existing companion test |
 | --- | --- | --- | --- |
-| Q03-R1 | FloorRespected | `admission_respects_repo_and_design_rigour_floor` | `concurrent_standard_launch_binds_approval` |
-| Q03-R2 | NoDowngrade, BindingStable | `replay_retry_recovery_and_replacement_preserve_rigour_and_binding` | `lost_reply_and_failed_preconditions`, `denied_capacity_can_retry_same_binding`, `interrupted_claim_and_accepted_restart`, `replacement_requires_matching_terminal_checkpoint`, `inferred_batch_retries_without_rebinding` |
-| Q02-R1 | ApprovalImmutable, PlanComplete | `plan_preserves_approved_design_rev_and_per_issue_requirements` | `concurrent_standard_launch_binds_approval`, `inferred_batch_retries_without_rebinding` |
-| Q02-R2 | HandoffFaithful | `build_resume_and_fix_preserve_approved_requirements` | `diamond_dag_diff_review_context_and_handoff_survives_reopen`, `formal_leaf_diff_review_emits_run_level_wiring_contracts`, `multibyte_utf8_handoff_summary_truncates_cleanly_and_propagates` |
-| Q05-R1 | DeliverySound, FreshSignoff | `delivery_requires_fresh_exact_head_signoff_even_on_same_tree` | `exact_head_delivery`, `passed_with_confirmed_followup_blocks_delivery` |
-| Q05-R2 | IndependentVerdicts | `delivery_requires_distinct_council_maintainability_reuse_and_regression_verdicts` | `exact_head_delivery`, `passed_with_confirmed_followup_blocks_delivery` |
-| Q05-R3 | ExactCoverage | `delivery_requires_exact_per_issue_merged_requirement_evidence` | `batch_delivery_requires_all_merged_requirements` |
+| Q03-R1 | admission/replay | `admission_enforces_floor_and_preserves_replay_binding` | `inferred_batch_retries_without_rebinding` |
+| Q03-R2 | retry/recovery/replacement | `retry_recovery_and_replacement_never_lower_rigour` | `replacement_requires_matching_terminal_checkpoint` |
+| Q02-R1 | approval/planning | `planning_preserves_approved_design_and_exact_requirements` | — |
+| Q02-R2 | handoff/fixes | `handoffs_and_council_fixes_preserve_approved_assignments` | `diamond_dag_diff_review_context_and_handoff_survives_reopen` |
+| Q05-R1 | independent approvals | `delivery_requires_each_independent_verdict` | — |
+| Q05-R2 | issue coverage | `delivery_requires_exact_issue_requirement_evidence` | `batch_delivery_requires_all_merged_requirements` |
+| Q05-R3 | invalidation | `head_change_invalidates_all_delivery_approvals` | `exact_head_delivery` |
 
 ## Verification evidence
 
@@ -127,16 +128,17 @@ TLC `Finished in` output.
 
 | Discovered pair | Generated | Distinct | Elapsed | Reachable success |
 | --- | ---: | ---: | ---: | --- |
-| ApprovedRequirements.tla + ApprovedRequirements.cfg | 8 | 7 | 00s | Fixed with approval, brief, plan and handoff equal to admission |
-| DeliveryReceipt.tla + DeliveryReceipt.cfg | 174 | 132 | 00s | landed at h1/t1, h2/t2 and h2/t1 |
+| ApprovedRequirements.tla + ApprovedRequirements.cfg | 73 | 51 | 00s | Fixed with approval, brief, plan and handoff equal to admission |
+| DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | 00s | landed at h1/t1, h2/t2 and h2/t1 |
 | RigourFloor.tla + RigourFloor.cfg | 1002 | 652 | 00s | Launched, Replayed, Retried, Recovered and Replaced in the state dump |
 
-All four success probes above failed as intended. All **26 fault runs**
+All four success probes above failed as intended. All **27 fault runs**
 exited nonzero with the invariant named in the `FAULTS` table and a trace
-including State 2. In particular, RecoverWeaker first violated NoDowngrade.
-RewriteApproval failed at Briefed, the three plan faults at Accepted and
-the handoff faults at Resumed and Fixed respectively. All 15 receipt faults
-failed at authorized, before landing.
+from TLC. RecoverWeaker first violated NoDowngrade.
+RewriteApproval failed at PreparingBrief, the three plan faults at Accepted and
+the handoff faults at Resumed and Fixed respectively. All 16 receipt faults
+failed at authorized, before landing. All 31 counterexamples included
+`State 2:`. There were zero unexpected passes and zero deadlocks.
 
 ### Repeatable documentation checks
 
@@ -168,17 +170,22 @@ the commands above and verify the companion names and directory contents.
 ...     sources = [engine / p for p in ("src/manager/admission/tests.rs",
 ...                "src/manager_read/progress/tests.rs", "tests/suite/layer_contract_review.rs")]
 ...     companions = set(re.findall(r"async fn (\w+)", "".join(p.read_text() for p in sources)))
-...     for row in rows:
+...     expected = ["inferred_batch_retries_without_rebinding",
+...                 "replacement_requires_matching_terminal_checkpoint", None,
+...                 "diamond_dag_diff_review_context_and_handoff_survives_reopen", None,
+...                 "batch_delivery_requires_all_merged_requirements", "exact_head_delivery"]
+...     for row, companion in zip(rows, expected):
 ...         assert re.fullmatch(r"`\w+`", row[3].strip())
-...         assert set(re.findall(r"`(\w+)`", row[4])) and set(re.findall(r"`(\w+)`", row[4])) <= companions
+...         assert row[4].strip() == (f"`{companion}`" if companion else "—")
+...         assert companion is None or companion in companions
 >>> test_provisional_bindings()
 >>> def test_tlc_evidence():
 ...     script = doc.split("```sh\n", 1)[1].split("```", 1)[0]
 ...     output = subprocess.check_output(["sh"], input=script, text=True)
 ...     assert output.count("No error has been found") == 4
-...     for count in (7, 132, 652):
-...         assert f", {count} distinct states found, 0 states left on queue" in output
-...     assert output.count("State 2:") == 30
+...     for generated, count in ((73, 51), (210, 159), (1002, 652)):
+...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
+...     assert output.count("State 2:") == 31
 >>> test_tlc_evidence()
 
 ~~~
