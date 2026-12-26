@@ -12,6 +12,8 @@ pub use crate::council_coverage::{
     confirmed_blocking_blind_summary,
 };
 
+pub use crate::council_repair::{RejectedRepair, RepairAttempt, RepairFailure, group_findings};
+
 /// Severity of a finding raised by a blind council judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -167,6 +169,10 @@ pub struct UnresolvedDefectRef {
     pub severity: FindingSeverity,
     pub file_path: String,
     pub summary: String,
+    /// Latest code tree the defect was confirmed on. A review of that same tree cannot show
+    /// it resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_tree_oid: Option<TreeOid>,
 }
 
 /// Report totals and mutually exclusive finding counts, independent of round status.

@@ -6,6 +6,7 @@ mod budget_authority_drills;
 mod client_token_reload;
 mod common;
 mod controls_authority_drills;
+mod delivery;
 mod env_and_landing;
 mod execution;
 #[cfg(unix)]
@@ -17,7 +18,6 @@ mod http_auth;
 mod hub_mcp;
 mod model_override_restart;
 mod model_overrides;
-mod pr_known_issues;
 mod review_and_fault_drills;
 mod rigour_floor;
 mod service_desktop;

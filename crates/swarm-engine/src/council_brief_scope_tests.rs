@@ -1,5 +1,8 @@
-use super::{JudgeBriefFacts, compose_blind_judge_brief_with_facts, extract_run_facts};
+use super::{
+    JudgeBriefFacts, add_open_defects, compose_blind_judge_brief_with_facts, extract_run_facts,
+};
 use crate::review_input::{ReviewFile, ReviewPacket};
+use swarm_core::council::CouncilRound;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::spec_brief::{RunSpecBrief, SpecInvariant};
@@ -138,5 +141,49 @@ fn batch_limits_coverage_without_excluding_cross_file_defects()
     assert!(text.contains("unchanged file caused by an assigned change counts"));
     assert!(text.contains("Report it against the assigned file in `file_path`"));
     assert!(text.contains("is forbidden and immediately aborts the turn"));
+    Ok(())
+}
+
+/// Only a review that looked for a defect may clear it, so its judges are told about every
+/// open one, except what was just confirmed on this same code.
+#[test]
+fn judges_are_shown_open_defects_of_other_code_but_stay_blind_to_this_code()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut snap = snapshot()?;
+    let reviewed = TreeOid::parse(&"c".repeat(40))?;
+    snap.council = Some(CouncilRound::new(
+        "council-2".to_owned(),
+        CommitSha::parse(&"a".repeat(40))?,
+        reviewed.clone(),
+        0,
+        3,
+        vec![(MemberName::parse("judge-2-1")?, ModelFamily::Claude)],
+        true,
+    )?);
+    for (id, summary, tree) in [
+        (1, "defect of the previous run", None),
+        (2, "defect of older code", Some("d".repeat(40))),
+        (3, "defect of this code", Some(reviewed.to_string())),
+    ] {
+        let defect = serde_json::json!({
+            "origin_run_id": "prior-run", "round_id": "council-1", "finding_id": id,
+            "severity": "P1", "file_path": "src/lib0.rs", "summary": summary,
+            "code_tree_oid": tree,
+        });
+        snap.unresolved_defects
+            .push(serde_json::from_value(defect)?);
+    }
+    let mut facts = JudgeBriefFacts::default();
+    add_open_defects(&mut facts.prior_confirmed_findings, &snap);
+    add_open_defects(&mut facts.prior_confirmed_findings, &snap);
+    let text = render(&snap, &facts, 1);
+    let (_, listed) = text
+        .split_once("## Earlier confirmed blocking defects\n")
+        .ok_or("not listed")?;
+    for shown in ["defect of the previous run", "defect of older code"] {
+        assert_eq!(listed.matches(shown).count(), 1, "{listed}");
+    }
+    assert!(!text.contains("defect of this code"));
+    assert!(!text.contains("prior-run"));
     Ok(())
 }

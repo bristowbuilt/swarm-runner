@@ -25,7 +25,8 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     held_json, step_reruns_json, model_reassignments_json, models_override_json, \
     reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
     peak_member_turns, unreported_cost_turns, spec_brief_json, prev_council_head, \
-    prev_council_findings_json, unresolved_defects_json, minimum_rigour, approval_ref, formal_proof_json, delivery_scope_json";
+    prev_council_findings_json, unresolved_defects_json, minimum_rigour, approval_ref, formal_proof_json, delivery_scope_json, \
+    spec_exceptions_json, repair_attempts_json, carried_findings_json";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -232,7 +233,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"
         ),
         params![
             s.run_id.as_str(),
@@ -281,6 +282,9 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             s.approval_ref.as_ref().map(swarm_core::rigour_contract::ApprovalRef::as_str),
             s.formal_proof.as_ref().map(json).transpose()?,
             s.delivery_scope.as_ref().map(json).transpose()?,
+            json(&s.spec_exceptions)?,
+            json(&s.repair_attempts)?,
+            json(&s.carried_findings)?,
         ],
     )?;
     Ok(())
@@ -333,6 +337,9 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         prev_council_head: c.opt_id("prev_council_head")?,
         prev_council_findings: c.json("prev_council_findings_json")?,
         unresolved_defects: c.json("unresolved_defects_json")?,
+        spec_exceptions: c.json("spec_exceptions_json")?,
+        repair_attempts: c.json("repair_attempts_json")?,
+        carried_findings: c.json("carried_findings_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }

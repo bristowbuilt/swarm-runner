@@ -68,6 +68,7 @@ fn body_reports_spend_badge_and_waived_gates() {
         council_coverage: Vec::new(),
         generated_files: Vec::new(),
         inherited_baseline_failures: Vec::new(),
+        delivery_refusal: None,
     };
     let plain = render_pr_body(&summary);
     assert!(plain.contains("**Goal:** Ship it"));
@@ -96,6 +97,7 @@ fn summary_with_goal(goal: String) -> RunPrSummary {
         council_coverage: Vec::new(),
         generated_files: Vec::new(),
         inherited_baseline_failures: Vec::new(),
+        delivery_refusal: None,
     }
 }
 

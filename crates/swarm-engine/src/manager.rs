@@ -281,7 +281,7 @@ impl EngineManager {
     }
 
     /// Lands a completed run's branch on the branch it was launched from, then stamps
-    /// `applied_at`.
+    /// `applied_at`. Refused while confirmed P0/P1 findings are unresolved.
     pub async fn apply_run(&self, run_id: &RunId) -> Result<ApplyOutcome, EngineError> {
         let entry = self.run_entry(run_id).await?;
         if entry.state != RunState::Completed {
@@ -294,6 +294,9 @@ impl EngineManager {
             return Err(EngineError::Conflict(format!(
                 "run '{run_id}' is already applied"
             )));
+        }
+        if let Some(refusal) = self.snapshot(run_id).await?.delivery_refusal() {
+            return Err(EngineError::Conflict(refusal));
         }
         let repo = self.repo(&entry.repo_id).await?;
         let tested = self.reviewed_result(run_id).await?;

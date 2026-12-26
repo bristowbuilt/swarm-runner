@@ -437,6 +437,30 @@ async fn passed_with_confirmed_followup_blocks_delivery() -> Result {
     Ok(())
 }
 
+/// A clean round on the very code an earlier review faulted is a second opinion, not a fix.
+#[tokio::test]
+async fn a_defect_of_an_earlier_round_blocks_a_receipt_with_a_clean_council() -> Result {
+    let dir = tempfile::tempdir()?;
+    let (m, r, store, mut s) = setup_policy(dir.path(), json!({"issue_requirements":{}})).await?;
+    s.state = RunState::Completed;
+    s.proofs.push(proof(&s)?);
+    pass_council(&mut s, vec![])?;
+    s.unresolved_defects = vec![serde_json::from_value(json!({
+        "origin_run_id":"prior","round_id":"council-2","finding_id":4,"severity":"P0",
+        "file_path":"lib.rs","summary":"SECRET","code_tree_oid":s.code_tree_oid
+    }))?];
+    store.save_snapshot(&s).await?;
+    let mut view = m.execution_snapshot_v1(&r).await?;
+    assert!(!to_value(&view)?.to_string().contains("SECRET"));
+    let receipt = view.receipt.as_mut().ok_or("receipt")?;
+    assert!(!receipt.approved);
+    assert_eq!(receipt.unresolved_blockers, ["P0:council-2:4"]);
+    receipt.landed = true;
+    let head = s.run_root_head.as_ref().ok_or("head")?;
+    assert!(!view.verified_delivery(&r.context.base_sha, head));
+    Ok(())
+}
+
 #[tokio::test]
 async fn batch_delivery_requires_all_merged_requirements() -> Result {
     let first = "12345678-1234-4321-8123-123456789abc";

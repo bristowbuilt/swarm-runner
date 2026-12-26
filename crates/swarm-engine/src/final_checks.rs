@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use swarm_checks::{CheckContext, verify_spec_integrity};
+use swarm_checks::{CheckContext, integrity_failure};
 
 use swarm_core::gates::{
     ProofKind, gate_for, has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
@@ -15,12 +15,11 @@ use swarm_core::gates::{
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::scheduler::{FinalCheckOutcome, RunSnapshot, SchedulerEvent};
-use swarm_core::spec::{SpecRecord, SpecState};
-use swarm_git::tree::hash_spec_files;
+use swarm_core::spec::SpecRecord;
 
 use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;
-use crate::merge::locked_spec_paths;
+use crate::spec_locks::{SpecLock, lock_violations, locked_hashes_at, spec_locks};
 use crate::time::now_utc;
 
 fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
@@ -162,20 +161,18 @@ pub(crate) async fn run(
             && (forced(&ProofKind::SpecTests)
                 || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
         {
-            let specs: Vec<SpecRecord> = snap
-                .specs
-                .iter()
-                .filter(|s| s.state == SpecState::Locked)
-                .cloned()
-                .collect();
-            let paths = locked_spec_paths(&snap);
-            let hashes: BTreeMap<String, String> =
-                hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
-                    .await?
+            let hashes = locked_hashes_at(ctx.repo_path(), &snap, head).await?;
+            let locks = spec_locks(ctx.repo_path(), &snap, head).await;
+            let broken = lock_violations(&locks, &hashes);
+            let outcome = if broken.is_empty() {
+                let specs: Vec<SpecRecord> = locks
                     .into_iter()
-                    .map(|(path, oid)| (path, String::from(oid)))
+                    .filter_map(SpecLock::into_approved)
                     .collect();
-            let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
+                spec_tests(ctx, &check, &worktree, &specs, &hashes).await?
+            } else {
+                integrity_failure(head, tree, &broken.join("; "))
+            };
             results.push(into_result(outcome)?);
         }
         for id in required_project_checks.iter().chain(&added) {
@@ -249,8 +246,8 @@ async fn characterize(
 }
 
 /// Locked spec tests, one run per test command the specs' files need (cargo for `.rs`,
-/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. Integrity is checked
-/// across every locked spec before anything runs.
+/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. The caller has checked
+/// the integrity of every locked spec.
 async fn spec_tests(
     ctx: &RunCtx,
     check: &CheckContext,
@@ -276,8 +273,7 @@ async fn spec_tests(
             }
         }
     }
-    if groups.is_empty() || verify_spec_integrity(specs, hashes).is_err() {
-        // No specs (min 0), or a violation `run_spec_tests` reports before running anything.
+    if groups.is_empty() {
         let cmd = ctx.spec_test_command()?;
         return Ok(ctx
             .checks

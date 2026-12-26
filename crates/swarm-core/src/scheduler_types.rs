@@ -195,6 +195,15 @@ pub struct RunSnapshot {
     /// Uncapped lineage retained across ticket additions and replacement runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_defects: Vec<crate::council::UnresolvedDefectRef>,
+    /// Locked-test drift the owner approved, pinned to exact file states.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_exceptions: Vec<crate::spec::SpecException>,
+    /// Every council repair that did not land, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_attempts: Vec<crate::council::RepairAttempt>,
+    /// Confirmed findings no landed repair addressed; the next council round re-audits them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_findings: Vec<crate::council::CouncilFinding>,
 }
 
 impl RunSnapshot {
@@ -264,6 +273,9 @@ impl RunSnapshot {
             prev_council_head: None,
             prev_council_findings: Vec::new(),
             unresolved_defects: Vec::new(),
+            spec_exceptions: Vec::new(),
+            repair_attempts: Vec::new(),
+            carried_findings: Vec::new(),
         })
     }
 
@@ -293,6 +305,7 @@ impl RunSnapshot {
             current_head_sha: self.run_root_head.as_ref(),
             current_code_tree_oid: self.code_tree_oid.as_ref(),
             current_spec_file_hashes: &self.current_spec_file_hashes,
+            spec_exceptions: &self.spec_exceptions,
             unreviewed_commits: self.unreviewed_commits,
             changed_file_count: self.changed_file_count,
             cli_override_reason: self.cli_override_reason.as_deref(),

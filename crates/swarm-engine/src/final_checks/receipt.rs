@@ -88,10 +88,19 @@ pub(crate) fn build_with_binding(
         .council
         .as_ref()
         .filter(|r| &r.head_sha == head && &r.code_tree_oid == tree);
-    let unresolved_blockers: Vec<_> = council
-        .into_iter()
-        .flat_map(|r| r.open_findings())
-        .map(|f| format!("{:?}:{}", f.severity, f.id))
+    // Defects of earlier rounds or runs block too, until a review of the fixed code cleared them.
+    let round_id = council.map(|r| r.id.as_str());
+    let unresolved_blockers: Vec<_> = s
+        .delivery_status()
+        .blockers
+        .iter()
+        .map(|b| {
+            if b.origin_run_id == s.run_id && Some(b.round_id.as_str()) == round_id {
+                format!("{:?}:{}", b.severity, b.finding_id)
+            } else {
+                format!("{:?}:{}:{}", b.severity, b.round_id, b.finding_id)
+            }
+        })
         .collect();
     let approved = council.is_some_and(|r| {
         r.status == CouncilStatus::Passed

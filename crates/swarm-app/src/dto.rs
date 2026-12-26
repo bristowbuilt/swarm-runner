@@ -7,6 +7,7 @@ use swarm_core::baseline::FailureSignature;
 use swarm_core::config::RunModelsConfig;
 use swarm_core::controls::{ModelReassignmentInput, ModelTarget, RunControlsView};
 use swarm_core::council::CouncilRound;
+use swarm_core::delivery::DeliveryStatus;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
 use swarm_core::ports::{CheckStatus, DriverKind};
@@ -107,6 +108,10 @@ pub struct RunSnapshotResponse {
     /// turns reported no cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_notice: Option<String>,
+    /// Whether the work finished, whether its result may be delivered, and what blocks it
+    /// (absent from an older Hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryStatus>,
 }
 
 /// Optional body of `POST /api/runs/{id}/steps/{step_id}/rerun`.

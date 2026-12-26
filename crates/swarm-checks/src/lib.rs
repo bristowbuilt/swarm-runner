@@ -37,5 +37,5 @@ pub use project_check::{
     BoxFuture, CheckContext, ProjectCheck, ProjectCheckRegistry, trigger_matches,
 };
 pub use runner::{CheckRunner, DEFAULT_CHECK_TIMEOUT};
-pub use spec_runner::verify_spec_integrity;
+pub use spec_runner::{integrity_failure, verify_spec_integrity};
 pub use test_counts::{TestCounts, parse_test_counts};

@@ -8,6 +8,7 @@ use crate::paths::normalize_repo_path;
 use crate::types::RoleId;
 
 pub use crate::hollow::check_non_hollow_test_source;
+pub use crate::spec_exceptions::{SpecException, expected_locks};
 
 /// Verdict for one axis of the 3-point cross-family spec review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,22 +237,46 @@ impl SpecRecord {
         &self,
         actual_hashes: &BTreeMap<String, String>,
     ) -> Result<(), Vec<String>> {
+        self.verify_expected_hashes(&self.lock_states(), actual_hashes)
+    }
+
+    /// Each locked path with the blob it was locked at.
+    pub(crate) fn lock_states(&self) -> BTreeMap<String, Option<String>> {
+        self.locked_hashes
+            .iter()
+            .map(|(path, oid)| (path.clone(), Some(oid.clone())))
+            .collect()
+    }
+
+    /// Verifies every path of `expected` (see `expected_locks`): its blob OID, or absence.
+    pub fn verify_expected_hashes(
+        &self,
+        expected: &BTreeMap<String, Option<String>>,
+        actual_hashes: &BTreeMap<String, String>,
+    ) -> Result<(), Vec<String>> {
         if self.state != SpecState::Locked {
             return Ok(());
         }
         let mut normalized_actual = BTreeMap::new();
         for (raw_path, hash) in actual_hashes {
             if let Some(norm) = normalize_repo_path(raw_path) {
-                normalized_actual.insert(norm, hash.as_str());
+                normalized_actual.insert(norm, hash);
             }
         }
         let mut violations = Vec::new();
-        for (path, expected_hash) in &self.locked_hashes {
-            match normalized_actual.get(path) {
-                Some(&actual) if actual == expected_hash => {}
-                Some(_) => violations.push(format!("{path} (modified after lock)")),
-                None => violations.push(format!("{path} (missing hash)")),
+        for (path, allowed) in expected {
+            let actual = normalized_actual.get(path).copied();
+            if actual == allowed.as_ref() {
+                continue;
             }
+            let approved_change = self.locked_hashes.get(path) != allowed.as_ref();
+            let what = match (allowed, actual) {
+                (None, _) => "restored after its approved removal",
+                (Some(_), None) => "missing hash",
+                (Some(_), Some(_)) if approved_change => "modified after its approved exception",
+                (Some(_), Some(_)) => "modified after lock",
+            };
+            violations.push(format!("{path} ({what})"));
         }
         if violations.is_empty() {
             Ok(())

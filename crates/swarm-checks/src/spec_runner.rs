@@ -123,7 +123,7 @@ pub fn verify_spec_integrity(
 }
 
 /// The `Failed` `SpecTests` outcome for an integrity violation.
-pub(crate) fn integrity_failure(
+pub fn integrity_failure(
     commit_sha: &CommitSha,
     code_tree_oid: &TreeOid,
     violation: &str,

@@ -145,6 +145,7 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
                 round_id: round_id.to_owned(),
                 run_root,
                 check: None,
+                repaired: Vec::new(),
             },
         )
     };

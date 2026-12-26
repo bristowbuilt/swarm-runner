@@ -5,7 +5,7 @@
 //! every orchestration status field intact.
 
 use serde_json::{Value, json};
-use swarm_core::council::CouncilRound;
+use swarm_core::council::{CouncilRound, RepairAttempt};
 use swarm_core::gates::{DecisionCard, ProofRecord};
 use swarm_core::ids::MemberName;
 use swarm_core::ticket::Ticket;
@@ -53,9 +53,11 @@ pub(crate) fn compact_snapshot(resp: &RunSnapshotResponse) -> Value {
         .collect();
     let members: Vec<Value> = resp.members.iter().map(compact_member).collect();
     let decisions: Vec<Value> = snap.decisions.iter().map(compact_decision).collect();
+    let repairs: Vec<Value> = snap.repair_attempts.iter().map(compact_repair).collect();
     json!({
         "run": compact_run_entry(&resp.run),
         "state": snap.state,
+        "delivery": resp.delivery,
         "pause_reason": snap.pause_reason,
         "paused_from": snap.paused_from,
         "usage": snap.usage,
@@ -72,10 +74,23 @@ pub(crate) fn compact_snapshot(resp: &RunSnapshotResponse) -> Value {
         "decisions": decisions,
         "council": council,
         "council_rounds_count": resp.council_rounds.len(),
+        "repair_attempts": repairs,
         "proofs": latest_proofs(&snap.proofs),
         "total_proofs_count": snap.proofs.len(),
         "messages_count": resp.messages.len(),
         "turn_usage_count": resp.turn_usage.len(),
+    })
+}
+
+fn compact_repair(a: &RepairAttempt) -> Value {
+    json!({
+        "attempt": a.attempt,
+        "round_id": a.round_id,
+        "finding_ids": a.finding_ids,
+        "failure": a.failure,
+        "reason_preview": truncate_preview(&a.reason, MAX_GOAL_PREVIEW_CHARS),
+        "head": a.head,
+        "recovery_ref": a.recovery_ref,
     })
 }
 

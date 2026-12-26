@@ -52,6 +52,9 @@ pub struct RunPrSummary {
     /// Final check failures verified as inherited from an owner-acknowledged red baseline.
     #[serde(default)]
     pub inherited_baseline_failures: Vec<String>,
+    /// Why the run must not be published: its confirmed P0/P1 findings are unresolved.
+    #[serde(default)]
+    pub delivery_refusal: Option<String>,
 }
 
 impl RunPrSummary {
@@ -70,6 +73,7 @@ impl RunPrSummary {
             council_coverage: Vec::new(),
             generated_files: Vec::new(),
             inherited_baseline_failures: Vec::new(),
+            delivery_refusal: None,
         }
     }
 
@@ -241,6 +245,7 @@ impl PrLandingService {
 
     /// Pushes `run.run_branch` to `origin` and opens its PR (or refreshes the open one's title
     /// and body). Safe to repeat or call concurrently with auto-land: it never opens a second PR.
+    /// Every PR goes through here, so here is where a run with open blockers is refused.
     pub async fn land_run_as_pr(
         &self,
         repo_path: &Path,
@@ -266,6 +271,9 @@ impl PrLandingService {
                 run.id,
                 run.state.as_str()
             )));
+        }
+        if let Some(refusal) = &summary.delivery_refusal {
+            return Err(GithubError::InvalidState(refusal.clone()));
         }
         check_branch(repo_path, &run.run_branch).await?;
         check_branch(repo_path, &run.base_branch).await?;

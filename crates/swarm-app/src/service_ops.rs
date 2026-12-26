@@ -96,7 +96,8 @@ impl AppService {
     }
 
     /// Forgets a repo (its runs, cards and babysitters cascade); refused while a run is live,
-    /// a completed run is not applied yet, or a PR babysitter is still active.
+    /// a completed run is not applied yet (unless it never can be), or a PR babysitter is still
+    /// active. Run branches stay in the repository.
     pub async fn delete_repo(
         &self,
         id: &RepoId,
@@ -112,14 +113,17 @@ impl AppService {
                 live.id
             )));
         }
-        let unapplied = runs
-            .iter()
-            .find(|r| r.state == RunState::Completed && r.applied_at_utc.is_none());
-        if let Some(run) = unapplied {
-            return Err(AppError::Conflict(format!(
-                "repo '{id}' has completed run '{}' that is not applied yet; apply or land it first",
-                run.id
-            )));
+        for run in &runs {
+            if run.state != RunState::Completed || run.applied_at_utc.is_some() {
+                continue;
+            }
+            let blocked = self.engine.snapshot(&run.id).await?.delivery_refusal();
+            if blocked.is_none() {
+                return Err(AppError::Conflict(format!(
+                    "repo '{id}' has completed run '{}' that is not applied yet; apply or land it first",
+                    run.id
+                )));
+            }
         }
         let sitters = self.engine.hub().list_pr_babysitters().await?;
         let active = sitters.iter().find(|b| {
@@ -176,6 +180,7 @@ impl AppService {
         // Internal scheduler rerun map stays in `run.db` for `RerunStep`, never on read responses.
         snapshot.step_reruns.clear();
         let budget_notice = Some(budget_status_note(&snapshot));
+        let delivery = Some(snapshot.delivery_status());
         let mut run = engine.get_run(run_id).await?;
         run.unreported_cost_turns = snapshot.unreported_cost_turns;
         Ok(RunSnapshotResponse {
@@ -187,6 +192,7 @@ impl AppService {
             council_rounds: engine.list_council_rounds(run_id).await?,
             controls: engine.controls_view(run_id).await?,
             budget_notice,
+            delivery,
         })
     }
 

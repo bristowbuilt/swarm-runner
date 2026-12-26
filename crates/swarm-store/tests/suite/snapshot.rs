@@ -96,7 +96,7 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
 #[tokio::test]
 async fn schema_v16_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
 -> TestResult {
-    assert_eq!(RUN_SCHEMA_VERSION, 18);
+    assert_eq!(RUN_SCHEMA_VERSION, 19);
     let (_dir, path, store) = run_store().await?;
     let snap = populated_snapshot()?;
     assert!(snap.models_override.is_some());
@@ -328,7 +328,7 @@ async fn duplicate_and_historical_false_positive_round_trip() -> TestResult {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows, ["false_positive", "duplicate"]);
-    assert_eq!(RUN_SCHEMA_VERSION, 18);
+    assert_eq!(RUN_SCHEMA_VERSION, 19);
     let reopened = RunStore::open(&path).await?;
     assert_eq!(reopened.load_snapshot().await?, Some(snap));
     assert_eq!(reopened.list_council_rounds().await?, [round]);
@@ -346,6 +346,9 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
     drop(store);
     crate::common::raw(&path)?.execute_batch(
         "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
+         ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+         ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+         ALTER TABLE run_meta DROP COLUMN carried_findings_json;
          ALTER TABLE council_rounds DROP COLUMN scope_disposition;
          ALTER TABLE run_meta DROP COLUMN minimum_rigour;
          ALTER TABLE run_meta DROP COLUMN approval_ref;
@@ -370,6 +373,7 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
             severity: FindingSeverity::P1,
             file_path: "src/a.rs".into(),
             summary: "β".repeat(501),
+            code_tree_oid: (finding_id > 1).then(|| historical.code_tree_oid.clone()),
         })
         .collect();
     store.save_snapshot(&snap).await?;
@@ -390,7 +394,7 @@ async fn schema_v17_persists_rigour_approval_and_formal_proof_across_reopen() ->
     use serde_json::json;
     use swarm_core::scheduler::RunSnapshot;
 
-    assert_eq!(RUN_SCHEMA_VERSION, 18);
+    assert_eq!(RUN_SCHEMA_VERSION, 19);
     let (_dir, path, store) = run_store().await?;
     let conn = crate::common::raw(&path)?;
     let meta_cols: Vec<String> = conn
@@ -547,5 +551,59 @@ async fn terminal_snapshot_preserves_predecessor_rigour_contract_across_reopen()
     assert!(reopened_std_json.get("minimum_rigour").is_none());
     assert!(reopened_std_json.get("approval_ref").is_none());
     assert!(reopened_std_json.get("formal_proof").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn approvals_and_rejected_repairs_survive_a_v16_upgrade_and_reopen() -> TestResult {
+    use swarm_core::council::{RepairAttempt, RepairFailure};
+    use swarm_core::spec::SpecException;
+    let (_dir, path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    drop(store);
+    crate::common::raw(&path)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+         ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+         ALTER TABLE run_meta DROP COLUMN carried_findings_json;
+         ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
+         PRAGMA user_version=16;",
+    )?;
+    let store = RunStore::open(&path).await?;
+    assert_eq!(store.load_snapshot().await?.as_ref(), Some(&snap));
+
+    let round = snap.council.clone().ok_or("round")?;
+    let card_id = snap.decisions.first().ok_or("card")?.id.clone();
+    let spec_id = snap.specs.first().ok_or("spec")?.id.clone();
+    snap.spec_exceptions = [Some("a".repeat(40)), None]
+        .map(|approved_oid| SpecException {
+            run_id: snap.run_id.clone(),
+            card_id: card_id.clone(),
+            spec_id: spec_id.clone(),
+            path: "tests/a.sh".into(),
+            head_sha: round.head_sha.clone(),
+            code_tree_oid: round.code_tree_oid.clone(),
+            approved_oid,
+        })
+        .into();
+    snap.repair_attempts = vec![RepairAttempt {
+        round_id: round.id.clone(),
+        attempt: 1,
+        fix_round: 0,
+        finding_ids: vec![1],
+        file_paths: vec!["src/a.rs".into()],
+        failure: RepairFailure::RepeatedDeterministic,
+        reason: "the fix changed nothing".into(),
+        head: Some(round.head_sha.clone()),
+        recovery_ref: Some("refs/swarm/rejected/r/council-1/a".into()),
+    }];
+    snap.carried_findings.clone_from(&round.findings);
+    store.save_snapshot(&snap).await?;
+    drop(store);
+    let reopened = RunStore::open(&path).await?;
+    assert_eq!(reopened.load_snapshot().await?, Some(snap));
     Ok(())
 }

@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod status;
+pub use status::{DeliveryState, DeliveryStatus};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {

@@ -1,5 +1,5 @@
 //! SQLite `PRAGMA user_version` schema setup for `hub.db` (incremental) and `run.db` (single
-//! folded schema with an additive upgrade from v15/v16).
+//! folded schema with additive upgrades from v15).
 
 use rusqlite::Connection;
 
@@ -10,7 +10,7 @@ use crate::error::StoreError;
 pub(crate) enum SchemaSpec {
     /// Incremental numbered migrations (`hub.db`).
     Migrations(&'static [&'static str]),
-    /// Single folded schema at `version` (`run.db`); supports upgrading v15/v16.
+    /// Single folded schema at `version` (`run.db`); [`RUN_UPGRADES`] bring v15+ up to it.
     Exact { version: usize, sql: &'static str },
 }
 
@@ -18,7 +18,32 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 18;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 19;
+
+/// Additive `run.db` upgrades, as (the version it leads to, its SQL), oldest first.
+const RUN_UPGRADES: [(usize, &str); 4] = [
+    (
+        16,
+        "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE council_rounds ADD COLUMN scope_disposition TEXT;",
+    ),
+    (
+        17,
+        "ALTER TABLE run_meta ADD COLUMN minimum_rigour TEXT;
+         ALTER TABLE run_meta ADD COLUMN approval_ref TEXT;
+         ALTER TABLE run_meta ADD COLUMN formal_proof_json TEXT;",
+    ),
+    (
+        18,
+        "ALTER TABLE run_meta ADD COLUMN delivery_scope_json TEXT;",
+    ),
+    (
+        19,
+        "ALTER TABLE run_meta ADD COLUMN spec_exceptions_json TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE run_meta ADD COLUMN repair_attempts_json TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE run_meta ADD COLUMN carried_findings_json TEXT NOT NULL DEFAULT '[]';",
+    ),
+];
 
 /// Single folded schema spec for `run.db`.
 pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
@@ -146,7 +171,10 @@ CREATE TABLE run_meta (
     spec_brief_json TEXT,
     prev_council_head TEXT,
     prev_council_findings_json TEXT NOT NULL DEFAULT '[]',
-    unresolved_defects_json TEXT NOT NULL DEFAULT '[]'
+    unresolved_defects_json TEXT NOT NULL DEFAULT '[]',
+    spec_exceptions_json TEXT NOT NULL DEFAULT '[]',
+    repair_attempts_json TEXT NOT NULL DEFAULT '[]',
+    carried_findings_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE tickets (
     id TEXT PRIMARY KEY,
@@ -326,26 +354,10 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             if current == 0 {
                 return apply_step(conn, version, sql);
             }
-            if current == 15 && version >= 17 {
-                apply_step(conn, 16,
-                    "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
-                     ALTER TABLE council_rounds ADD COLUMN scope_disposition TEXT;")?;
-            }
-            if matches!(current, 15 | 16) && version >= 17 {
-                apply_step(
-                    conn,
-                    17,
-                    "ALTER TABLE run_meta ADD COLUMN minimum_rigour TEXT;
-                     ALTER TABLE run_meta ADD COLUMN approval_ref TEXT;
-                     ALTER TABLE run_meta ADD COLUMN formal_proof_json TEXT;",
-                )?;
-            }
-            if matches!(current, 15..=17) && version == 18 {
-                return apply_step(
-                    conn,
-                    version,
-                    "ALTER TABLE run_meta ADD COLUMN delivery_scope_json TEXT;",
-                );
+            let from = usize::try_from(current).unwrap_or(0);
+            if from < version && from + RUN_UPGRADES.len() >= version {
+                upgrade_run(conn, from, version)?;
+                return Ok(());
             }
             if current > 0 && current < target {
                 return Err(StoreError::MigrationFailed(format!(
@@ -358,6 +370,38 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             )))
         }
     }
+}
+
+/// Collect all pending DDL before advancing the version so a failed upgrade is atomic.
+/// The separate, unpublished repair branch used 17 for the three repair columns.
+/// Recognize that exact layout without dropping either approvals or old repairs.
+fn upgrade_run(conn: &mut Connection, from: usize, version: usize) -> Result<(), StoreError> {
+    let mut repair_preview = false;
+    if from == 17 {
+        let (rigour, repairs): (i64, i64) = conn.query_row(
+            "SELECT count(*) FILTER (WHERE name IN ('minimum_rigour','approval_ref','formal_proof_json')),
+                    count(*) FILTER (WHERE name IN ('spec_exceptions_json','repair_attempts_json','carried_findings_json'))
+             FROM pragma_table_info('run_meta')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|e| StoreError::MigrationFailed(e.to_string()))?;
+        repair_preview = match (rigour, repairs) {
+            (0, 3) => true,
+            (3, 0) => false,
+            _ => {
+                return Err(StoreError::MigrationFailed(
+                    "ambiguous run schema v17".into(),
+                ));
+            }
+        };
+    }
+    let mut changes = String::new();
+    for (to, sql) in RUN_UPGRADES {
+        if (to > from || (repair_preview && to == 17)) && !(repair_preview && to == 19) {
+            changes.push_str(sql);
+        }
+    }
+    apply_step(conn, version, &changes)
 }
 
 fn apply_step(conn: &mut Connection, version: usize, sql: &str) -> Result<(), StoreError> {

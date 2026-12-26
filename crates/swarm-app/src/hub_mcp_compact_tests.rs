@@ -251,6 +251,7 @@ fn heavy_snapshot_fixture() -> Res<RunSnapshotResponse> {
         council_rounds: vec![round],
         controls: RunControlsView::default(),
         budget_notice: None,
+        delivery: None,
     })
 }
 

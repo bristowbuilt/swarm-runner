@@ -1,13 +1,14 @@
 use crate::controls::DecisionChoice;
 use crate::council::{
-    AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilScopeDisposition,
-    CouncilStatus, JudgeFindingInput, ReviewCoverage, UnresolvedDefectRef,
-    confirmed_blocking_blind_summary,
+    AuditVerdict, CouncilFinding, CouncilOutcome, CouncilPlan, CouncilRound,
+    CouncilScopeDisposition, CouncilStatus, JudgeFindingInput, RejectedRepair, RepairFailure,
+    ReviewCoverage, UnresolvedDefectRef, confirmed_blocking_blind_summary,
 };
+use crate::council_repair::{failure_recorded, handle_repair_rejected};
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::gates::ProofRecord;
-use crate::ids::{CommitSha, MemberName};
+use crate::ids::{CommitSha, MemberName, RunId};
 use crate::ports::{Fault, RunRootState};
 use crate::scheduler_controls::prepare_many_reruns;
 use crate::scheduler_council_cards::{
@@ -76,6 +77,8 @@ pub(crate) fn start_blind_council(
         }
     }
     round.sync_degraded_single_family();
+    // Their judges sat in an earlier round; only this round's trace audit settles them.
+    round.findings = std::mem::take(&mut snapshot.carried_findings);
     let judges = round.expected_judges.clone();
     snapshot.next_council_seq += 1;
     snapshot.council = Some(round);
@@ -195,34 +198,74 @@ pub(crate) fn handle_council_audit(
     apply_council_outcome(snapshot, prev_status, outcome)
 }
 
-pub(crate) fn record_defects(
+fn is_same_defect(defect: &UnresolvedDefectRef, finding: &CouncilFinding) -> bool {
+    defect.severity == finding.severity
+        && defect.file_path == finding.file_path
+        && defect.summary == finding.summary
+}
+
+/// Lists every confirmed P0/P1 of `round` once. One already listed keeps its origin and is now
+/// known on this round's tree.
+pub(crate) fn add_confirmed(
     round: &CouncilRound,
-    run_id: &crate::ids::RunId,
+    run_id: &RunId,
     defects: &mut Vec<UnresolvedDefectRef>,
 ) {
-    if round.status == CouncilStatus::Passed && round.confirmed_blocking().next().is_none() {
-        defects.clear();
-        return;
-    }
-    // A grant followed by another escalation can revisit the same findings.
-    let recorded: std::collections::BTreeSet<_> = defects
-        .iter()
-        .filter(|d| &d.origin_run_id == run_id && d.round_id == round.id)
-        .map(|d| d.finding_id)
-        .collect();
-    defects.extend(
-        round
-            .confirmed_blocking()
-            .filter(|f| !recorded.contains(&f.id))
-            .map(|f| UnresolvedDefectRef {
+    for f in round.confirmed_blocking() {
+        let tree = Some(round.code_tree_oid.clone());
+        let mut listed = false;
+        for known in defects.iter_mut().filter(|d| is_same_defect(d, f)) {
+            let this_round = known.origin_run_id == *run_id && known.round_id == round.id;
+            if !this_round || known.finding_id == f.id {
+                known.code_tree_oid.clone_from(&tree);
+                listed = true;
+            }
+        }
+        if !listed {
+            defects.push(UnresolvedDefectRef {
                 origin_run_id: run_id.clone(),
                 round_id: round.id.clone(),
                 finding_id: f.id,
                 severity: f.severity,
                 file_path: f.file_path.clone(),
                 summary: f.summary.clone(),
-            }),
-    );
+                code_tree_oid: tree,
+            });
+        }
+    }
+}
+
+/// Updates the open defects from an audited round. One leaves the list only when an auditor
+/// overturned it, or when a passed review of different code (whose judges were shown it) found
+/// nothing blocking.
+fn record_defects(round: &CouncilRound, run_id: &RunId, defects: &mut Vec<UnresolvedDefectRef>) {
+    add_confirmed(round, run_id, defects);
+    defects.retain(|d| {
+        let mut verdicts = round
+            .findings
+            .iter()
+            .filter(|f| is_same_defect(d, f))
+            .map(|f| f.audit_verdict)
+            .peekable();
+        verdicts.peek().is_none()
+            || verdicts.any(|v| v.is_none_or(|v| v == AuditVerdict::Confirmed))
+    });
+    if round.status == CouncilStatus::Passed && round.confirmed_blocking().next().is_none() {
+        defects.retain(|d| d.code_tree_oid.as_ref() == Some(&round.code_tree_oid));
+    }
+}
+
+/// `findings` as the next round receives them: open again until its auditor rules on them.
+fn unaudited<'a>(findings: impl Iterator<Item = &'a CouncilFinding>) -> Vec<CouncilFinding> {
+    findings
+        .cloned()
+        .map(|f| CouncilFinding {
+            auditor: None,
+            audit_verdict: None,
+            audit_note: None,
+            ..f
+        })
+        .collect()
 }
 
 pub(crate) fn apply_council_outcome(
@@ -234,11 +277,9 @@ pub(crate) fn apply_council_outcome(
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
     let round_id = round.id.clone();
-    if matches!(
+    if !matches!(
         outcome,
-        CouncilOutcome::Passed { .. }
-            | CouncilOutcome::IncompleteCoverage { .. }
-            | CouncilOutcome::TriggerFixRound { .. }
+        CouncilOutcome::WaitingForJudges | CouncilOutcome::NeedsTraceAudit
     ) {
         record_defects(round, &snapshot.run_id, &mut snapshot.unresolved_defects);
     }
@@ -296,6 +337,10 @@ pub(crate) fn grant_council_fix_round(
         CouncilStatus::Escalated,
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
+        }
+        // Escalated with rounds left: the repair only repeated its failure.
+        | CouncilOutcome::TriggerFixRound {
+            confirmed_finding_ids: surviving_finding_ids,
         },
     ) = (round.status, round.evaluate())
     else {
@@ -327,7 +372,9 @@ pub(crate) fn grant_council_fix_round(
 
 /// Re-runs either the incomplete judge(s) listed on an incomplete-coverage escalation card, or
 /// starts a fresh blind council round when the owner chooses `Re-run Judges` on a
-/// surviving-findings escalation card (keeping the escalated round's history intact).
+/// surviving-findings escalation card (keeping the escalated round's history intact). The
+/// judges start blind; the confirmed findings go to the new round's trace audit, so only an
+/// independent second look can clear them on unchanged code.
 pub(crate) fn rerun_escalated_council(
     snapshot: &mut RunSnapshot,
     reruns: &[StepRerun],
@@ -340,7 +387,9 @@ pub(crate) fn rerun_escalated_council(
         round.status == CouncilStatus::Escalated
             && matches!(
                 round.evaluate(),
-                CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::Passed { .. }
+                CouncilOutcome::EscalateToOwner { .. }
+                    | CouncilOutcome::TriggerFixRound { .. }
+                    | CouncilOutcome::Passed { .. }
             )
     });
     if !can_rejudge {
@@ -349,6 +398,9 @@ pub(crate) fn rerun_escalated_council(
             "DecisionResolved",
             "no escalated blind council round available to re-run judges",
         ));
+    }
+    if let Some(round) = &snapshot.council {
+        snapshot.carried_findings = unaudited(round.confirmed_blocking());
     }
     start_blind_council(snapshot)
 }
@@ -452,6 +504,7 @@ pub(crate) fn handle_council_fix_merged(
     snapshot: &mut RunSnapshot,
     round_id: &str,
     run_root: RunRootState,
+    repaired: &[u64],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let round = active_round_mut(snapshot, round_id)?;
     if round.status != CouncilStatus::Fixing {
@@ -464,11 +517,21 @@ pub(crate) fn handle_council_fix_merged(
     let prev_head = round.head_sha.clone();
     let fix_rounds_used = round.fix_round + 1;
     let prev_findings = confirmed_blocking_blind_summary(round);
+    let carried = if repaired.is_empty() {
+        Vec::new()
+    } else {
+        unaudited(
+            round
+                .confirmed_blocking()
+                .filter(|f| !repaired.contains(&f.id)),
+        )
+    };
     let head_sha = run_root.run_root_head.clone();
     let code_tree_oid = run_root.code_tree_oid.clone();
     apply_run_root_state(snapshot, run_root);
     snapshot.prev_council_head = Some(prev_head);
     snapshot.prev_council_findings = prev_findings;
+    snapshot.carried_findings = carried;
     snapshot.completed_council_fix_rounds = fix_rounds_used;
     snapshot.council = None;
     snapshot.set_stage(RunState::FinalVerification);
@@ -481,8 +544,10 @@ pub(crate) fn handle_council_fix_merged(
 }
 
 /// The council fix did not land. A speculative check that could not run is an environment
-/// fault (approving lands the same fix commit again); any other bounce retries with feedback
-/// while fix rounds remain, then ships leftover P1s or escalates to the owner.
+/// fault (approving lands the same fix commit again, and no fix round is spent); any other
+/// bounce retries with feedback while fix rounds remain, then ships leftover P1s or escalates
+/// to the owner. The engine saves each rejected repair first (`CouncilRepairRejected`); one it
+/// did not save is saved here.
 pub(crate) fn handle_council_fix_bounced(
     snapshot: &mut RunSnapshot,
     round_id: &str,
@@ -507,17 +572,40 @@ pub(crate) fn handle_council_fix_bounced(
         } => confirmed_finding_ids,
         _ => Vec::new(),
     };
+    let already_failed = failure_recorded(snapshot);
+    let rejected = |failure, head| RejectedRepair {
+        finding_ids: confirmed.clone(),
+        failure,
+        reason: detail.clone(),
+        head,
+        recovery_ref: None,
+    };
+    let mut failure = RepairFailure::Validation;
     if let Some(proof) = check {
         let env_fault = proof.status.fault() == Some(Fault::Environment);
         let (summary, output) = (proof.summary.clone(), proof.output.clone());
-        let rerun = SchedulerAction::StartCouncilFixRound {
-            round_id: round_id.to_owned(),
-            confirmed_finding_ids: confirmed.clone(),
-            head,
-            bounce_feedback: None,
-        };
+        if !proof.passed {
+            failure = RepairFailure::Defect;
+        }
         snapshot.proofs.push(proof);
         if env_fault {
+            let unchecked = |s: &RunSnapshot| {
+                s.interrupted_repair(round_id)
+                    .filter(|a| a.head == head)
+                    .map(|a| a.finding_ids.clone())
+            };
+            if unchecked(snapshot).is_none() {
+                let infra = rejected(RepairFailure::Infrastructure, head.clone());
+                handle_repair_rejected(snapshot, round_id, infra)?;
+            }
+            // Landing the same commit again repairs only what that commit addressed.
+            let finding_ids = unchecked(snapshot).unwrap_or_else(|| confirmed.clone());
+            let rerun = SchedulerAction::StartCouncilFixRound {
+                round_id: round_id.to_owned(),
+                confirmed_finding_ids: finding_ids,
+                head,
+                bounce_feedback: None,
+            };
             snapshot.record_latest_proof_rerun(rerun.clone());
             return check_environment_fault(
                 snapshot,
@@ -528,5 +616,8 @@ pub(crate) fn handle_council_fix_bounced(
             );
         }
     }
-    bounce_without_environment_fault(snapshot, confirmed, detail)
+    if !already_failed {
+        handle_repair_rejected(snapshot, round_id, rejected(failure, head))?;
+    }
+    bounce_without_environment_fault(snapshot, &confirmed, detail)
 }

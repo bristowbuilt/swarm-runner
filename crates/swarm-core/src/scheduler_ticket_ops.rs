@@ -7,6 +7,7 @@ use crate::scheduler::require_state;
 use crate::scheduler_control_rules::{
     prune_moot_card_reruns, prune_moot_final_card_reruns, require_agent_control_allowed,
 };
+use crate::scheduler_council::add_confirmed;
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_tickets::{find_ticket_mut, locked_spec, schedule_ready_tickets};
@@ -118,7 +119,10 @@ pub(crate) fn handle_tickets_appended(
     combined.extend(incoming);
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
-    snapshot.council = None;
+    if let Some(round) = snapshot.council.take() {
+        // A round replaced mid-audit still leaves what its audit confirmed so far.
+        add_confirmed(&round, &snapshot.run_id, &mut snapshot.unresolved_defects);
+    }
     snapshot.prev_council_head = None;
     snapshot.prev_council_findings.clear();
     snapshot.set_stage(RunState::Running);

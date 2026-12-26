@@ -217,19 +217,28 @@ fn council_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
                 .map(|f| f.id)
                 .collect(),
         }],
-        CouncilStatus::Fixing => vec![SchedulerAction::StartCouncilFixRound {
-            round_id,
-            confirmed_finding_ids: round
+        CouncilStatus::Fixing => {
+            let confirmed: Vec<u64> = round
                 .findings
                 .iter()
                 .filter(|f| {
                     f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed)
                 })
                 .map(|f| f.id)
-                .collect(),
-            head: None,
-            bounce_feedback: None,
-        }],
+                .collect();
+            // Leaves out what only fails the same way again, as the live retry does.
+            let repairable = snapshot.repairable_findings(&round_id, &confirmed);
+            vec![SchedulerAction::StartCouncilFixRound {
+                round_id,
+                confirmed_finding_ids: if repairable.is_empty() {
+                    confirmed
+                } else {
+                    repairable
+                },
+                head: None,
+                bounce_feedback: None,
+            }]
+        }
         CouncilStatus::Passed | CouncilStatus::Escalated => Vec::new(),
     }
 }

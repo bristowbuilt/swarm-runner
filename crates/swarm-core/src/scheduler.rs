@@ -1,3 +1,4 @@
+use crate::council_repair::handle_repair_rejected;
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::scheduler_baseline::{
@@ -87,6 +88,11 @@ impl WorkflowScheduler {
                         snapshot.unreported_cost_turns.saturating_add(1);
                 }
                 snapshot.peak_member_turns = snapshot.peak_member_turns.max(*member_turns);
+                return Ok(Vec::new());
+            }
+            // So is the repair a cancelled run was working on.
+            if let SchedulerEvent::CouncilRepairRejected { round_id, rejected } = event {
+                handle_repair_rejected(snapshot, &round_id, rejected)?;
                 return Ok(Vec::new());
             }
             return Err(CoreError::invalid_transition(
@@ -323,6 +329,7 @@ impl WorkflowScheduler {
                 round_id,
                 run_root,
                 check,
+                repaired,
             } => {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilFixMerged")?;
                 if let Some(proof) = check {
@@ -334,7 +341,12 @@ impl WorkflowScheduler {
                         bounce_feedback: None,
                     });
                 }
-                handle_council_fix_merged(snapshot, &round_id, run_root)
+                handle_council_fix_merged(snapshot, &round_id, run_root, &repaired)
+            }
+            SchedulerEvent::CouncilRepairRejected { round_id, rejected } => {
+                require_state(snapshot, RunState::BlindCouncil, "CouncilRepairRejected")?;
+                handle_repair_rejected(snapshot, &round_id, rejected)?;
+                Ok(Vec::new())
             }
             SchedulerEvent::CouncilFixBounced {
                 round_id,

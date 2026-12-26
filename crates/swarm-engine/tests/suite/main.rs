@@ -8,6 +8,7 @@ mod controls_cards_drills;
 mod controls_drills;
 mod council;
 mod council_convergence;
+mod council_repairs;
 mod empty_reply;
 mod final_exceptions;
 mod halts;
@@ -15,6 +16,7 @@ mod launch_models;
 mod launch_models_resume;
 mod layer_contract_review;
 mod lens_controls;
+mod locked_tests;
 #[cfg(unix)]
 mod mcp_activity;
 mod merge_train;

@@ -61,29 +61,33 @@ pub(crate) async fn wait_for(t: &HubMcpTarget, run_id: &RunId) -> Result<RunStat
     }
 }
 
-/// Waits for `launched` to settle and attaches its final `state` field to the JSON response.
+/// Waits for `launched` to settle and attaches its final `state` and `delivery` to the JSON
+/// response.
 pub(crate) async fn wait_launched(
     t: &HubMcpTarget,
     launched: &swarm_app::LaunchRunResponse,
 ) -> Result<Option<Value>, AppError> {
     let state = wait_for(t, &launched.run_id).await?;
+    let delivery = t.run_snapshot(&launched.run_id).await?.delivery;
     let mut val =
         serde_json::to_value(launched).map_err(|e| AppError::Io(std::io::Error::other(e)))?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("state".to_owned(), json!(state));
+        obj.insert("delivery".to_owned(), json!(delivery));
     }
     Ok(Some(val))
 }
 
-/// Waits for `id` to pause or finish and emits `{ run_id, state, max_cost_usd }`.
+/// Waits for `id` to pause or finish and emits `{ run_id, state, delivery, max_cost_usd }`.
 async fn wait_cmd(t: &HubMcpTarget, id: &str) -> Result<Option<Value>, AppError> {
     let run_id = run(id)?;
     let state = wait_for(t, &run_id).await?;
-    let max_cost_usd = t.run_snapshot(&run_id).await?.run.max_cost_usd;
+    let settled = t.run_snapshot(&run_id).await?;
     out(json!({
         "run_id": run_id,
         "state": state,
-        "max_cost_usd": max_cost_usd,
+        "delivery": settled.delivery,
+        "max_cost_usd": settled.run.max_cost_usd,
     }))
 }
 

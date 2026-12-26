@@ -1,0 +1,178 @@
+//! Finishing a run and being allowed to deliver it are separate facts: confirmed P0/P1
+//! findings block delivery until an independent look at them settles each one.
+
+use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity, RepairFailure};
+use swarm_core::delivery::DeliveryState;
+use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
+use swarm_core::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily, Rigour};
+
+use crate::controls::approve_choice;
+use crate::council_repairs::{fixing, land};
+use crate::support::{
+    R, adv, audit, finding, finish_ticket, judge, launch, opened_card, pass_final_checks, round_id,
+    snapshot, ticket,
+};
+
+fn blockers(snap: &RunSnapshot) -> Vec<String> {
+    let status = snap.delivery_status();
+    status.blockers.into_iter().map(|b| b.file_path).collect()
+}
+
+/// Bounces with a new reason each time until the fix rounds are used up.
+fn exhaust(snap: &mut RunSnapshot) -> R {
+    for n in 0..MAX_COUNCIL_FIX_ROUNDS_LIMIT {
+        let event = SchedulerEvent::CouncilFixBounced {
+            round_id: round_id(snap)?,
+            detail: format!("conflicts in part {n}"),
+            head: None,
+            check: None,
+        };
+        adv(snap, event)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_exhausted_p1_completes_the_run_but_blocks_delivery() -> R {
+    let mut snap = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+    assert_eq!(snap.delivery_status().state, DeliveryState::Pending);
+    assert_eq!(blockers(&snap), ["src/a.rs"]);
+    exhaust(&mut snap)?;
+    let status = snap.delivery_status();
+    assert_eq!(status.execution, RunState::Completed);
+    assert_eq!(status.state, DeliveryState::Blocked);
+    let refusal = snap.delivery_refusal().ok_or("not refused")?;
+    assert!(refusal.contains("[P1] src/a.rs: defect in"), "{refusal}");
+    // Saved before the ledger existed: the round itself still blocks.
+    snap.unresolved_defects.clear();
+    assert_eq!(snap.delivery_status().state, DeliveryState::Blocked);
+    Ok(())
+}
+
+#[test]
+fn waiving_the_council_does_not_clear_a_confirmed_p0() -> R {
+    let mut snap = fixing(FindingSeverity::P0, &["src/a.rs"])?;
+    exhaust(&mut snap)?;
+    let card = snap.pending_card().ok_or("no card")?.clone();
+    assert!(
+        card.body.contains("still cannot be applied"),
+        "{}",
+        card.body
+    );
+    approve_choice(&mut snap, &card.id, "Waive Blind Council")?;
+    let status = snap.delivery_status();
+    assert_eq!(status.execution, RunState::Completed);
+    assert_eq!(status.state, DeliveryState::Blocked);
+    Ok(())
+}
+
+#[test]
+fn a_clean_review_of_the_repaired_code_unblocks_delivery() -> R {
+    let mut snap = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+    land(&mut snap, '3', &[1])?;
+    assert_eq!(
+        blockers(&snap),
+        ["src/a.rs"],
+        "landing alone proves nothing"
+    );
+    judge(&mut snap, 0, vec![])?;
+    judge(&mut snap, 1, vec![])?;
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.delivery_status().state, DeliveryState::Ready);
+    assert_eq!(snap.delivery_refusal(), None);
+    Ok(())
+}
+
+#[test]
+fn new_judges_on_unchanged_code_clear_a_defect_only_through_a_second_audit() -> R {
+    let mut snap = fixing(FindingSeverity::P0, &["src/a.rs"])?;
+    exhaust(&mut snap)?;
+    let card = snap.pending_card().ok_or("no card")?.id.clone();
+    approve_choice(&mut snap, &card, "Re-run Judges")?;
+    judge(&mut snap, 0, vec![])?;
+    judge(&mut snap, 1, vec![])?;
+    let status = snap.council.as_ref().map(|c| c.status);
+    assert_eq!(
+        status,
+        Some(CouncilStatus::Auditing),
+        "silence is no verdict"
+    );
+
+    let mut upheld = snap.clone();
+    let actions = audit(&mut upheld, 1, "auditor-2", AuditVerdict::Confirmed)?;
+    opened_card(&actions)?;
+    assert_eq!(blockers(&upheld), ["src/a.rs"]);
+    assert_eq!(
+        upheld.unresolved_defects.len(),
+        1,
+        "one defect, listed once"
+    );
+    assert_eq!(upheld.unresolved_defects[0].round_id, "council-1");
+
+    audit(&mut snap, 1, "auditor-2", AuditVerdict::FalsePositive)?;
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.delivery_status().state, DeliveryState::Ready);
+    Ok(())
+}
+
+#[test]
+fn a_dropped_judges_confirmed_finding_keeps_blocking() -> R {
+    let mut snap = fixing(FindingSeverity::P1, &["src/a.rs", "src/b.rs"])?;
+    // Only one of the two was repaired; the reviewed tree still has the other.
+    land(&mut snap, '3', &[1])?;
+    judge(&mut snap, 0, vec![])?;
+    judge(&mut snap, 1, vec![])?;
+    audit(&mut snap, 2, "auditor-1", AuditVerdict::Confirmed)?;
+    // Its finding leaves the round, as dropping or re-running a judge does.
+    let round = snap.council.as_mut().ok_or("no council")?;
+    round.findings.clear();
+    round.status = CouncilStatus::Judging;
+    round.submitted_judges.clear();
+    judge(&mut snap, 0, vec![])?;
+    judge(&mut snap, 1, vec![])?;
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(blockers(&snap), ["src/b.rs"]);
+    assert_eq!(snap.delivery_status().state, DeliveryState::Blocked);
+    Ok(())
+}
+
+#[test]
+fn a_single_family_pass_never_clears_an_earlier_blocker() -> R {
+    let mut snap = snapshot(Rigour::Standard, &[ModelFamily::Claude], &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    pass_final_checks(&mut snap)?;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    land(&mut snap, '3', &[1])?;
+    let card = opened_card(&judge(&mut snap, 0, vec![])?)?;
+    approve_choice(&mut snap, &card, "Waive Blind Council")?;
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.delivery_status().state, DeliveryState::Blocked);
+    Ok(())
+}
+
+#[test]
+fn raw_reports_an_audit_rejects_never_block() -> R {
+    let mut snap = snapshot(Rigour::Standard, &crate::support::two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    pass_final_checks(&mut snap)?;
+    let raw = vec![
+        finding(FindingSeverity::P1, "src/a.rs"),
+        finding(FindingSeverity::P2, "src/b.rs"),
+    ];
+    judge(&mut snap, 0, raw)?;
+    judge(&mut snap, 1, vec![])?;
+    audit(&mut snap, 1, "auditor-1", AuditVerdict::FalsePositive)?;
+    let counts = snap.council.as_ref().ok_or("no council")?.summary();
+    assert_eq!((counts.raw_reports, counts.confirmed_blockers), (2, 0));
+    assert_eq!(snap.delivery_status().state, DeliveryState::Ready);
+    assert!(
+        !snap
+            .repair_attempts
+            .iter()
+            .any(|a| a.failure == RepairFailure::Defect)
+    );
+    Ok(())
+}
