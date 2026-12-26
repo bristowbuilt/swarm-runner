@@ -122,8 +122,8 @@ to TRI-339.
 Local run on 2026-12-25 with TLC2 Version 2.19 of 08 August 2024
 (rev: 5a47802), auto workers, default deadlock checking. All three
 discovered pairs exited successfully with zero invariant violations,
-zero deadlocks and empty queues. Elapsed values reproduce TLC's
-whole-second `Finished in` output.
+zero deadlocks and empty queues. Elapsed values use the whole-second
+TLC `Finished in` output.
 
 | Discovered pair | Generated | Distinct | Elapsed | Reachable success |
 | --- | ---: | ---: | ---: | --- |
@@ -143,7 +143,7 @@ failed at authorized, before landing.
 Run `python3 -B -m doctest .swarm/formal/README.md` from the root to exercise
 the commands above and verify the companion names and directory contents.
 
-```pycon
+~~~pycon
 >>> from pathlib import Path
 >>> import re, subprocess
 >>> root = Path(".swarm/formal")
@@ -181,4 +181,4 @@ the commands above and verify the companion names and directory contents.
 ...     assert output.count("State 2:") == 30
 >>> test_tlc_evidence()
 
-```
+~~~
