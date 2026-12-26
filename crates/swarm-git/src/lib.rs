@@ -21,7 +21,7 @@ mod trusted;
 pub mod workspace_cleanup;
 pub mod workspaces;
 
-pub use apply::{ApplyOutcome, apply_run_branch};
+pub use apply::{ApplyOutcome, apply_pinned_run, apply_run_branch};
 pub use blind::BlindExport;
 pub use error::GitError;
 pub use gc::{GcReport, WorkspaceEntry, prune_workspaces, scan_workspaces};

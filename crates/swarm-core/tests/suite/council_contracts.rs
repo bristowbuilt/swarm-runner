@@ -153,6 +153,7 @@ fn rotation_discards_only_replaced_seat_progress() -> R {
                 head_sha: round.head_sha.clone(),
                 code_tree_oid: round.code_tree_oid.clone(),
                 followup: Some(swarm_core::scheduler::JudgeFollowup {
+                    assessments: swarm_core::delivery::Assessments::default(),
                     covered_files: vec!["src/a.rs".into()],
                     findings: vec![finding(P1, "src/a.rs")],
                     followup_round: 1,

@@ -410,7 +410,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
             Some((format!("project_check:{id}"), gate))
         })
         .collect();
-    if snap.rigour.requires_spec()
+    if snap.requires_regression_suite()
         && !on_tree().any(|p| p.kind == ProofKind::SpecTests)
         && let Some(gate) = gate_for(&ProofKind::SpecTests)
     {

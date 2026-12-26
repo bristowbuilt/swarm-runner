@@ -476,6 +476,7 @@ async fn q03_r1_formal_engineer_and_replay() -> Res<()> {
         approval_ref: Some(ApprovalRef::try_from("apr-rebuild-1".to_owned())?),
         design_revision: Some("rev-1".to_owned()),
         formal_proof: Some(proof),
+        delivery_scope: None,
         supersedes_approval_ref: None,
     };
     assert_eq!(e.claim(&id).await?.rigour_binding()?, Some(exp));

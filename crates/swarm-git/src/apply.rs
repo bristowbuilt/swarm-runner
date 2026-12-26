@@ -52,7 +52,24 @@ pub async fn apply_run_branch(
     target_branch: Option<&str>,
     expected_head: Option<&CommitSha>,
 ) -> Result<ApplyOutcome, GitError> {
+    apply_pinned_run(repo_path, run_branch, target_branch, expected_head, None).await
+}
+
+/// Check both tips before any checkout operation. Use the resolved object
+/// throughout so later edits of the run branch cannot substitute other code.
+pub async fn apply_pinned_run(
+    repo_path: &Path,
+    run_branch: &str,
+    target_branch: Option<&str>,
+    expected_head: Option<&CommitSha>,
+    reviewed: Option<&CommitSha>,
+) -> Result<ApplyOutcome, GitError> {
     let run_sha = rev_parse(repo_path, &format!("refs/heads/{run_branch}")).await?;
+    if reviewed.is_some_and(|tested| tested != &run_sha) {
+        return Err(GitError::InvalidRef(
+            "run branch moved after verification".to_owned(),
+        ));
+    }
     let current = git(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .await
         .map_err(|_detached| GitError::InvalidRef("checkout is on a detached HEAD".to_owned()))?
@@ -70,6 +87,11 @@ pub async fn apply_run_branch(
         return Err(GitError::InvalidRef(format!(
             "{current} moved from {expected} to {head}; review the new state before applying"
         )));
+    }
+    if reviewed.is_some() && !is_ancestor(repo_path, &head, &run_sha).await? {
+        return Err(GitError::InvalidRef(
+            "applying reviewed code would produce an untested merge".into(),
+        ));
     }
     if is_ancestor(repo_path, &run_sha, &head).await? {
         return Ok(ApplyOutcome::FastForwarded {

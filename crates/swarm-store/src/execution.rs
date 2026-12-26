@@ -54,6 +54,7 @@ impl Binding {
             approval_ref: None,
             design_revision: None,
             formal_proof: None,
+            delivery_scope: None,
             supersedes_approval_ref: None,
         }))
     }
@@ -84,6 +85,23 @@ impl Binding {
             return Ok(());
         };
         bound.validate().map_err(|e| conflict(&e.to_string()))?;
+        if let Some(scope) = &bound.delivery_scope {
+            let declared =
+                serde_json::from_value::<std::collections::BTreeMap<String, Vec<String>>>(
+                    self.policy["issue_requirements"].clone(),
+                )
+                .map_err(|_err| conflict("missing approved issue set"))?;
+            if self.identity["base_sha"] != scope.base_sha.as_str()
+                || self.identity["policy_version"] != scope.policy_version
+                || self.identity["brief_revision"] != scope.design_revision
+                || !self.identity["issue_uuid"]
+                    .as_str()
+                    .is_some_and(|id| scope.issues.contains_key(id))
+                || !scope.matches(&declared)
+            {
+                return Err(conflict("approved delivery scope does not match admission"));
+            }
+        }
         let decode = |key: &str| policy.get(key).cloned();
         let minimum = decode("minimum_rigour")
             .map(serde_json::from_value::<Rigour>)

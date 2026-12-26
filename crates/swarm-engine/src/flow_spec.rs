@@ -13,7 +13,7 @@ use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
-use swarm_core::types::{Rigour, RoleId, VerifierLens};
+use swarm_core::types::{RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
 use crate::context::{RunCtx, proof_record};
@@ -53,14 +53,17 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
     let step = SchedulerAction::DispatchSpecAuthor {
         ticket_id: ticket_id.clone(),
     };
-    let base_brief = compose_ticket_contract_prompt(&snap, &ticket);
+    let mut base_brief = compose_ticket_contract_prompt(&snap, &ticket);
+    if snap.delivery_scope.is_some() {
+        base_brief.push_str("\nWrite behavior tests independently, before implementation. Include a plausible wrong implementation the examples must reject, an adjacent behavior that must stay unchanged, and the relevant invalid, replay or paraphrased input. Test observable effects; avoid source-string assertions. Map each accepted scenario to its actual test symbol.\n");
+    }
     let contract_example = if ticket.acceptance_scenarios.is_empty() {
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#
     } else {
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": [], "scenario_tests": [{"scenario": "<exact scenario>", "test": "<test symbol>"}]}"#
     };
     let enforce_scenarios =
-        snap.rigour == Rigour::Formal && !ticket.acceptance_scenarios.is_empty();
+        snap.requires_independent_spec() && !ticket.acceptance_scenarios.is_empty();
     let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone(), step);
     let builder = crate::flow_build::builder_name(ticket_id)?;
     let snapshot = ctx.snap();

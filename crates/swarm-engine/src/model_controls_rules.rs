@@ -31,6 +31,7 @@ fn family_conflict(target_desc: &str, choice: &ModelChoice, peer_desc: &str) -> 
 /// whether separation applies under `rigour`.
 fn separation_rules(
     rigour: Rigour,
+    independent_spec: bool,
 ) -> [(RoleId, &'static str, &'static str, VerifierLens, bool); 2] {
     [
         (
@@ -45,7 +46,7 @@ fn separation_rules(
             "spec-",
             "specrev-",
             VerifierLens::SpecReview,
-            rigour.requires_spec(),
+            independent_spec,
         ),
     ]
 }
@@ -169,9 +170,10 @@ fn find_lens_conflict(
     lens: VerifierLens,
     choice: &ModelChoice,
 ) -> Option<String> {
-    let (author, author_pat, _, _, needed) = separation_rules(snap.rigour)
-        .into_iter()
-        .find(|(_, _, _, l, _)| *l == lens)?;
+    let (author, author_pat, _, _, needed) =
+        separation_rules(snap.rigour, snap.requires_independent_spec())
+            .into_iter()
+            .find(|(_, _, _, l, _)| *l == lens)?;
     if !needed {
         return None;
     }
@@ -209,7 +211,7 @@ fn find_role_conflict(
 ) -> Option<String> {
     let role_models = effective_role_models(config, available, &snap.model_reassignments);
     let member_pins = active_member_pins(&snap.model_reassignments);
-    let rules = separation_rules(snap.rigour);
+    let rules = separation_rules(snap.rigour, snap.requires_independent_spec());
     let target_desc = format!("role '{role}'");
     if role == RoleId::Verifier {
         for (author, _, _, _, needed) in rules {
@@ -352,7 +354,7 @@ fn member_counterpart_family(
         (r, RoleId::Verifier, Some(VerifierLens::DiffReview), label)
     } else if let Some(t) = raw
         .strip_prefix("specrev-")
-        .filter(|_| snap.rigour.requires_spec())
+        .filter(|_| snap.requires_independent_spec())
     {
         let a = snap
             .specs
@@ -365,7 +367,7 @@ fn member_counterpart_family(
     } else {
         let t = raw
             .strip_prefix("spec-")
-            .filter(|_| snap.rigour.requires_spec())?;
+            .filter(|_| snap.requires_independent_spec())?;
         let r = format!("specrev-{t}");
         let label = format!("spec reviewer '{r}'");
         (r, RoleId::Verifier, Some(VerifierLens::SpecReview), label)

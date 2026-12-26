@@ -18,7 +18,7 @@ pub(crate) fn schedule_ready_tickets(
     snapshot: &mut RunSnapshot,
     actions: &mut Vec<SchedulerAction>,
 ) {
-    let requires_spec = snapshot.rigour.requires_spec();
+    let requires_spec = snapshot.requires_independent_spec();
     for ticket_id in ready_ticket_ids(&snapshot.tickets) {
         if let Some(ticket) = snapshot.tickets.iter_mut().find(|t| t.id == ticket_id) {
             ticket.base_sha.clone_from(&snapshot.run_root_head);

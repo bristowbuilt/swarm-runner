@@ -133,6 +133,12 @@ async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineEr
     if entry.rigour != s.rigour || entry.base_sha != c.base_sha || entry.repo_id != c.repo_id {
         return Err(conflict());
     }
+    if s.delivery_scope.is_some()
+        && s.delivery_blocker().is_none()
+        && s.state == swarm_core::scheduler::RunState::Completed
+    {
+        crate::approved_result::verify_repository(hub, s, &entry).await?;
+    }
     if entry.applied_at_utc.is_none() {
         return Ok(false);
     }

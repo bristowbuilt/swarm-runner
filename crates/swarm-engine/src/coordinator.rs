@@ -111,6 +111,9 @@ async fn propose_valid_dag(
         brief.push_str(&guidance);
         brief.push_str(&brief_section);
         brief.push_str(&baseline_notes);
+        if snap.delivery_scope.is_some() {
+            brief.push_str(crate::plan_gate::QUALITY_PLANNING);
+        }
         if let Some((prev_tickets, feedback)) = revision {
             let _ = write!(
                 brief,

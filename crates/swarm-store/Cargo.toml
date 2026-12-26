@@ -18,6 +18,7 @@ thiserror.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 
 [dev-dependencies]
+tokio = { version = "1.44", features = ["time"] }
 tempfile = "3.19"
 
 [lints]

@@ -24,6 +24,9 @@ use crate::merge::locked_spec_paths;
 use crate::time::now_utc;
 
 fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
+    if snap.delivery_scope.is_some() {
+        return snap.exact_final_proof(kind).is_some();
+    }
     let passed = if *kind == ProofKind::FullCheck && snap.baseline.is_proceeded() {
         latest_proof_satisfied(&snap.proofs, |p| {
             p.kind == *kind && p.code_tree_oid == *tree
@@ -82,7 +85,19 @@ pub(crate) async fn run_baseline(
         if uncached {
             ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
         }
-        Ok(Some(ctx.checks.run_full_check(&check).await?))
+        let snap = ctx.snap();
+        let before = if let Some(tests) = snap.characterization() {
+            Some(characterize(ctx, &check, tests).await?)
+        } else {
+            None
+        };
+        let mut full = ctx.checks.run_full_check(&check).await?;
+        if let Some(suite) = before {
+            full = combine_outcomes(&check, ProofKind::FullCheck, &[full, suite.clone()], None);
+            full.summary.push_str(swarm_core::delivery::EQUIVALENCE);
+            full.summary.push_str(&suite.summary);
+        }
+        Ok(Some(full))
     })
     .await?;
     let Some(outcome) = outcome else {
@@ -134,10 +149,16 @@ pub(crate) async fn run(
         let snap = ctx.snap();
         let forced = |kind: &ProofKind| force_kind == Some(kind);
         let mut results = Vec::new();
+        if let Some(tests) = snap.characterization()
+            && (forced(&ProofKind::SpecTests)
+                || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
+        {
+            results.push(into_result(characterize(ctx, &check, tests).await?)?);
+        }
         if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
             results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
         }
-        if snap.rigour.requires_spec()
+        if snap.requires_independent_spec()
             && (forced(&ProofKind::SpecTests)
                 || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
         {
@@ -176,6 +197,55 @@ pub(crate) async fn run(
         .await?;
     ctx.refresh_progress().await;
     Ok(())
+}
+
+// Run the owner's pre-existing characterization suite on the untouched
+// base and again on the final revision. Even same-tree commits require a
+// fresh observation. Commands are selected by the normal check environment.
+async fn characterize(
+    ctx: &RunCtx,
+    check: &CheckContext,
+    tests: &BTreeMap<String, String>,
+) -> Result<CheckOutcome, EngineError> {
+    let paths = tests.keys().cloned().collect::<Vec<_>>();
+    let hashes = hash_spec_files(ctx.repo_path(), check.commit_sha.as_str(), &paths).await?;
+    for (file, oid) in tests {
+        if hashes.get(file).map(CommitSha::as_str) != Some(oid.as_str())
+            || !tokio::fs::symlink_metadata(check.worktree_path.join(file))
+                .await
+                .is_ok_and(|s| s.is_file())
+        {
+            return Err(EngineError::Conflict(
+                "approved characterization test is missing or changed".into(),
+            ));
+        }
+    }
+    let commands = ctx.spec_test_commands(&check.worktree_path, &paths)?;
+    if commands.is_empty() {
+        return Err(EngineError::Preflight(
+            "missing independent test command".into(),
+        ));
+    }
+    let mut outcomes = Vec::new();
+    for command in commands {
+        ctx.checks
+            .cache()
+            .invalidate(&check.code_tree_oid, &ProofKind::SpecTests);
+        let mut run = ctx
+            .checks
+            .run_spec_tests(check, &[], &BTreeMap::new(), &command, 1)
+            .await?;
+        if run.status == CheckStatus::Passed && !run.summary.ends_with(", 0 failed") {
+            run.status = CheckStatus::Failed;
+        }
+        outcomes.push(run);
+    }
+    Ok(combine_outcomes(
+        check,
+        ProofKind::SpecTests,
+        &outcomes,
+        None,
+    ))
 }
 
 /// Locked spec tests, one run per test command the specs' files need (cargo for `.rs`,

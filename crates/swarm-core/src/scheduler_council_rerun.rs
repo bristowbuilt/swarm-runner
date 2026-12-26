@@ -362,6 +362,7 @@ mod tests {
 
     fn complete_cov() -> ReviewCoverage {
         ReviewCoverage {
+            assessments: crate::delivery::Assessments::default(),
             files_to_review: vec!["src/a.rs".to_owned()],
             reviewed_files: vec!["src/a.rs".to_owned()],
             generated_files: Vec::new(),

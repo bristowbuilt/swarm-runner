@@ -50,6 +50,11 @@ impl StepRerun {
 /// pauses on one card and re-runs only that follow-up instead of the whole review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JudgeFollowup {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::delivery::Assessments::is_empty"
+    )]
+    pub assessments: crate::delivery::Assessments,
     pub covered_files: Vec<String>,
     pub findings: Vec<JudgeFindingInput>,
     pub followup_round: u32,

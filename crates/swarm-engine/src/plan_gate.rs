@@ -18,6 +18,17 @@ use crate::prompts::{PlanReviewReply, PlanTicket, SUBMIT_PLAN_REVIEW};
 use crate::spec_grounding::verify_paths_exist_on_base;
 use crate::supervisor::TurnSpec;
 
+pub(crate) const QUALITY_PLANNING: &str = r"
+Plan each ticket around an observable behavior and a single writer. Keep the implementation,
+its call site and regression examples together when they change one outcome. Split only at
+a demonstrated ownership, rollback, risk or independently checkable dependency boundary.
+Describe each handoff and the consumer that proves it. Name the existing store, adapter or
+service to reuse. Reject a second implementation unless the approval explicitly needs it.
+For each requirement include the normal outcome, a plausible incorrect result to reject,
+and an adjacent behavior to preserve. Allocate concrete test paths inside the ticket's
+approved scope. A blocked requirement must go back to review, never be dropped to fit.
+";
+
 fn immutable_paths(planning: &PlanningConfig, protected_check_paths: &[String]) -> String {
     let mut out = String::new();
     for (label, paths) in [
@@ -190,6 +201,9 @@ pub(crate) async fn review_plan(
         &ctx.protected_check_paths,
     ));
     brief.push_str(&format_spec_brief_section(ctx.snap().spec_brief.as_ref())?);
+    if ctx.snap().delivery_scope.is_some() {
+        brief.push_str(QUALITY_PLANNING);
+    }
     if let Some(prev) = prior_feedback {
         let _ = write!(
             brief,

@@ -12,6 +12,7 @@ mod config_validate;
 pub mod controls;
 pub mod council;
 mod council_coverage;
+pub mod delivery;
 pub mod error;
 pub mod gates;
 pub mod hollow;

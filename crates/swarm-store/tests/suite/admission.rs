@@ -64,6 +64,7 @@ pub(crate) fn formal_meta(
         approval_ref: Some(ApprovalRef::try_from(approval.to_owned())?),
         design_revision: Some(revision.to_owned()),
         formal_proof: proof,
+        delivery_scope: None,
         supersedes_approval_ref: supersedes
             .map(|value| ApprovalRef::try_from(value.to_owned()))
             .transpose()?,
@@ -77,6 +78,7 @@ pub(crate) const fn plain_meta(rigour: Rigour) -> BoundRigourMetadata {
         approval_ref: None,
         design_revision: None,
         formal_proof: None,
+        delivery_scope: None,
         supersedes_approval_ref: None,
     }
 }

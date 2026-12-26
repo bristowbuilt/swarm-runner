@@ -154,6 +154,13 @@ async fn resolve(
     };
     let (selected, design) =
         select_trusted_approval(approvals, &query).map_err(|e| conflict(&e.to_string()))?;
+    if let Some(delivery) = selected.and_then(|r| r.delivery_scope.as_ref())
+        && (&delivery.base_sha != req.base_sha || delivery.policy_version != query.policy_version)
+    {
+        return Err(conflict(
+            "approval base or policy does not match delivery scope",
+        ));
+    }
     let minimum_rigour = Rigour::effective_floor(repo_floor, minimum, design);
     if req.requested < minimum_rigour {
         return Err(EngineError::Preflight(format!(
@@ -178,6 +185,7 @@ async fn resolve(
         actual_rigour: req.requested,
         approval_ref: selected.map(|r| r.approval_ref.clone()),
         design_revision: selected.map(|r| r.design_revision.clone()),
+        delivery_scope: selected.and_then(|r| r.delivery_scope.clone()),
         supersedes_approval_ref: selected.and_then(|r| r.supersedes_approval_ref.clone()),
         formal_proof,
     };
@@ -279,6 +287,7 @@ pub(crate) fn check_snapshot(
         || minimum != Some(bound.minimum_rigour)
         || snapshot.approval_ref != bound.approval_ref
         || snapshot.formal_proof != bound.formal_proof
+        || snapshot.delivery_scope != bound.delivery_scope
     {
         return Err(conflict("snapshot rigour or approval mismatch"));
     }

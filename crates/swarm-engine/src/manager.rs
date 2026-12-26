@@ -17,7 +17,7 @@ use swarm_core::ids::{MemberName, RepoId, RunId};
 use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_drivers::DriverExecutor;
 use swarm_git::{
-    ApplyOutcome, GcReport, apply_run_branch, prune_workspaces, repo_id_from_path, scan_workspaces,
+    ApplyOutcome, GcReport, apply_pinned_run, prune_workspaces, repo_id_from_path, scan_workspaces,
 };
 use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, PrBabysitterState};
 use tokio::sync::{Mutex, broadcast};
@@ -296,11 +296,13 @@ impl EngineManager {
             )));
         }
         let repo = self.repo(&entry.repo_id).await?;
-        let outcome = apply_run_branch(
+        let tested = self.reviewed_result(run_id).await?;
+        let outcome = apply_pinned_run(
             Path::new(&repo.path),
             &entry.run_branch,
             Some(&entry.base_branch),
-            None,
+            tested.as_ref().map(|_| &entry.base_sha),
+            tested.as_ref(),
         )
         .await?;
         self.shared.hub.mark_run_applied(run_id, &now_utc()).await?;

@@ -198,6 +198,7 @@ pub(crate) async fn pr_summary(
 ) -> Result<RunPrSummary, AppError> {
     let run = engine.get_run(run_id).await?;
     let snap = engine.snapshot(run_id).await?;
+    engine.reviewed_result(run_id).await?;
     let tickets = snap.tickets.len();
     let rounds = engine.list_council_rounds(run_id).await?;
     let last = rounds.last();
@@ -289,6 +290,10 @@ async fn land_completed_runs(
             }
         };
         if !(repo.github_enabled && repo.auto_land_pr) {
+            continue;
+        }
+        // A quality approval never grants automatic publication.
+        if !matches!(engine.snapshot(run_id).await, Ok(s) if s.delivery_scope.is_none()) {
             continue;
         }
         // An unknown binding is unsafe for unattended publication.

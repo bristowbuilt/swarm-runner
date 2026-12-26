@@ -192,7 +192,7 @@ async fn unique_claim_isolated_decisions_and_fences() -> TestResult {
 async fn run_db_upgrades_additively_from_v15_and_v16_to_v17() -> TestResult {
     use swarm_core::scheduler::RunSnapshot;
 
-    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    assert_eq!(RUN_SCHEMA_VERSION, 18);
     let baseline = crate::common::populated_snapshot()?;
 
     // Additive v16 -> v17 upgrade.
@@ -203,10 +203,11 @@ async fn run_db_upgrades_additively_from_v15_and_v16_to_v17() -> TestResult {
         "ALTER TABLE run_meta DROP COLUMN minimum_rigour;
          ALTER TABLE run_meta DROP COLUMN approval_ref;
          ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
          PRAGMA user_version = 16;",
     )?;
     let upgraded16 = RunStore::open(&path16).await?;
-    assert_eq!(user_version(&path16)?, 17);
+    assert_eq!(user_version(&path16)?, 18);
     assert_eq!(upgraded16.load_snapshot().await?.as_ref(), Some(&baseline));
 
     let mut raw_ext = serde_json::to_value(&baseline)?;
@@ -235,10 +236,11 @@ async fn run_db_upgrades_additively_from_v15_and_v16_to_v17() -> TestResult {
          ALTER TABLE run_meta DROP COLUMN minimum_rigour;
          ALTER TABLE run_meta DROP COLUMN approval_ref;
          ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
          PRAGMA user_version = 15;",
     )?;
     let upgraded15 = RunStore::open(&path15).await?;
-    assert_eq!(user_version(&path15)?, 17);
+    assert_eq!(user_version(&path15)?, 18);
     assert_eq!(upgraded15.load_snapshot().await?.as_ref(), Some(&baseline));
     upgraded15.save_snapshot(&ext_snap).await?;
     drop(upgraded15);

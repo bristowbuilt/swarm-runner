@@ -397,7 +397,7 @@ pub(crate) fn council_or_complete(
         let full_check_ready = latest_proof_satisfied(&snapshot.proofs, |p| {
             p.kind == ProofKind::FullCheck && p.code_tree_oid == tree
         }) || waived(&ProofKind::FullCheck);
-        let spec_unrun = snapshot.rigour.requires_spec()
+        let spec_unrun = snapshot.requires_regression_suite()
             && !has_proof(&ProofKind::SpecTests)
             && !waived(&ProofKind::SpecTests);
         let project_unrun = snapshot

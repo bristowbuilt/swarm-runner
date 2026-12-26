@@ -96,7 +96,7 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
 #[tokio::test]
 async fn schema_v16_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
 -> TestResult {
-    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    assert_eq!(RUN_SCHEMA_VERSION, 18);
     let (_dir, path, store) = run_store().await?;
     let snap = populated_snapshot()?;
     assert!(snap.models_override.is_some());
@@ -328,7 +328,7 @@ async fn duplicate_and_historical_false_positive_round_trip() -> TestResult {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows, ["false_positive", "duplicate"]);
-    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    assert_eq!(RUN_SCHEMA_VERSION, 18);
     let reopened = RunStore::open(&path).await?;
     assert_eq!(reopened.load_snapshot().await?, Some(snap));
     assert_eq!(reopened.list_council_rounds().await?, [round]);
@@ -350,6 +350,7 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
          ALTER TABLE run_meta DROP COLUMN minimum_rigour;
          ALTER TABLE run_meta DROP COLUMN approval_ref;
          ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
          PRAGMA user_version=15;",
     )?;
     let store = RunStore::open(&path).await?;
@@ -389,7 +390,7 @@ async fn schema_v17_persists_rigour_approval_and_formal_proof_across_reopen() ->
     use serde_json::json;
     use swarm_core::scheduler::RunSnapshot;
 
-    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    assert_eq!(RUN_SCHEMA_VERSION, 18);
     let (_dir, path, store) = run_store().await?;
     let conn = crate::common::raw(&path)?;
     let meta_cols: Vec<String> = conn

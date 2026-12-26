@@ -1,4 +1,8 @@
 //! Evidence comes from committed proofs, never the check task's unaccepted output.
+mod quality;
+#[cfg(test)]
+mod tests_quality;
+
 use super::{CheckStatus, CommitSha, ProofKind, RunSnapshot};
 use crate::execution::{
     ExecutionSnapshotReply, ExecutionState, Identifier, IssueEvidence, NamedStatus, Receipt, Uuid,
@@ -20,6 +24,9 @@ impl ExecutionSnapshotReply {
                     && r.landed
                     && r.approved
                     && r.unresolved_blockers.is_empty()
+                    && r.quality
+                        .as_ref()
+                        .is_none_or(|q| quality::consistent(&self.run_id, r, q))
                     && r.issue_evidence.iter().all(|e| e.covered)
                     && !r.checks.is_empty()
                     && !r.verdicts.is_empty()
@@ -49,6 +56,13 @@ pub(crate) fn build_with_binding(
     requirements: &BTreeMap<Uuid, Vec<String>>,
     binding: Option<&BoundRigourMetadata>,
 ) -> Option<Receipt> {
+    if binding.and_then(|b| b.delivery_scope.as_ref()) != s.delivery_scope.as_ref()
+        || s.delivery_scope
+            .as_ref()
+            .is_some_and(|scope| &scope.base_sha != base)
+    {
+        return None;
+    }
     if let Some(bound) = binding {
         bound.validate().ok()?;
         if bound.actual_rigour != s.rigour
@@ -89,6 +103,8 @@ pub(crate) fn build_with_binding(
                 .iter()
                 .all(|(j, _)| r.submitted_judges.contains(j))
     });
+    let quality = quality::build(s, requirements);
+    let approved = approved && (s.delivery_scope.is_none() || quality.is_some());
     let status = if approved {
         "approved"
     } else if council.is_some() {
@@ -96,7 +112,13 @@ pub(crate) fn build_with_binding(
     } else {
         "missing"
     };
+    let verdicts = if s.delivery_scope.is_some() {
+        &quality::VERDICTS[..]
+    } else {
+        &quality::VERDICTS[..1]
+    };
     Some(Receipt {
+        quality: quality.map(Box::new),
         minimum_rigour,
         actual_rigour: minimum_rigour.map(|_| s.rigour),
         approval_ref: binding
@@ -111,10 +133,13 @@ pub(crate) fn build_with_binding(
             .map(|(issue, ids)| evidence(s, issue, ids, &checks))
             .collect(),
         checks,
-        verdicts: vec![NamedStatus {
-            name: "blind_council".into(),
-            status: status.into(),
-        }],
+        verdicts: verdicts
+            .iter()
+            .map(|name| NamedStatus {
+                name: (*name).into(),
+                status: status.into(),
+            })
+            .collect(),
         // No repository URL, token, or workspace path crosses this boundary.
         links: vec![format!("git:commit:{head}")],
         landed,
@@ -129,7 +154,7 @@ fn check_statuses(
     target: Option<&FormalProofSpec>,
 ) -> Option<Vec<NamedStatus>> {
     let mut required = vec![(ProofKind::FullCheck, "full_check".to_owned())];
-    if s.rigour.requires_spec() {
+    if s.requires_regression_suite() {
         required.push((ProofKind::SpecTests, "spec_tests".into()));
     }
     for id in s.all_required_project_checks() {
@@ -257,6 +282,7 @@ mod tests {
             approval_ref: Some(ApprovalRef::try_from("apr-1".to_owned())?),
             design_revision: Some("r1".into()),
             formal_proof: None,
+            delivery_scope: None,
             supersedes_approval_ref: None,
         };
         let receipt = build_with_binding(&snap, &base, true, &BTreeMap::new(), Some(&bound))

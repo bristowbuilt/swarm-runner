@@ -117,6 +117,8 @@ pub struct TrustedApprovalRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_approval_ref: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<Box<crate::delivery::DeliveryScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_approval_ref: Option<ApprovalRef>,
 }
 
@@ -197,11 +199,20 @@ pub struct BoundRigourMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal_proof: Option<FormalProofSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<Box<crate::delivery::DeliveryScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_approval_ref: Option<ApprovalRef>,
 }
 
 impl BoundRigourMetadata {
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.delivery_scope.as_ref().is_some_and(|s| {
+            !s.valid(self.actual_rigour)
+                || self.approval_ref.is_none()
+                || self.design_revision.as_ref() != Some(&s.design_revision)
+        }) {
+            return Err(invalid("invalid approved delivery scope"));
+        }
         if self.actual_rigour < self.minimum_rigour
             || self
                 .design_revision
@@ -234,12 +245,14 @@ impl BoundRigourMetadata {
             || predecessor.actual_rigour != predecessor_snapshot_rigour
             || self.minimum_rigour < predecessor.minimum_rigour
             || self.actual_rigour < predecessor.actual_rigour
+            || predecessor.delivery_scope.is_some() && self.delivery_scope.is_none()
         {
             return Err(invalid("predecessor rigour mismatch or downgrade"));
         }
         let changed = self.approval_ref != predecessor.approval_ref
             || self.design_revision != predecessor.design_revision
-            || self.formal_proof != predecessor.formal_proof;
+            || self.formal_proof != predecessor.formal_proof
+            || self.delivery_scope != predecessor.delivery_scope;
         if changed
             && (predecessor.approval_ref.is_none()
                 || self.supersedes_approval_ref != predecessor.approval_ref

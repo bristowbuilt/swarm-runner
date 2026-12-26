@@ -319,6 +319,26 @@ async fn formal_preflight(
     prepared: &Prepared,
     bound: &BoundRigourMetadata,
 ) -> Result<(), EngineError> {
+    if let Some(scope) = &bound.delivery_scope {
+        if healthy_families(&prepared.config, &prepared.available).len() < 2 {
+            return Err(preflight(
+                "independent delivery requires two model families",
+            ));
+        }
+        if !matches!(
+            scope.verification,
+            swarm_core::delivery::Verification::Coach { .. }
+        ) && prepared
+            .test_command
+            .as_ref()
+            .and_then(|cmd| cmd.first())
+            .is_none_or(|c| c.trim().is_empty())
+        {
+            return Err(preflight(
+                "independent tests require a supported test command",
+            ));
+        }
+    }
     if bound.actual_rigour != Rigour::Formal {
         return Ok(());
     }
@@ -436,6 +456,7 @@ pub(crate) async fn launch(
         )?;
         snapshot.minimum_rigour = Some(bound.minimum_rigour);
         snapshot.approval_ref = bound.approval_ref;
+        snapshot.delivery_scope = bound.delivery_scope;
         snapshot.formal_proof = bound.formal_proof;
         snapshot
             .cli_override_reason

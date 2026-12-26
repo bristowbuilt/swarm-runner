@@ -109,6 +109,8 @@ pub struct RunSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_rigour: Option<Rigour>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<Box<crate::delivery::DeliveryScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<crate::rigour_contract::ApprovalRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal_proof: Option<crate::rigour_contract::FormalProofSpec>,
@@ -222,6 +224,7 @@ impl RunSnapshot {
             run_id,
             rigour,
             minimum_rigour: None,
+            delivery_scope: None,
             approval_ref: None,
             formal_proof: None,
             state: RunState::Planning,

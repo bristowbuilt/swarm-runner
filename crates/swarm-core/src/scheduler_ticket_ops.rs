@@ -150,7 +150,7 @@ pub(crate) fn handle_ticket_retried(
             "only in-progress tickets can be retried",
         ));
     }
-    let build = !snapshot.rigour.requires_spec() || locked_spec(snapshot, ticket_id).is_some();
+    let build = !snapshot.requires_independent_spec() || locked_spec(snapshot, ticket_id).is_some();
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     ticket.head_sha = None;
     ticket.revision_count = 0;
@@ -179,7 +179,7 @@ pub(crate) fn handle_ticket_respecced(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let invalid =
         |from: &str, reason: &str| CoreError::invalid_transition(from, "TicketRespecced", reason);
-    if !snapshot.rigour.requires_spec() {
+    if !snapshot.requires_independent_spec() {
         return Err(invalid(
             snapshot.stage().as_str(),
             "this rigour has no specs",

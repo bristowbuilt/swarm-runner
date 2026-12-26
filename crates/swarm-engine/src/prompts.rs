@@ -254,6 +254,8 @@ pub(crate) struct DiffReviewReply {
 /// never read as a clean pass.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct JudgeReply {
+    #[serde(default)]
+    pub quality: Option<swarm_core::delivery::Review>,
     pub findings: Vec<JudgeFindingInput>,
     #[serde(default)]
     pub reviewed_files: Vec<String>,

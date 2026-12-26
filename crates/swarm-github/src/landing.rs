@@ -248,6 +248,17 @@ impl PrLandingService {
         summary: &RunPrSummary,
         draft: bool,
     ) -> Result<PullRequestInfo, GithubError> {
+        self.land_pinned(repo_path, run, summary, draft, None).await
+    }
+
+    async fn land_pinned(
+        &self,
+        repo_path: &Path,
+        run: &HubRunEntry,
+        summary: &RunPrSummary,
+        draft: bool,
+        reviewed: Option<&swarm_core::ids::CommitSha>,
+    ) -> Result<PullRequestInfo, GithubError> {
         let _guard = self.lock.lock().await;
         if run.state != RunState::Completed {
             return Err(GithubError::InvalidState(format!(
@@ -259,8 +270,17 @@ impl PrLandingService {
         check_branch(repo_path, &run.run_branch).await?;
         check_branch(repo_path, &run.base_branch).await?;
         self.client.check_auth(repo_path).await?;
-        let refspec = format!("refs/heads/{0}:refs/heads/{0}", run.run_branch);
-        push(&Git::at(repo_path), &refspec, true).await?;
+        let branch = format!("refs/heads/{}", run.run_branch);
+        let tip = swarm_git::tree::rev_parse(repo_path, &branch).await?;
+        if reviewed.is_some_and(|head| *head != tip) {
+            return Err(GithubError::InvalidState(
+                "run branch moved after review".into(),
+            ));
+        }
+        // Resolve before push, then name exactly that object in the refspec.
+        // A concurrent branch update must not be uploaded under an old review.
+        let refspec = format!("{tip}:{branch}");
+        push(&Git::at(repo_path), &refspec, false).await?;
 
         let title = run.title.clone();
         let body = render_pr_body(summary);
@@ -325,7 +345,7 @@ impl PrLandingService {
         }
         let mut summary = summary.clone();
         summary.waived_gates.clone_from(waived_gates);
-        self.land_run_as_pr(&repo_path, &run, &summary, draft)
+        self.land_pinned(&repo_path, &run, &summary, draft, Some(head_sha))
             .await
             .map(Some)
     }
