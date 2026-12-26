@@ -46,7 +46,12 @@ fn save(h: &Hub, v: &Value) -> Res<()> {
 async fn rpc(t: &HubMcpTarget, name: &str, args: Value) -> Res<Value> {
     stream(t, name, args, &format!("SwarmDispatcher {TOKEN}")).await
 }
-async fn stream(t: &HubMcpTarget, name: &str, args: Value, credential: &str) -> Res<Value> {
+pub(crate) async fn stream(
+    t: &HubMcpTarget,
+    name: &str,
+    args: Value,
+    credential: &str,
+) -> Res<Value> {
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, credential.parse()?);
     let msg = json!({"jsonrpc":"2.0","id":1,"method":if name.is_empty(){"tools/list"}else{"tools/call"},"params":{"name":name,"arguments":args}});
@@ -376,6 +381,275 @@ async fn batch_receipt_requires_every_issue() -> Res<()> {
         assert!(view.verified_delivery(&base, &head));
         server.abort();
         h.shutdown().await;
+    }
+    Ok(())
+}
+
+struct OwnerProfile {
+    workspace_id: &'static str,
+    dispatcher: &'static str,
+    token: &'static str,
+    responders: [(&'static str, &'static str); 2],
+    rigour: &'static str,
+    approval_ref: &'static str,
+    design_revision: &'static str,
+    formal: bool,
+}
+
+const VORTA_REBUILD: OwnerProfile = OwnerProfile {
+    workspace_id: "vorta-rebuild",
+    dispatcher: "engineer",
+    token: "vorta-rebuild-engineer-0123456789abcdef",
+    responders: [
+        ("engineer-a", "vorta-rebuild-private-a-0123456789abcdef"),
+        ("engineer-b", "vorta-rebuild-private-b-0123456789abcdef"),
+    ],
+    rigour: "formal",
+    approval_ref: "apr-vorta-rebuild-1",
+    design_revision: "rev-rebuild-1",
+    formal: true,
+};
+
+const VORTA_COACH: OwnerProfile = OwnerProfile {
+    workspace_id: "vorta-coach",
+    dispatcher: "coach",
+    token: "vorta-coach-dispatcher-0123456789abcdef",
+    responders: [
+        ("coach-a", "vorta-coach-private-a-0123456789abcdef"),
+        ("coach-b", "vorta-coach-private-b-0123456789abcdef"),
+    ],
+    rigour: "standard",
+    approval_ref: "apr-vorta-coach-1",
+    design_revision: "rev-coach-1",
+    formal: false,
+};
+
+async fn profile_hub(p: &OwnerProfile) -> Res<(Hub, String, String)> {
+    use swarm_checks::{FormalCheck, FormalToolchain, ProjectCheckRegistry};
+    use swarm_core::ports::DriverKind;
+    use swarm_drivers::MockDriverExecutor;
+
+    let mut h = Hub::new().await?;
+    h.shutdown().await;
+    let cfg = "[sandbox]\nmode = \"off\"\n\n\
+[models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+[models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n";
+    crate::common::write(&h.home, "owner-config.toml", cfg)?;
+    let mut checks = ProjectCheckRegistry::new();
+    if p.formal {
+        crate::common::write(
+            &h.repo,
+            ".swarm/formal/RigourFloor.tla",
+            "---- MODULE RigourFloor ----\n====\n",
+        )?;
+        crate::common::write(&h.repo, ".swarm/formal/RigourFloor.cfg", "INIT Init\n")?;
+        git(&h.repo, &["add", "-A"])?;
+        git(&h.repo, &["commit", "-q", "-m", "formal model"])?;
+        let tlc = h.home.join("fake-tlc");
+        crate::common::executable(&tlc, "#!/bin/sh\nexit 0\n")?;
+        let tc = FormalToolchain {
+            tlc: Some(tlc),
+            ..FormalToolchain::default()
+        };
+        checks.register(Arc::new(FormalCheck::with_toolchain(tc)))?;
+    }
+    let hold = Arc::clone(&h.hold);
+    let drv = MockDriverExecutor::with_handler(move |req| {
+        while hold.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(MockDriverExecutor::completed(
+            &format!("sess-{}", req.member),
+            "{}",
+            swarm_core::types::UsageMetrics::default(),
+        ))
+    });
+    let opts =
+        crate::common::base_engine_opts(&h.home, vec![DriverKind::ClaudeCli, DriverKind::Acp]);
+    h.service = Arc::new(
+        swarm_app::AppService::open(
+            opts,
+            Arc::new(drv),
+            checks,
+            Arc::clone(&h.github) as Arc<dyn swarm_github::GithubClient>,
+        )
+        .await?,
+    );
+    let repo = h
+        .service
+        .engine()
+        .register_repo(&h.repo, None)
+        .await?
+        .id
+        .to_string();
+    let base_sha = git(&h.repo, &["rev-parse", "HEAD"])?;
+    write_profile_files(&h, p, &repo, &base_sha)?;
+    Ok((h, repo, base_sha))
+}
+
+fn write_profile_files(h: &Hub, p: &OwnerProfile, repo: &str, base_sha: &str) -> Res<()> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = h.home.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0_u64, 0_u64);
+    let policy = json!({
+        "policy_version": "v1",
+        "max_retries": 1,
+        "max_concurrent": 1,
+        "actions": ["retry"],
+        "minimum_rigour": p.rigour,
+        "require_approval_ref": true
+    });
+    let mut approval = json!({
+        "approval_ref": p.approval_ref,
+        "repo_id": repo,
+        "workspace_id": p.workspace_id,
+        "policy_version": "v1",
+        "base_sha": base_sha,
+        "design_revision": p.design_revision,
+        "design_floor": p.rigour,
+        "active": true,
+        "require_approval_ref": true
+    });
+    if p.formal {
+        approval["formal_proof"] = json!({
+            "kind": "tla_pair",
+            "tla_path": ".swarm/formal/RigourFloor.tla",
+            "cfg_path": ".swarm/formal/RigourFloor.cfg"
+        });
+    }
+    let slots = json!({"provider": 1, "xcode": 0, "simulator": 0});
+    let bundle = json!({
+        "policy": policy,
+        "paths": ["."],
+        "slots": slots,
+        "max_cost_usd": 10,
+        "mount": h.home,
+        "mount_identity": identity,
+        "large_build": false,
+        "prerequisites": [],
+        "recovery": {
+            "models": ["anthropic/claude-sonnet", "antigravity/gemini-pro"],
+            "owned_paths": ["src/**"],
+            "max_cost_usd": 10,
+            "direct_principal": p.dispatcher,
+            "private_inbound": p.responders[0].0,
+            "private_outbound": p.responders[1].0
+        }
+    });
+    std::fs::write(
+        h.home.join("resources.json"),
+        json!({"capacity": slots, "repos": {repo: bundle}, "approvals": {p.approval_ref: approval}})
+            .to_string(),
+    )?;
+    let settings = json!({
+        "enabled": true,
+        "workspace_id": p.workspace_id,
+        "repo_id": repo,
+        "policy": policy,
+        "dispatcher": {"principal": p.dispatcher, "token": p.token},
+        "responders": [
+            {"principal": p.responders[0].0, "token": p.responders[0].1},
+            {"principal": p.responders[1].0, "token": p.responders[1].1}
+        ],
+        "proofs": []
+    });
+    save(h, &settings)
+}
+
+async fn exercise_profile_transport(p: &OwnerProfile, http: bool) -> Res<()> {
+    let (h, repo, base_sha) = profile_hub(p).await?;
+    h.hold.store(true, Ordering::SeqCst);
+    let listener = bind_loopback(0).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
+    let t = if http {
+        HubMcpTarget::Http(
+            HubHttpClient::connect_scoped(&url, &h.home)
+                .await?
+                .ok_or("missing Hub")?,
+        )
+    } else {
+        HubMcpTarget::Local(Arc::clone(&h.service))
+    };
+    let dispatch = format!("SwarmDispatcher {}", p.token);
+    let tools = stream(&t, "", json!({}), &dispatch).await?;
+    let list = tools.as_array().ok_or("missing tools")?;
+    let schema = &list[0]["inputSchema"]["properties"];
+    for key in ["rigour", "approval_ref", "design_revision"] {
+        assert_eq!(schema[key]["type"], "string", "{key}");
+    }
+    for (_, priv_tok) in p.responders {
+        let cred = format!("SwarmPrivate {priv_tok}");
+        let ptools = stream(&t, "", json!({}), &cred).await?;
+        assert_eq!(ptools[0]["name"], "relay_decision_v1");
+        assert!(stream(&t, "list_runs", json!({}), &cred).await?.is_null());
+    }
+    let mut ctx = json!({
+        "workspace_id": p.workspace_id,
+        "repo_id": repo,
+        "policy_version": "v1",
+        "attempt": 1,
+        "issue_uuid": "71a29442-b59a-4508-99cf-0865702f6301",
+        "brief_revision": "rev-1",
+        "base_sha": base_sha,
+        "correlation_id": "corr-profile"
+    });
+    let mut admit = ctx.clone();
+    admit["title"] = json!(format!("Profile {}", p.workspace_id));
+    admit["goal"] = json!("Verify profile transport");
+    admit["rigour"] = json!(p.rigour);
+    admit["approval_ref"] = json!(p.approval_ref);
+    admit["design_revision"] = json!(p.design_revision);
+    let mut downgraded = admit.clone();
+    downgraded["rigour"] = json!(if p.formal { "standard" } else { "fast" });
+    assert!(
+        stream(&t, "admit_run_v1", downgraded, &dispatch)
+            .await?
+            .is_null()
+    );
+    let first = stream(&t, "admit_run_v1", admit.clone(), &dispatch).await?;
+    let replay = stream(&t, "admit_run_v1", admit.clone(), &dispatch).await?;
+    assert_eq!(first["run_id"], replay["run_id"]);
+    let id = RunId::parse(first["run_id"].as_str().ok_or("no run_id")?)?;
+    let snap = h.service.engine().snapshot(&id).await?;
+    let want = if p.formal {
+        Rigour::Formal
+    } else {
+        Rigour::Standard
+    };
+    assert_eq!((snap.rigour, snap.minimum_rigour), (want, Some(want)));
+    assert_eq!(
+        snap.approval_ref
+            .as_ref()
+            .map(swarm_core::rigour_contract::ApprovalRef::as_str),
+        Some(p.approval_ref)
+    );
+    h.service.engine().pause_run(&id, Actor::Owner).await?;
+    ctx["run_id"] = json!(id);
+    let view = stream(&t, "execution_snapshot_v1", ctx.clone(), &dispatch).await?;
+    assert_eq!(view["state"], "paused");
+    assert_eq!(view["leases"].as_array().ok_or("leases")?.len(), 1);
+    ctx["after_cursor"] = json!(0);
+    ctx["limit"] = json!(10);
+    let events = stream(&t, "execution_events_v1", ctx, &dispatch).await?;
+    assert_eq!(events["gap"], false);
+    h.service.engine().cancel_run(&id, Actor::Owner).await?;
+    server.abort();
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synthetic_owner_profiles_over_local_and_http_transports() -> Res<()> {
+    for profile in [&VORTA_REBUILD, &VORTA_COACH] {
+        for http in [false, true] {
+            exercise_profile_transport(profile, http).await?;
+        }
     }
     Ok(())
 }
