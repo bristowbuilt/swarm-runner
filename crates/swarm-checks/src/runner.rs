@@ -300,6 +300,10 @@ impl CheckRunner {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CheckOutcome, CheckError>>,
     {
+        let mut key = key;
+        if self.cache.requires_commit() {
+            key.extra_key = format!("commit={};{}", ctx.commit_sha, key.extra_key);
+        }
         let mut outcome = self.cache.get_or_run(key, run).await?;
         outcome.commit_sha = ctx.commit_sha.clone();
         Ok(outcome)

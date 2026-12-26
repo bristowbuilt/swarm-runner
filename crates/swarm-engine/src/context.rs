@@ -63,7 +63,11 @@ impl RunParts {
         store: RunStore,
         snapshot: RunSnapshot,
     ) -> Result<Self, EngineError> {
-        let checks = check_runner(shared, prepared.jigs.clone())?;
+        let checks = check_runner(
+            shared,
+            prepared.jigs.clone(),
+            snapshot.delivery_scope.is_some(),
+        )?;
         lock(&shared.run_envs).insert(run_id.clone(), prepared.config.env.clone());
         let mcp = AgentMcpServer::start_with_driver(
             run_id.clone(),
@@ -85,7 +89,11 @@ impl RunParts {
 }
 
 /// A `CheckRunner` over the run's jigs and the engine's project checks.
-fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, EngineError> {
+fn check_runner(
+    shared: &Shared,
+    jigs: JigRegistry,
+    commit_bound: bool,
+) -> Result<CheckRunner, EngineError> {
     let mut registry = ProjectCheckRegistry::new();
     for id in shared.project_checks.ids() {
         if let Some(check) = shared.project_checks.get(id) {
@@ -96,7 +104,11 @@ fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, Engin
         jigs,
         registry,
         shared.build_jobs.clone(),
-        Arc::clone(&shared.check_cache),
+        if commit_bound {
+            Arc::new(CheckCache::per_commit())
+        } else {
+            Arc::clone(&shared.check_cache)
+        },
     );
     Ok(if shared.opts.check_timeout.is_zero() {
         runner

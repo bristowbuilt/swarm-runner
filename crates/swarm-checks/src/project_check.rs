@@ -246,7 +246,7 @@ impl ProjectCheckRegistry {
             .ok_or_else(|| CheckError::InvalidInput(format!("unknown project check '{id}'")))?;
         let kind = ProofKind::ProjectCheck(id.to_owned());
         let mut extra_key = format!("base={}", ctx.base_sha);
-        if !check.cache_by_code_tree() {
+        if cache.requires_commit() || !check.cache_by_code_tree() {
             extra_key = format!("{extra_key};commit={}", ctx.commit_sha);
         }
         if let ("formal", Some(proof)) = (id, &ctx.formal_proof) {

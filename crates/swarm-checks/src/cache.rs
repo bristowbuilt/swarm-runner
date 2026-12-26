@@ -99,6 +99,7 @@ pub struct CheckCacheKey {
 /// whose run errored or was cancelled.
 #[derive(Debug, Default)]
 pub struct CheckCache {
+    require_commit: bool,
     // ponytail: unbounded; add LRU eviction if a long-lived hub accumulates too many trees.
     cells: Mutex<HashMap<CheckCacheKey, Arc<OnceCell<CheckOutcome>>>>,
 }
@@ -106,6 +107,19 @@ pub struct CheckCache {
 impl CheckCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Per-run evidence mode. A verification outcome may only be reused on
+    /// the commit that actually ran it, including formal-only commits.
+    pub fn per_commit() -> Self {
+        Self {
+            require_commit: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) const fn requires_commit(&self) -> bool {
+        self.require_commit
     }
 
     /// The completed outcome cached for `key`, if any.
