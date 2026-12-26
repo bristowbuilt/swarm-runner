@@ -9,7 +9,11 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use swarm_core::ids::RunId;
+use swarm_core::{
+    ids::RunId,
+    rigour_contract::{ApprovalRef, BoundRigourMetadata, FormalProofSpec, valid_identifier},
+    types::Rigour,
+};
 
 mod leases;
 pub use leases::Reservation;
@@ -20,6 +24,94 @@ pub struct Binding {
     pub run_id: RunId,
     pub identity: Value,
     pub policy: Value,
+}
+
+impl Binding {
+    pub fn set_rigour_binding(&mut self, metadata: &BoundRigourMetadata) -> Result<(), StoreError> {
+        self.check_policy(Some(metadata))?;
+        self.policy["rigour_binding"] =
+            serde_json::to_value(metadata).map_err(|_err| conflict("invalid rigour binding"))?;
+        Ok(())
+    }
+
+    pub fn rigour_binding(&self) -> Result<Option<BoundRigourMetadata>, StoreError> {
+        let bound = self
+            .policy
+            .get("rigour_binding")
+            .map(|raw| {
+                serde_json::from_value(raw.clone())
+                    .map_err(|_err| conflict("malformed rigour binding"))
+            })
+            .transpose()?;
+        self.check_policy(bound.as_ref())?;
+        Ok(bound)
+    }
+
+    pub fn rigour_binding_or_legacy(&self) -> Result<BoundRigourMetadata, StoreError> {
+        Ok(self.rigour_binding()?.unwrap_or(BoundRigourMetadata {
+            minimum_rigour: Rigour::Standard,
+            actual_rigour: Rigour::Standard,
+            approval_ref: None,
+            design_revision: None,
+            formal_proof: None,
+            supersedes_approval_ref: None,
+        }))
+    }
+
+    fn check_policy(&self, bound: Option<&BoundRigourMetadata>) -> Result<(), StoreError> {
+        let policy = self
+            .policy
+            .get("policy")
+            .and_then(Value::as_object)
+            .ok_or_else(|| conflict("missing execution policy"))?;
+        let Some(bound) = bound else {
+            if !self.identity["workspace_id"]
+                .as_str()
+                .is_some_and(valid_identifier)
+                || !policy
+                    .get("policy_version")
+                    .and_then(Value::as_str)
+                    .is_some_and(valid_identifier)
+                || [
+                    "minimum_rigour",
+                    "formal_proof",
+                    "default_approval_ref",
+                    "require_approval_ref",
+                ]
+                .iter()
+                .any(|key| policy.contains_key(*key))
+            {
+                return Err(conflict("missing rigour binding"));
+            }
+            return Ok(());
+        };
+        bound.validate().map_err(|e| conflict(&e.to_string()))?;
+        let decode = |key: &str| policy.get(key).cloned();
+        let minimum = decode("minimum_rigour")
+            .map(serde_json::from_value::<Rigour>)
+            .transpose()
+            .map_err(|_err| conflict("invalid policy floor"))?;
+        let proof = decode("formal_proof")
+            .map(serde_json::from_value::<FormalProofSpec>)
+            .transpose()
+            .map_err(|_err| conflict("invalid policy proof"))?;
+        let default = decode("default_approval_ref")
+            .map(serde_json::from_value::<ApprovalRef>)
+            .transpose()
+            .map_err(|_err| conflict("invalid approval default"))?;
+        let required = decode("require_approval_ref")
+            .map(serde_json::from_value::<bool>)
+            .transpose()
+            .map_err(|_err| conflict("invalid approval requirement"))?
+            .unwrap_or(false);
+        if minimum.is_some_and(|floor| floor > bound.minimum_rigour)
+            || proof.is_some() && proof != bound.formal_proof
+            || (required || default.is_some()) && bound.approval_ref.is_none()
+        {
+            return Err(conflict("rigour binding contradicts policy"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -214,5 +306,45 @@ impl<'a> ExecutionWriter<'a> {
             params![binding.run_id.as_str(), json(event)?],
             |row| row.get(0),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn binding_codec_preserves_policy_and_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let mut binding = Binding {
+            run_id: RunId::parse("run-1")?,
+            claim_key: "claim".into(),
+            identity: json!({"workspace_id":"ws"}),
+            policy: json!({"policy":{"policy_version":"v1"},"prerequisites":{"slots":1}}),
+        };
+        let mut unidentified = binding.clone();
+        unidentified.identity = json!({});
+        assert!(unidentified.rigour_binding_or_legacy().is_err());
+        let legacy = binding.rigour_binding_or_legacy()?;
+        assert_eq!(legacy.actual_rigour, Rigour::Standard);
+        binding.policy["policy"]["minimum_rigour"] = json!("formal");
+        assert!(binding.rigour_binding_or_legacy().is_err());
+        assert!(binding.set_rigour_binding(&legacy).is_err());
+        let before = binding.policy.clone();
+        let bound: BoundRigourMetadata = serde_json::from_value(json!({
+            "minimum_rigour":"formal","actual_rigour":"formal",
+            "approval_ref":"apr-1","design_revision":"r1",
+            "formal_proof":{"kind":"base_script","script_path":".swarm/formal/check"}
+        }))?;
+        binding.set_rigour_binding(&bound)?;
+        assert_eq!(binding.rigour_binding_or_legacy()?, bound);
+        for key in ["policy", "prerequisites"] {
+            assert_eq!(binding.policy[key], before[key]);
+        }
+        binding.policy["rigour_binding"]["actual_rigour"] = json!("standard");
+        assert!(binding.rigour_binding().is_err());
+        binding.policy["rigour_binding"] = Value::Null;
+        assert!(binding.rigour_binding_or_legacy().is_err());
+        Ok(())
     }
 }

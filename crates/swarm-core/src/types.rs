@@ -35,6 +35,11 @@ pub enum Rigour {
 }
 
 impl Rigour {
+    pub fn effective_floor(repo: Self, policy: Option<Self>, design: Option<Self>) -> Self {
+        repo.max(policy.unwrap_or(Self::Tweak))
+            .max(design.unwrap_or(Self::Tweak))
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tweak => "tweak",

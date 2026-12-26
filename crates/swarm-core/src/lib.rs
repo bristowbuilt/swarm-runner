@@ -18,6 +18,7 @@ pub mod hollow;
 pub mod ids;
 pub mod paths;
 pub mod ports;
+pub mod rigour_contract;
 pub mod scenario_trace;
 pub mod scheduler;
 mod scheduler_baseline;

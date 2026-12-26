@@ -7,6 +7,7 @@ use crate::EngineError;
 use serde::{Deserialize, Serialize};
 use std::{pin::Pin, sync::Arc};
 use swarm_core::ids::{RepoId, RunId};
+use swarm_core::{rigour_contract::FormalProofSpec, types::Rigour};
 use swarm_store::execution::{Binding, Reservation};
 
 pub type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
@@ -25,6 +26,14 @@ pub struct AuthenticatedScope {
 pub struct Policy {
     pub policy_version: super::Identifier,
     pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_proof: Option<FormalProofSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_approval_ref: Option<super::Identifier>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_approval_ref: bool,
     pub actions: Vec<Action>,
     pub max_concurrent: std::num::NonZeroU32,
 }

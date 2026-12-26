@@ -4,6 +4,7 @@ use crate::execution::{
     ExecutionSnapshotReply, ExecutionState, Identifier, IssueEvidence, NamedStatus, Receipt, Uuid,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use swarm_core::rigour_contract::{BoundRigourMetadata, FormalProofSpec};
 use swarm_core::{council::CouncilStatus, scheduler::RunState, ticket::TicketState};
 
 impl ExecutionSnapshotReply {
@@ -38,44 +39,37 @@ pub(crate) fn build(
     landed: bool,
     requirements: &BTreeMap<Uuid, Vec<String>>,
 ) -> Option<Receipt> {
+    build_with_binding(s, base, landed, requirements, None)
+}
+
+pub(crate) fn build_with_binding(
+    s: &RunSnapshot,
+    base: &CommitSha,
+    landed: bool,
+    requirements: &BTreeMap<Uuid, Vec<String>>,
+    binding: Option<&BoundRigourMetadata>,
+) -> Option<Receipt> {
+    if let Some(bound) = binding {
+        bound.validate().ok()?;
+        if bound.actual_rigour != s.rigour
+            || s.minimum_rigour
+                .is_some_and(|floor| floor != bound.minimum_rigour)
+            || s.approval_ref.is_some() && s.approval_ref != bound.approval_ref
+            || s.formal_proof.is_some() && s.formal_proof != bound.formal_proof
+        {
+            return None;
+        }
+    }
+    let target = binding
+        .and_then(|b| b.formal_proof.as_ref())
+        .or(s.formal_proof.as_ref());
+    let minimum_rigour = binding.map(|b| b.minimum_rigour).or(s.minimum_rigour);
     let head = s.run_root_head.as_ref()?;
     let tree = s.code_tree_oid.as_ref()?;
     if head == base || s.state == RunState::Cancelled {
         return None;
     }
-    let mut required = vec![(ProofKind::FullCheck, "full_check".to_owned())];
-    if s.rigour.requires_spec() {
-        required.push((ProofKind::SpecTests, "spec_tests".into()));
-    }
-    for id in s.all_required_project_checks() {
-        Identifier::try_from(id.clone()).ok()?;
-        required.push((ProofKind::ProjectCheck(id.clone()), format!("project.{id}")));
-    }
-    let mut checks = Vec::new();
-    for (kind, name) in required {
-        let proof = s.proofs.iter().rev().find(|p| {
-            p.ticket_id.is_none()
-                && p.kind == kind
-                && &p.commit_sha == head
-                && &p.code_tree_oid == tree
-        });
-        let status = match proof {
-            None => "skipped",
-            Some(p)
-                if p.status == CheckStatus::Passed && p.passed && !p.inherited_from_baseline =>
-            {
-                "passed"
-            }
-            Some(_) => "failed",
-        };
-        checks.push(NamedStatus {
-            name,
-            status: status.into(),
-        });
-    }
-    if checks.iter().all(|c| c.status == "skipped") {
-        return None;
-    }
+    let checks = check_statuses(s, head, tree, target)?;
     let council = s
         .council
         .as_ref()
@@ -103,6 +97,12 @@ pub(crate) fn build(
         "missing"
     };
     Some(Receipt {
+        minimum_rigour,
+        actual_rigour: minimum_rigour.map(|_| s.rigour),
+        approval_ref: binding
+            .and_then(|b| b.approval_ref.clone())
+            .or_else(|| s.approval_ref.clone())
+            .map(Into::into),
         base_sha: base.clone(),
         result_sha: head.clone(),
         unresolved_blockers,
@@ -120,6 +120,52 @@ pub(crate) fn build(
         landed,
         approved,
     })
+}
+
+fn check_statuses(
+    s: &RunSnapshot,
+    head: &CommitSha,
+    tree: &swarm_core::ids::TreeOid,
+    target: Option<&FormalProofSpec>,
+) -> Option<Vec<NamedStatus>> {
+    let mut required = vec![(ProofKind::FullCheck, "full_check".to_owned())];
+    if s.rigour.requires_spec() {
+        required.push((ProofKind::SpecTests, "spec_tests".into()));
+    }
+    for id in s.all_required_project_checks() {
+        Identifier::try_from(id.clone()).ok()?;
+        required.push((ProofKind::ProjectCheck(id.clone()), format!("project.{id}")));
+    }
+    let mut checks = Vec::new();
+    for (kind, name) in required {
+        let proof = s.proofs.iter().rev().find(|p| {
+            p.ticket_id.is_none()
+                && p.kind == kind
+                && &p.commit_sha == head
+                && &p.code_tree_oid == tree
+        });
+        let status = match proof {
+            None => "skipped",
+            Some(p)
+                if p.status == CheckStatus::Passed
+                    && p.passed
+                    && !p.inherited_from_baseline
+                    && (name != "project.formal"
+                        || target.is_none_or(|spec| spec.matches_summary(&p.summary))) =>
+            {
+                "passed"
+            }
+            Some(_) => "failed",
+        };
+        checks.push(NamedStatus {
+            name,
+            status: status.into(),
+        });
+    }
+    if checks.iter().all(|c| c.status == "skipped") {
+        return None;
+    }
+    Some(checks)
 }
 
 fn evidence(
@@ -162,5 +208,68 @@ fn evidence(
         ticket_ids,
         merged_shas,
         checks: checks.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swarm_core::{
+        gates::ProofRecord,
+        ids::{MemberName, RepoId, RunId, TreeOid},
+        rigour_contract::ApprovalRef,
+        types::{BudgetConfig, Rigour},
+    };
+
+    #[test]
+    fn bound_receipt_reports_mode_and_approval() -> Result<(), Box<dyn std::error::Error>> {
+        let base = CommitSha::parse(&"a".repeat(40))?;
+        let head = CommitSha::parse(&"b".repeat(40))?;
+        let tree = TreeOid::parse(&"c".repeat(40))?;
+        let mut snap = RunSnapshot::new(
+            RepoId::parse("repo")?,
+            RunId::parse("run")?,
+            Rigour::Fast,
+            head.clone(),
+            tree.clone(),
+            vec![],
+            vec![],
+            BudgetConfig::default(),
+        )?;
+        snap.proofs.push(ProofRecord {
+            ticket_id: None,
+            kind: ProofKind::FullCheck,
+            commit_sha: head,
+            code_tree_oid: tree,
+            actor: MemberName::parse("checker")?,
+            passed: true,
+            status: CheckStatus::Passed,
+            summary: "passed".into(),
+            output: None,
+            duration_ms: 1,
+            env_keys: vec![],
+            inherited_from_baseline: false,
+            created_at_utc: "2026-12-01T00:00:00Z".into(),
+        });
+        let bound = BoundRigourMetadata {
+            minimum_rigour: Rigour::Tweak,
+            actual_rigour: Rigour::Fast,
+            approval_ref: Some(ApprovalRef::try_from("apr-1".to_owned())?),
+            design_revision: Some("r1".into()),
+            formal_proof: None,
+            supersedes_approval_ref: None,
+        };
+        let receipt = build_with_binding(&snap, &base, true, &BTreeMap::new(), Some(&bound))
+            .ok_or("missing receipt")?;
+        assert_eq!(receipt.minimum_rigour, Some(Rigour::Tweak));
+        assert_eq!(receipt.actual_rigour, Some(Rigour::Fast));
+        assert_eq!(
+            receipt
+                .approval_ref
+                .map(ApprovalRef::try_from)
+                .transpose()?,
+            bound.approval_ref
+        );
+        Ok(())
     }
 }

@@ -25,7 +25,7 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     held_json, step_reruns_json, model_reassignments_json, models_override_json, \
     reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
     peak_member_turns, unreported_cost_turns, spec_brief_json, prev_council_head, \
-    prev_council_findings_json, unresolved_defects_json";
+    prev_council_findings_json, unresolved_defects_json, minimum_rigour, approval_ref, formal_proof_json";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -232,7 +232,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)"
         ),
         params![
             s.run_id.as_str(),
@@ -277,6 +277,9 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
                 .map(swarm_core::ids::CommitSha::as_str),
             json(&s.prev_council_findings)?,
             json(&s.unresolved_defects)?,
+            enc_opt(s.minimum_rigour.as_ref())?,
+            s.approval_ref.as_ref().map(swarm_core::rigour_contract::ApprovalRef::as_str),
+            s.formal_proof.as_ref().map(json).transpose()?,
         ],
     )?;
     Ok(())
@@ -288,6 +291,9 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         repo_id: c.id("repo_id")?,
         run_id: c.id("run_id")?,
         rigour: c.en("rigour")?,
+        minimum_rigour: c.opt_en("minimum_rigour")?,
+        approval_ref: c.opt_id("approval_ref")?,
+        formal_proof: c.opt_json("formal_proof_json")?,
         state: c.en("state")?,
         pause_reason: c.opt_en("pause_reason")?,
         paused_from: c.opt_en("paused_from")?,

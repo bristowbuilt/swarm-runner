@@ -5,6 +5,21 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId, TicketId};
 
+use swarm_core::{rigour_contract::ApprovalRef, types::Rigour};
+
+impl From<ApprovalRef> for Identifier {
+    fn from(value: ApprovalRef) -> Self {
+        Self(value.as_str().to_owned())
+    }
+}
+
+impl TryFrom<Identifier> for ApprovalRef {
+    type Error = swarm_core::error::CoreError;
+    fn try_from(value: Identifier) -> Result<Self, Self::Error> {
+        Self::try_from(value.0)
+    }
+}
+
 mod hooks;
 mod progress;
 pub use hooks::*;
@@ -96,11 +111,7 @@ pub struct Identifier(String);
 impl TryFrom<String> for Identifier {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if !value.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-        {
+        if !swarm_core::rigour_contract::valid_identifier(&value) {
             return Err("invalid execution identifier");
         }
         Ok(Self(value))
@@ -151,6 +162,12 @@ macro_rules! request {
 request!("admit_run_v1", AdmitRunRequest => AdmitRunReply {
     title: String,
     goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_ref: Option<Identifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    design_revision: Option<Identifier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     predecessor_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -230,6 +247,12 @@ pub struct NamedStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ref: Option<Identifier>,
     pub base_sha: CommitSha,
     pub result_sha: CommitSha,
     pub checks: Vec<NamedStatus>,

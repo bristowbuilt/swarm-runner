@@ -106,6 +106,12 @@ pub struct RunSnapshot {
     pub repo_id: RepoId,
     pub run_id: RunId,
     pub rigour: Rigour,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ref: Option<crate::rigour_contract::ApprovalRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_proof: Option<crate::rigour_contract::FormalProofSpec>,
     pub state: RunState,
     pub pause_reason: Option<PauseReason>,
     /// State to restore when the current pause is lifted.
@@ -215,6 +221,9 @@ impl RunSnapshot {
             repo_id,
             run_id,
             rigour,
+            minimum_rigour: None,
+            approval_ref: None,
+            formal_proof: None,
             state: RunState::Planning,
             pause_reason: None,
             paused_from: None,

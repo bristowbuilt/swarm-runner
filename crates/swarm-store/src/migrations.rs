@@ -1,5 +1,5 @@
 //! SQLite `PRAGMA user_version` schema setup for `hub.db` (incremental) and `run.db` (single
-//! folded schema with an additive upgrade from v15).
+//! folded schema with an additive upgrade from v15/v16).
 
 use rusqlite::Connection;
 
@@ -10,7 +10,7 @@ use crate::error::StoreError;
 pub(crate) enum SchemaSpec {
     /// Incremental numbered migrations (`hub.db`).
     Migrations(&'static [&'static str]),
-    /// Single folded schema at `version` (`run.db`); supports upgrading v15.
+    /// Single folded schema at `version` (`run.db`); supports upgrading v15/v16.
     Exact { version: usize, sql: &'static str },
 }
 
@@ -18,7 +18,7 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 16;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 17;
 
 /// Single folded schema spec for `run.db`.
 pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
@@ -110,6 +110,9 @@ CREATE TABLE run_meta (
     run_id TEXT NOT NULL,
     repo_id TEXT NOT NULL,
     rigour TEXT NOT NULL,
+    minimum_rigour TEXT,
+    approval_ref TEXT,
+    formal_proof_json TEXT,
     state TEXT NOT NULL,
     paused_from TEXT,
     pause_reason TEXT,
@@ -322,10 +325,19 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             if current == 0 {
                 return apply_step(conn, version, sql);
             }
-            if current == 15 && version == 16 {
-                return apply_step(conn, version,
+            if current == 15 && version == 17 {
+                apply_step(conn, 16,
                     "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
-                     ALTER TABLE council_rounds ADD COLUMN scope_disposition TEXT;");
+                     ALTER TABLE council_rounds ADD COLUMN scope_disposition TEXT;")?;
+            }
+            if matches!(current, 15 | 16) && version == 17 {
+                return apply_step(
+                    conn,
+                    version,
+                    "ALTER TABLE run_meta ADD COLUMN minimum_rigour TEXT;
+                     ALTER TABLE run_meta ADD COLUMN approval_ref TEXT;
+                     ALTER TABLE run_meta ADD COLUMN formal_proof_json TEXT;",
+                );
             }
             if current > 0 && current < target {
                 return Err(StoreError::MigrationFailed(format!(
