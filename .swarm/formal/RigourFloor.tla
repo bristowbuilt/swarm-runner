@@ -110,3 +110,57 @@ BindingStable ==
     THEN binding = [original EXCEPT !.claim_id = 2]
     ELSE binding = original
 =========================================================================
+
+Run from the repository root with python3 -B -m doctest .swarm/formal/RigourFloor.tla
+
+>>> from pathlib import Path
+>>> from subprocess import run, PIPE, STDOUT
+>>> from tempfile import TemporaryDirectory
+>>> spec = Path(".swarm/formal/RigourFloor.tla")
+>>> config = spec.with_suffix(".cfg")
+>>> def check_model(fault=None):
+...     with TemporaryDirectory() as tmp:
+...         cfg = config
+...         args = ["tlc", "-workers", "auto", "-metadir", tmp + "/meta"]
+...         if fault:
+...             cfg = Path(tmp) / "fault.cfg"
+...             cfg.write_text(config.read_text().replace('"None"', f'"{fault}"'))
+...         else:
+...             args.extend(["-dump", tmp + "/states"])
+...         result = run(args + ["-config", cfg, spec], stdout=PIPE, stderr=STDOUT,
+...                      text=True, timeout=30)
+...         states = next(Path(tmp).glob("states*")).read_text() if not fault else ""
+...         return result, states.split("State ")
+>>> def test_positive():
+...     result, states = check_model()
+...     assert result.returncode == 0, result.stdout
+...     assert "No error has been found" in result.stdout
+...     return states
+>>> states = test_positive()
+>>> def test_launch_paths():
+...     for phase in ("Launched", "Replayed", "Retried", "Recovered", "Replaced"):
+...         for mode in ("ordinary", "scoped"):
+...             if phase == "Recovered" and mode == "ordinary":
+...                 continue
+...             assert any(f'phase = "{phase}"' in s and f'mode |-> "{mode}"' in s
+...                        for s in states), (phase, mode)
+>>> test_launch_paths()
+>>> def test_fault_traces():
+...     for fault, invariant in [("AdmitStandard", "FloorRespected"),
+...                              ("ReplayChanged", "BindingStable"),
+...                              ("RetryLower", "NoDowngrade"),
+...                              ("RecoverWeaker", "NoDowngrade"),
+...                              ("ReplaceStandard", "NoDowngrade")]:
+...         result, _ = check_model(fault)
+...         assert result.returncode != 0, fault
+...         assert f"Invariant {invariant} is violated" in result.stdout, result.stdout
+...         assert "State 2:" in result.stdout, fault
+>>> test_fault_traces()
+>>> def test_artifacts_and_limits():
+...     assert {p for p in spec.parent.glob("RigourFloor*")} == {spec, config}
+...     assert not (spec.parent / "check").exists()
+...     assert not any(p.is_dir() for p in spec.parent.iterdir())
+...     assert all(p.with_suffix(".tla").is_file() for p in spec.parent.glob("*.cfg"))
+...     result = run(["python3", "-B", "scripts/check_v2_limits.py"], stdout=PIPE)
+...     assert result.returncode == 0, result.stdout
+>>> test_artifacts_and_limits()
