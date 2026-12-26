@@ -328,6 +328,7 @@ async fn reconcile(
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn appended_formal_proof_supersedes_wrong_target() -> Result<(), Box<dyn std::error::Error>> {
     use swarm_core::{
