@@ -9,8 +9,7 @@ use std::time::Duration;
 use axum::http::{Method, header::AUTHORIZATION};
 use serde_json::{Value, json};
 use swarm_app::{
-    AppService, HubHttpClient, HubMcpTarget, LaunchRunRequest, bind_loopback, build_router,
-    serve_loopback,
+    AppService, HubHttpClient, HubMcpTarget, bind_loopback, build_router, serve_loopback,
 };
 use swarm_checks::{FormalCheck, FormalToolchain, ProjectCheckRegistry};
 use swarm_core::{
@@ -33,9 +32,11 @@ use crate::execution::stream;
 const ISSUE: &str = "71a29442-b59a-4508-99cf-0865702f6301";
 const FM: Option<&str> = Some("formal");
 const ST: Option<&str> = Some("standard");
+const F: Rigour = Rigour::Formal;
+const S: Rigour = Rigour::Standard;
 const A1: Option<(&str, &str)> = Some(("apr-1", "rev-1"));
 const RB1: Option<(&str, &str)> = Some(("apr-rebuild-1", "rev-1"));
-const ALL: u8 = 7; // bit 0: tlc, bit 1: two families, bit 2: spec_test_command
+const ALL: u8 = 7; // bit 0: tlc, bit 1: two families, bit 2: spec_cmd, bit 3: base formal/check
 const TEST_CMD: &str = "n=0; for f in tests/*.sh; do [ -f \"$f\" ] && n=$((n+1)); done; \
 echo \"1..$n\"; i=0; rc=0; for f in tests/*.sh; do [ -f \"$f\" ] || continue; i=$((i+1)); \
 if sh \"$f\" >/dev/null 2>&1; then echo \"ok $i\"; else echo \"not ok $i\"; rc=1; fi; done; exit $rc";
@@ -66,30 +67,27 @@ struct Env {
 fn respond(req: &TurnRequest, ws: &Path) -> Result<String, DriverError> {
     let sc = r#"[{"scenario":"s1","test":"test_t1_s1"},{"scenario":"s2","test":"test_t1_s2"},{"scenario":"s3","test":"test_t1_s3"}]"#;
     let spec = "check() { grep -q done-t1 src/t1.txt; }\ntest_t1_s1() { check; }\ntest_t1_s2() { check; }\ntest_t1_s3() { check; }\ntest_t1_s1\n";
-    let files: Vec<String> = req
-        .prompt
-        .split_once("### Hand-written files to review")
-        .into_iter()
-        .flat_map(|(_, r)| {
-            r.lines()
-                .skip(1)
-                .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
-        })
-        .filter_map(|l| Some(l.strip_prefix("- `")?.split_once('`')?.0.to_owned()))
-        .collect();
+    let mut files = Vec::new();
+    if let Some((_, rest)) = req.prompt.split_once("### Hand-written files to review") {
+        for line in rest
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
+        {
+            if let Some(p) = line.strip_prefix("- `").and_then(|s| s.split_once('`')) {
+                files.push(p.0.to_owned());
+            }
+        }
+    }
     let rf = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
+    let io = |e: Box<dyn std::error::Error + Send + Sync>| DriverError::Protocol(e.to_string());
     Ok(match (req.role, req.lens) {
         (RoleId::Coordinator, _) if req.prompt.contains("tool `submit_spec_brief`") => r#"{"requirements":[{"id":"R1","summary":"Deliver","source":"goal"}],"invariants":[{"id":"I1","rule":"Preserve floor","source":"goal"}],"existing_patterns":[],"non_goals":[]}"#.into(),
         (RoleId::Coordinator, _) => r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*","tests/t1.sh"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#.into(),
-        (RoleId::SpecAuthor, _) => {
-            write(ws, "tests/t1.sh", spec).map_err(|e| DriverError::Protocol(e.to_string()))?;
-            format!(r#"{{"test_paths":["tests/t1.sh"],"scenario_tests":{sc}}}"#)
-        }
+        (RoleId::SpecAuthor, _) => { write(ws, "tests/t1.sh", spec).map_err(io)?; format!(r#"{{"test_paths":["tests/t1.sh"],"scenario_tests":{sc}}}"#) }
         (RoleId::Builder, _) => {
-            write(ws, "src/t1.txt", "done-t1\n").map_err(|e| DriverError::Protocol(e.to_string()))?;
-            if !ws.join("tests/t1.sh").exists() {
-                write(ws, "tests/t1.sh", spec).map_err(|e| DriverError::Protocol(e.to_string()))?;
-            }
+            write(ws, "src/t1.txt", "done-t1\n").map_err(io)?;
+            if !ws.join("tests/t1.sh").exists() { write(ws, "tests/t1.sh", spec).map_err(io)?; }
             format!(r#"{{"summary":"built","scenario_tests":{sc}}}"#)
         }
         (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#.into(),
@@ -144,32 +142,28 @@ async fn rpc(t: &HubMcpTarget, tok: &str, name: &str, args: Value) -> Res<Value>
     stream(t, name, args, &format!("SwarmDispatcher {tok}")).await
 }
 
-fn check_snap(s: &RunSnapshot, r: Rigour, apr: Option<&str>) {
-    assert_eq!((s.rigour, s.minimum_rigour), (r, Some(r)));
-    assert_eq!(s.approval_ref.as_ref().map(ApprovalRef::as_str), apr);
-}
-
 impl Env {
     async fn open(rig: Option<&str>, models: &[&str], flags: u8, quota: bool) -> Res<Self> {
         let tmp = tempfile::tempdir()?;
         let (repo, home) = (tmp.path().join("repo"), tmp.path().join("hub"));
-        let toml = format!(
-            "[project]\njigs=[\"sh\"]\n{}",
-            rig.map_or(String::new(), |r| format!("rigour=\"{r}\"\n"))
-        );
-        for (p, b) in [
-            (".swarm.toml", toml.as_str()),
-            (".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n"),
-            ("src/base.txt", "base\n"),
-        ] {
-            write(&repo, p, b)?;
+        let r = rig.map_or(String::new(), |v| format!("rigour=\"{v}\"\n"));
+        write(
+            &repo,
+            ".swarm.toml",
+            &format!("[project]\njigs=[\"sh\"]\n{r}"),
+        )?;
+        write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+        write(&repo, "src/base.txt", "base\n")?;
+        if flags & 8 != 0 {
+            std::fs::create_dir_all(repo.join(".swarm/formal"))?;
+            executable(&repo.join(".swarm/formal/check"), "#!/bin/sh\nexit 0\n")?;
         }
         for n in models {
-            let (p, b) = (
-                format!(".swarm/formal/{n}.tla"),
-                format!("---- MODULE {n} ----\n====\n"),
-            );
-            write(&repo, &p, &b)?;
+            write(
+                &repo,
+                &format!(".swarm/formal/{n}.tla"),
+                &format!("---- MODULE {n} ----\n====\n"),
+            )?;
             write(&repo, &format!(".swarm/formal/{n}.cfg"), "INIT Init\n")?;
         }
         for c in "init -q -b main;config user.name O;config user.email o@e.org;config commit.gpgsign false;config core.autocrlf false;config core.eol lf;add -A;commit -q -m base".split(';') {
@@ -179,22 +173,19 @@ impl Env {
         let cfg = if flags & 2 != 0 { TWO_FAM } else { ONE_FAM };
         write(&home, "owner-config.toml", cfg)?;
         if flags & 1 != 0 {
-            let log = home.join("tlc.log").display().to_string();
-            let sh = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexit 0\n");
-            executable(&home.join("fake-tlc"), &sh)?;
+            let body = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                home.join("tlc.log").display()
+            );
+            executable(&home.join("fake-tlc"), &body)?;
         }
         let drv = driver(quota);
         let svc = Self::open_svc(&home, flags, Arc::clone(&drv)).await?;
-        let repo_id = svc
-            .engine()
-            .register_repo(&repo, None)
-            .await?
-            .id
-            .to_string();
+        let reg = svc.engine().register_repo(&repo, None).await?;
         Ok(Self {
             tmp,
             home,
-            repo_id,
+            repo_id: reg.id.to_string(),
             base_sha,
             mode: (flags, quota),
             driver: drv,
@@ -212,11 +203,10 @@ impl Env {
         opts.spec_test_command = (f & 4 != 0).then_some(sh);
         let mut ch = ProjectCheckRegistry::new();
         let tlc = (f & 1 != 0).then(|| home.join("fake-tlc"));
-        let tc = FormalToolchain {
+        ch.register(Arc::new(FormalCheck::with_toolchain(FormalToolchain {
             tlc,
             ..FormalToolchain::default()
-        };
-        ch.register(Arc::new(FormalCheck::with_toolchain(tc)))?;
+        })))?;
         let gh = Arc::new(MockGithubClient::new());
         Ok(Arc::new(AppService::open(opts, drv, ch, gh).await?))
     }
@@ -329,49 +319,47 @@ impl Env {
         Ok(())
     }
     async fn admit(&self, p: Prof, args: Value) -> Res<RunId> {
-        Ok(RunId::parse(
-            self.scoped(p, "admit_run_v1", args).await?["run_id"]
-                .as_str()
-                .ok_or("id")?,
-        )?)
+        let out = self.scoped(p, "admit_run_v1", args).await?;
+        Ok(RunId::parse(out["run_id"].as_str().ok_or("id")?)?)
     }
     async fn snap(&self, id: &RunId) -> Res<RunSnapshot> {
         Ok(self.svc.engine().snapshot(id).await?)
     }
-    fn ws_exists(&self) -> bool {
-        self.svc.engine().options().workspace_root.path().exists()
+    async fn check_snap(
+        &self,
+        id: &RunId,
+        min: Rigour,
+        act: Rigour,
+        apr: Option<&str>,
+    ) -> Res<RunSnapshot> {
+        let s = self.snap(id).await?;
+        assert_eq!((s.minimum_rigour, s.rigour), (Some(min), act));
+        assert_eq!(s.approval_ref.as_ref().map(ApprovalRef::as_str), apr);
+        Ok(s)
     }
     async fn runs(&self) -> Res<usize> {
         Ok(self.svc.engine().hub().list_runs(None).await?.len())
     }
+    async fn assert_clean(&self) -> Res<()> {
+        let ws = self.svc.engine().options().workspace_root.path();
+        assert!(!ws.exists() && self.runs().await? == 0);
+        Ok(())
+    }
     async fn claim(&self, id: &RunId) -> Res<Binding> {
-        let id = id.clone();
-        Ok(self
-            .svc
-            .engine()
-            .hub()
-            .execution_read(move |r| r.by_run(&id))
+        let (h, id) = (self.svc.engine().hub(), id.clone());
+        Ok(h.execution_read(move |r| r.by_run(&id))
             .await?
             .ok_or("claim")?
             .binding)
     }
     async fn wait_done(&self, id: &RunId) -> Res<()> {
-        assert_eq!(
-            wait_snapshot(&self.svc, id, |s| s.state.is_terminal())
-                .await?
-                .snapshot
-                .state,
-            RunState::Completed
-        );
+        let done = wait_snapshot(&self.svc, id, |s| s.state.is_terminal()).await?;
+        assert_eq!(done.snapshot.state, RunState::Completed);
         Ok(())
     }
     async fn mcp(&self, g: &str, r: &str) -> Result<Value, String> {
-        mcp_call(
-            &self.local(),
-            "launch_run",
-            json!({"repo_id":self.repo_id,"goal":g,"rigour":r}),
-        )
-        .await
+        let args = json!({"repo_id":self.repo_id,"goal":g,"rigour":r});
+        mcp_call(&self.local(), "launch_run", args).await
     }
 
     async fn check_rcpt(
@@ -382,17 +370,13 @@ impl Env {
         r: Rigour,
         apr: &str,
     ) -> Res<Receipt> {
-        let v: ExecutionSnapshotReply =
-            serde_json::from_value(rpc(t, tok, "execution_snapshot_v1", ctx.take()).await?)?;
-        let rcpt = v.receipt.ok_or("missing receipt")?;
-        assert_eq!(
-            (rcpt.minimum_rigour, rcpt.actual_rigour),
-            (Some(r), Some(r))
-        );
-        assert_eq!(
-            rcpt.approval_ref.as_ref().map(Identifier::as_str),
-            Some(apr)
-        );
+        let raw = rpc(t, tok, "execution_snapshot_v1", ctx.take()).await?;
+        let view: ExecutionSnapshotReply = serde_json::from_value(raw)?;
+        let rcpt = view.receipt.ok_or("missing receipt")?;
+        let got = (rcpt.minimum_rigour, rcpt.actual_rigour);
+        assert_eq!(got, (Some(r), Some(r)));
+        let got_apr = rcpt.approval_ref.as_ref().map(Identifier::as_str);
+        assert_eq!(got_apr, Some(apr));
         Ok(rcpt)
     }
 
@@ -409,12 +393,10 @@ impl Env {
         let raw = self
             .scoped(prof, "execution_snapshot_v1", ctx.clone())
             .await?;
-        let view: ExecutionSnapshotReply = serde_json::from_value(raw)?;
-        let pend = view.decisions.first().ok_or("pending")?.clone();
-        ctx["request_id"] = json!(rid);
-        ctx["decision_id"] = json!(pend.decision_id);
-        ctx["revision"] = json!(pend.revision);
-        ctx["action"] = json!(pend.action);
+        let mut view: ExecutionSnapshotReply = serde_json::from_value(raw)?;
+        let pend = view.decisions.remove(0);
+        (ctx["request_id"], ctx["decision_id"]) = (json!(rid), json!(pend.decision_id));
+        (ctx["revision"], ctx["action"]) = (json!(pend.revision), json!(pend.action));
         Ok((ctx, pend.decision_id))
     }
 
@@ -429,16 +411,19 @@ impl Env {
             .header("x-swarm-actor", "agent")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))?;
-        let router = build_router(Arc::clone(&self.svc));
-        Ok(router.oneshot(req).await?.status())
+        let res = build_router(Arc::clone(&self.svc)).oneshot(req).await?;
+        Ok(res.status())
     }
 
     async fn cancel_release(&self, id: &RunId) -> Res<()> {
         let h = self.svc.engine().hub();
         self.svc.engine().cancel_run(id, Actor::Owner).await?;
-        let now = || chrono::Utc::now().timestamp_millis();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !h.execution_leases(id, now()).await?.is_empty() {
+            while !h
+                .execution_leases(id, chrono::Utc::now().timestamp_millis())
+                .await?
+                .is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Ok::<_, swarm_store::StoreError>(())
@@ -453,11 +438,6 @@ async fn q03_r1_formal_engineer_and_replay() -> Res<()> {
     let (proof, alt) = (tla("RigourFloor"), tla("Unrelated"));
     let aprs = json!({"apr-rebuild-1": e.apr("apr-rebuild-1", "rev-1", "formal", Some(&proof)), "apr-rebuild-2": e.apr("apr-rebuild-2", "rev-2", "formal", Some(&alt))});
     e.cfg(ENG, &pol(ST, true, 2), &aprs, 1)?;
-    write(
-        &e.tmp.path().join("repo"),
-        ".swarm.toml",
-        "[project]\njigs=[\"sh\"]\nrigour=\"tweak\"\n",
-    )?;
     for (r, a) in [(Some("fast"), None), (ST, RB1), (None, RB1)] {
         e.deny(ENG, e.req(ENG, "b0", r, a)).await?;
     }
@@ -466,36 +446,33 @@ async fn q03_r1_formal_engineer_and_replay() -> Res<()> {
         let b = json!({"repo_id": e.repo_id, "goal": "bypass", "rigour": rig});
         assert!(e.http_agent(&b).await?.is_client_error());
     }
-    assert!(!e.ws_exists() && e.runs().await? == 0);
+    e.assert_clean().await?;
 
     let lis = bind_loopback(0).await?;
     let url = format!("http://{}", lis.local_addr()?);
     let srv = tokio::spawn(serve_loopback(Arc::clone(&e.svc), lis));
-    let cli = HubHttpClient::connect_scoped(&url, &e.home)
-        .await?
-        .ok_or("hub")?;
-    let h = HubMcpTarget::Http(cli);
+    let cli = HubHttpClient::connect_scoped(&url, &e.home).await?;
+    let h = HubMcpTarget::Http(cli.ok_or("hub")?);
     let ok = e.req(ENG, "b1", FM, RB1);
     let first = rpc(&h, ENG[2], "admit_run_v1", ok.clone()).await?;
     let id = RunId::parse(first["run_id"].as_str().ok_or("id")?)?;
-    assert_eq!(
-        rpc(&h, ENG[2], "admit_run_v1", ok).await?["run_id"],
-        first["run_id"]
-    );
-    for (r, a) in [
+    let replay = rpc(&h, ENG[2], "admit_run_v1", ok).await?;
+    assert_eq!(replay["run_id"], first["run_id"]);
+    let bads = [
         (ST, RB1),
         (FM, Some(("apr-rebuild-2", "rev-2"))),
         (FM, Some(("apr-rebuild-1", "rev-2"))),
-    ] {
-        let bad = e.req(ENG, "b1", r, a);
-        assert!(rpc(&h, ENG[2], "admit_run_v1", bad).await?.is_null());
+    ];
+    for (r, a) in bads {
+        let out = rpc(&h, ENG[2], "admit_run_v1", e.req(ENG, "b1", r, a)).await?;
+        assert!(out.is_null());
     }
     assert_eq!(e.runs().await?, 1);
     e.wait_done(&id).await?;
 
     let exp = BoundRigourMetadata {
-        minimum_rigour: Rigour::Formal,
-        actual_rigour: Rigour::Formal,
+        minimum_rigour: F,
+        actual_rigour: F,
         approval_ref: Some(ApprovalRef::try_from("apr-rebuild-1".to_owned())?),
         design_revision: Some("rev-1".to_owned()),
         formal_proof: Some(proof),
@@ -504,9 +481,7 @@ async fn q03_r1_formal_engineer_and_replay() -> Res<()> {
     assert_eq!(e.claim(&id).await?.rigour_binding()?, Some(exp));
     let mut sc = e.ctx(ENG, "b1", 1);
     sc["run_id"] = json!(id);
-    let r = e
-        .check_rcpt(&h, ENG[2], sc, Rigour::Formal, "apr-rebuild-1")
-        .await?;
+    let r = e.check_rcpt(&h, ENG[2], sc, F, "apr-rebuild-1").await?;
     assert!(r.approved);
     for n in ["full_check", "spec_tests", "project.formal"] {
         assert!(r.checks.iter().any(|c| c.name == n && c.status == "passed"));
@@ -520,65 +495,56 @@ async fn q03_r1_formal_engineer_and_replay() -> Res<()> {
 
 async fn q03_r1_standard_coach_and_owner_controls() -> Res<()> {
     let e = Env::open(ST, &[], 6, false).await?;
+    // Pinned base .swarm.toml floor (Standard) is sole floor: untrusted worktree edit must fail.
+    e.cfg(COACH, &pol(None, false, 2), &json!({}), 2)?;
+    let toml = "[project]\njigs=[\"sh\"]\nrigour=\"tweak\"\n";
+    write(&e.tmp.path().join("repo"), ".swarm.toml", toml)?;
+    let pin = e.req(COACH, "pin", Some("fast"), None);
+    e.deny(COACH, pin).await?;
+    assert!(e.mcp("pin", "fast").await.is_err());
+    let fast = json!({"repo_id": e.repo_id, "goal": "pin", "rigour": "fast"});
+    assert!(e.http_agent(&fast).await?.is_client_error());
+    e.assert_clean().await?;
+
     let mut p = pol(ST, true, 2);
-    let (mut ac, mut ag) = (
-        e.apr("apr-coach-1", "rev-c1", "standard", None),
-        e.apr("apr-global-std", "rev-g1", "standard", None),
-    );
+    let mut ac = e.apr("apr-coach-1", "rev-c1", "standard", None);
+    let mut ag = e.apr("apr-global-std", "rev-g1", "standard", None);
     ac["workspace_id"] = json!(COACH[0]);
     ag.as_object_mut().ok_or("obj")?.remove("workspace_id");
     let aprs = json!({"apr-coach-1": ac, "apr-global-std": ag});
     e.cfg(COACH, &p, &aprs, 2)?;
-    let id = e
-        .admit(
-            COACH,
-            e.req(COACH, "c1", ST, Some(("apr-coach-1", "rev-c1"))),
-        )
-        .await?;
+    let c1 = Some(("apr-coach-1", "rev-c1"));
+    let id = e.admit(COACH, e.req(COACH, "c1", ST, c1)).await?;
     e.wait_done(&id).await?;
     let b = e.claim(&id).await?.rigour_binding()?.ok_or("bound")?;
+    let bref = b.approval_ref.as_ref().map(ApprovalRef::as_str);
     assert_eq!(
-        (
-            b.minimum_rigour,
-            b.actual_rigour,
-            b.approval_ref.as_ref().map(ApprovalRef::as_str)
-        ),
-        (Rigour::Standard, Rigour::Standard, Some("apr-coach-1"))
+        (b.minimum_rigour, b.actual_rigour, bref),
+        (S, S, Some("apr-coach-1"))
     );
     let mut sc = e.ctx(COACH, "c1", 1);
     sc["run_id"] = json!(id);
     let _ = e
-        .check_rcpt(&e.local(), COACH[2], sc, Rigour::Standard, "apr-coach-1")
+        .check_rcpt(&e.local(), COACH[2], sc, S, "apr-coach-1")
         .await?;
 
     p["default_approval_ref"] = json!("apr-global-std");
     e.cfg(COACH, &p, &aprs, 2)?;
     assert!(e.mcp("d", "fast").await.is_err());
-    let ord_id = RunId::parse(
-        e.mcp("ship", "standard").await?["run_id"]
-            .as_str()
-            .ok_or("ord")?,
-    )?;
-    check_snap(
-        &e.snap(&ord_id).await?,
-        Rigour::Standard,
-        Some("apr-global-std"),
-    );
+    let ord = e.mcp("ship", "standard").await?;
+    let ord_id = RunId::parse(ord["run_id"].as_str().ok_or("ord")?)?;
+    e.check_snap(&ord_id, S, S, Some("apr-global-std")).await?;
     let smug =
         json!({"repo_id":e.repo_id,"goal":"g","rigour":"standard","cli_override_reason":"no"});
     assert!(mcp_call(&e.local(), "launch_run", smug).await.is_err());
-    let cli_req: LaunchRunRequest = serde_json::from_value(
-        json!({"repo_id":e.repo_id,"goal":"owner","rigour":"standard","max_cost_usd":25.0}),
-    )?;
+    let req = json!({"repo_id":e.repo_id,"goal":"owner","rigour":"standard","max_cost_usd":25.0});
     let cli = e
         .svc
-        .launch_run_with_cli_override(cli_req, "owner waiver".into())
+        .launch_run_with_cli_override(serde_json::from_value(req)?, "owner waiver".into())
         .await?;
     let cs = e.snap(&cli.run_id).await?;
-    assert_eq!(
-        (cs.cli_override_reason.as_deref(), cs.budget.max_cost_usd),
-        (Some("owner waiver"), Some(25.0))
-    );
+    let got = (cs.cli_override_reason.as_deref(), cs.budget.max_cost_usd);
+    assert_eq!(got, (Some("owner waiver"), Some(25.0)));
     e.svc.shutdown().await;
     Ok(())
 }
@@ -593,20 +559,16 @@ async fn q03_r1_formal_fail_closed_prerequisites() -> Res<()> {
         np.deny(ENG, np.req(ENG, apr, FM, Some((apr, "r1"))))
             .await?;
     }
-    assert!(!np.ws_exists() && np.runs().await? == 0);
+    np.assert_clean().await?;
     np.svc.shutdown().await;
 
     for flags in [6_u8, 3, 5] {
         let e = Env::open(None, &["RigourFloor"], flags, false).await?;
-        e.cfg(
-            ENG,
-            &p,
-            &json!({"apr-1": e.apr("apr-1", "r1", "formal", Some(&target))}),
-            1,
-        )?;
+        let aprs = json!({"apr-1": e.apr("apr-1", "r1", "formal", Some(&target))});
+        e.cfg(ENG, &p, &aprs, 1)?;
         e.deny(ENG, e.req(ENG, "fail", FM, Some(("apr-1", "r1"))))
             .await?;
-        assert!(!e.ws_exists() && e.runs().await? == 0);
+        e.assert_clean().await?;
         e.svc.shutdown().await;
     }
     Ok(())
@@ -621,11 +583,13 @@ async fn admission_enforces_floor_and_preserves_replay_binding() -> Res<()> {
 }
 
 async fn q03_r2_capacity_denial_and_lost_ack() -> Res<()> {
-    let (proof, p) = (tla("RigourFloor"), pol(ST, true, 1));
-    let e = Env::open(ST, &["RigourFloor"], ALL, true).await?;
-    let aprs = json!({"apr-1": e.apr("apr-1", "rev-1", "formal", Some(&proof))});
-    e.cfg(ENG, &p, &aprs, 0)?;
-    let fm = e.req(ENG, "cap", FM, A1);
+    // Isolate BindingStable / NoDowngrade from floor resolution: minimum_rigour is Standard
+    // (base .swarm/formal/check satisfies implicit Formal), so Standard passes floor resolution
+    // but must still be rejected as a conflicting replay/retry on a Formal claim.
+    let p = pol(ST, false, 1);
+    let e = Env::open(ST, &[], ALL | 8, true).await?;
+    e.cfg(ENG, &p, &json!({}), 0)?;
+    let fm = e.req(ENG, "cap", FM, None);
     e.deny(ENG, fm.clone()).await?;
     let key = serde_json::from_value::<AdmitRunRequest>(fm.clone())?.claim_key()?;
     let hub = e.svc.engine().hub();
@@ -633,32 +597,26 @@ async fn q03_r2_capacity_denial_and_lost_ack() -> Res<()> {
         .execution_read(move |r| r.by_key(&key))
         .await?
         .ok_or("claim")?;
+    let bound = rec.binding.rigour_binding()?.ok_or("bound")?;
     assert_eq!(rec.state.outcomes["admission:denied"], json!(true));
-    assert_eq!(
-        rec.binding.rigour_binding()?.map(|b| b.actual_rigour),
-        Some(Rigour::Formal)
-    );
+    assert_eq!((bound.minimum_rigour, bound.actual_rigour), (S, F));
     assert_eq!(e.runs().await?, 0);
 
-    e.cfg(ENG, &p, &aprs, 1)?;
-    e.deny(ENG, e.req(ENG, "cap", ST, A1)).await?;
+    e.cfg(ENG, &p, &json!({}), 1)?;
+    e.deny(ENG, e.req(ENG, "cap", ST, None)).await?;
     assert_eq!(e.runs().await?, 0);
-    let acc = e.scoped(ENG, "admit_run_v1", fm).await?;
-    assert_eq!(
-        (&acc["run_id"], acc["state"] != "held"),
-        (&json!(rec.binding.run_id), true)
-    );
-    check_snap(
-        &e.snap(&rec.binding.run_id).await?,
-        Rigour::Formal,
-        Some("apr-1"),
-    );
+    let acc = e.scoped(ENG, "admit_run_v1", fm.clone()).await?;
+    let got_acc = (&acc["run_id"], acc["state"] != "held");
+    assert_eq!(got_acc, (&json!(rec.binding.run_id), true));
+    let same = e.scoped(ENG, "admit_run_v1", fm).await?;
+    assert_eq!(same["run_id"], json!(rec.binding.run_id));
+    e.deny(ENG, e.req(ENG, "cap", ST, None)).await?;
+    e.check_snap(&rec.binding.run_id, S, F, None).await?;
     e.svc.shutdown().await;
 
-    let mut lost = Env::open(ST, &["RigourFloor"], ALL, true).await?;
-    let aprs = json!({"apr-1": lost.apr("apr-1", "rev-1", "formal", Some(&proof))});
-    lost.cfg(ENG, &p, &aprs, 1)?;
-    let req = lost.req(ENG, "lost", FM, A1);
+    let mut lost = Env::open(ST, &[], ALL | 8, true).await?;
+    lost.cfg(ENG, &p, &json!({}), 1)?;
+    let req = lost.req(ENG, "lost", FM, None);
     let key = serde_json::from_value::<AdmitRunRequest>(req.clone())?.claim_key()?;
     let reserved = {
         let mut fut = Box::pin(lost.scoped(ENG, "admit_run_v1", req.clone()));
@@ -683,8 +641,8 @@ async fn q03_r2_capacity_denial_and_lost_ack() -> Res<()> {
         (&rep["run_id"], rep["state"] != "held"),
         (&json!(reserved), true)
     );
-    lost.deny(ENG, lost.req(ENG, "lost", ST, A1)).await?;
-    check_snap(&lost.snap(&reserved).await?, Rigour::Formal, Some("apr-1"));
+    lost.deny(ENG, lost.req(ENG, "lost", ST, None)).await?;
+    lost.check_snap(&reserved, S, F, None).await?;
     lost.svc.shutdown().await;
     Ok(())
 }
@@ -717,21 +675,47 @@ async fn q03_r2_scoped_and_legacy_recovery() -> Res<()> {
     })
     .await?;
     assert_eq!(e.driver.requests().len(), before + 1);
-    let s = e.snap(&id).await?;
-    check_snap(&s, Rigour::Formal, Some("apr-1"));
-    assert_eq!(s.formal_proof, Some(proof));
+    assert_eq!(
+        e.check_snap(&id, F, F, Some("apr-1")).await?.formal_proof,
+        Some(proof)
+    );
     e.svc.shutdown().await;
 
-    let leg = Env::open(None, &[], 6, true).await?;
-    leg.cfg(COACH, &pol(None, false, 1), &json!({}), 1)?;
-    let leg_id = leg.admit(COACH, leg.req(COACH, "leg", None, None)).await?;
+    // True legacy Standard recovery: pre-claim a binding without policy.rigour_binding so the
+    // legacy branch preserves it, then verify recover_run_v1 succeeds with Standard floor.
+    let leg = Env::open(ST, &[], 6, true).await?;
+    let lp = pol(None, false, 1);
+    leg.cfg(COACH, &lp, &json!({}), 1)?;
+    let lreq = leg.req(COACH, "leg", None, None);
+    let parsed: AdmitRunRequest = serde_json::from_value(lreq.clone())?;
+    let inv: Value = serde_json::from_slice(&std::fs::read(leg.home.join("resources.json"))?)?;
+    let bundle = inv["repos"][leg.repo_id.as_str()].clone();
+    let leg_id = RunId::parse("run-legacy-std")?;
+    let mut b_pol = json!({"title":parsed.title,"goal":parsed.goal,"policy":lp,"resource":"scope"});
+    (b_pol["prerequisites"], b_pol["recovery"]) = (bundle.clone(), bundle["recovery"].clone());
+    let b = Binding {
+        claim_key: parsed.claim_key()?,
+        run_id: leg_id.clone(),
+        identity: serde_json::to_value(&parsed.context)?,
+        policy: b_pol,
+    };
+    let hub = leg.svc.engine().hub();
+    hub.claim_admission(b.clone()).await?;
+    hub.execution_write(move |w| {
+        w.update(&b, |s| {
+            s.outcomes.insert("admission:denied".into(), json!(true));
+            Ok(())
+        })
+    })
+    .await?;
+    assert_eq!(leg.admit(COACH, lreq).await?, leg_id);
+    let leg_bind = leg.claim(&leg_id).await?;
+    assert!(leg_bind.policy.get("rigour_binding").is_none());
     let lrid = "22345678-1234-4321-8123-123456789abc";
-    let (lrec, _) = leg.paused_rec(COACH, "leg", &leg_id, lrid).await?;
-    assert_eq!(
-        leg.scoped(COACH, "recover_run_v1", lrec).await?["run_id"],
-        json!(leg_id)
-    );
-    assert_eq!(leg.snap(&leg_id).await?.rigour, Rigour::Standard);
+    let (leg_rec, _) = leg.paused_rec(COACH, "leg", &leg_id, lrid).await?;
+    let lr = leg.scoped(COACH, "recover_run_v1", leg_rec).await?;
+    assert_eq!(lr["run_id"], json!(leg_id));
+    leg.check_snap(&leg_id, S, S, None).await?;
     leg.svc.shutdown().await;
     Ok(())
 }
@@ -779,8 +763,7 @@ async fn q03_r2_terminal_replacement() -> Res<()> {
     let b3 = e.claim(&pred3).await?;
     assert_eq!(b3.policy["predecessor_run_id"], json!(pred2));
     assert_eq!(b3.policy["inferred_predecessor"], json!(true));
-    let s3 = e.snap(&pred3).await?;
-    check_snap(&s3, Rigour::Formal, Some("apr-2"));
+    let s3 = e.check_snap(&pred3, F, F, Some("apr-2")).await?;
     assert_eq!(s3.formal_proof, Some(mb));
     e.svc.shutdown().await;
     Ok(())
