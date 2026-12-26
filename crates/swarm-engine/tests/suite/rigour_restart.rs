@@ -429,28 +429,24 @@ impl Rig {
 
     async fn wait_paused_card(&self, id: &RunId) -> Res<Pending> {
         tokio::time::timeout(TIMEOUT, async {
-            while {
+            loop {
                 let s = self.engine.snapshot(id).await?;
-                s.state != RunState::Paused || s.pending_card().is_none()
-            } {
+                if s.state == RunState::Paused && s.pending_card().is_some() {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
             Ok::<_, EngineError>(())
         })
         .await??;
         let binding = self.binding(id).await?;
+        let context = serde_json::from_value(binding.identity.clone())?;
         let snap_req = ExecutionSnapshotRequest {
-            context: serde_json::from_value(binding.identity.clone())?,
+            context,
             run_id: id.clone(),
         };
-        let pending = self
-            .engine
-            .execution_snapshot_v1(&snap_req)
-            .await?
-            .decisions
-            .into_iter()
-            .next()
-            .ok_or("missing card")?;
+        let snap = self.engine.execution_snapshot_v1(&snap_req).await?;
+        let pending = snap.decisions.into_iter().next().ok_or("missing card")?;
         self.engine.issue(&binding, pending.clone()).await?;
         Ok(pending)
     }
