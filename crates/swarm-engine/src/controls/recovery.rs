@@ -11,6 +11,7 @@ use crate::execution::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use swarm_core::rigour_contract::BoundRigourMetadata;
 use swarm_core::{gates::DecisionKind, scheduler::RunState};
 use swarm_store::execution::Binding;
 
@@ -20,7 +21,7 @@ pub(super) fn denied() -> EngineError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Bounds {
+pub(super) struct RecoveryPolicy {
     pub models: Vec<String>,
     pub owned_paths: Vec<String>,
     pub max_cost_usd: f64,
@@ -32,9 +33,30 @@ pub(super) struct Bounds {
     pub private_only: Vec<Action>,
 }
 
+pub(super) struct Bounds {
+    recovery: RecoveryPolicy,
+    rigour: BoundRigourMetadata,
+    legacy: bool,
+}
+
+impl std::ops::Deref for Bounds {
+    type Target = RecoveryPolicy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.recovery
+    }
+}
+
+impl std::ops::DerefMut for Bounds {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.recovery
+    }
+}
+
 pub(super) fn policy(b: &Binding, c: &C, action: Action) -> Result<Bounds, EngineError> {
+    let rigour = b.rigour_binding_or_legacy().map_err(|_err| denied())?;
     let mut raw = b.policy.clone();
-    let limits: Bounds = serde_json::from_value(
+    let limits: RecoveryPolicy = serde_json::from_value(
         raw.as_object_mut()
             .and_then(|o| o.remove("recovery"))
             .ok_or_else(denied)?,
@@ -53,7 +75,11 @@ pub(super) fn policy(b: &Binding, c: &C, action: Action) -> Result<Bounds, Engin
     {
         return Err(denied());
     }
-    Ok(limits)
+    Ok(Bounds {
+        recovery: limits,
+        rigour,
+        legacy: b.policy.get("rigour_binding").is_none(),
+    })
 }
 
 impl Bounds {
@@ -82,11 +108,13 @@ impl Bounds {
     }
 
     pub(super) fn within(&self, s: &RunSnapshot) -> bool {
-        s.budget.max_cost_usd.is_some_and(|cap| {
-            cap > 0.0
-                && cap <= self.max_cost_usd
-                && (0.0..cap).contains(&s.usage.cost_usd.unwrap_or_default())
-        }) && s.unreported_cost_turns == 0
+        crate::rigour_floor::check_snapshot(s, &self.rigour, self.legacy).is_ok()
+            && s.budget.max_cost_usd.is_some_and(|cap| {
+                cap > 0.0
+                    && cap <= self.max_cost_usd
+                    && (0.0..cap).contains(&s.usage.cost_usd.unwrap_or_default())
+            })
+            && s.unreported_cost_turns == 0
             && s.peak_member_turns < s.budget.max_turns_per_worker
             && s.tickets
                 .iter()
@@ -102,6 +130,8 @@ impl Bounds {
     ) -> Result<Value, EngineError> {
         let card = s.pending_card().ok_or_else(denied)?;
         if b.run_id != s.run_id
+            || b.rigour_binding_or_legacy().map_err(|_err| denied())? != self.rigour
+            || b.policy.get("rigour_binding").is_none() != self.legacy
             || b.identity["repo_id"] != json!(s.repo_id)
             || card.run_id != s.run_id
             || s.state != RunState::Paused
@@ -155,12 +185,17 @@ impl Bounds {
             .iter()
             .map(|r| (&r.step, &r.action))
             .collect::<Vec<_>>();
-        Ok(json!({
+        let mut guard = json!({
             "pending":p.identity(), "kind":card.kind, "tree":card.code_tree_oid,
             "gate":card.gate_id, "steps":steps, "owned_paths":scopes,
             "max_cost_usd":s.budget.max_cost_usd,
             "max_turns":s.budget.max_turns_per_worker, "models":s.models_override
-        }))
+        });
+        // Keep outstanding legacy decisions comparable to their stored guards.
+        if !self.legacy {
+            guard["rigour_binding"] = json!(self.rigour);
+        }
+        Ok(guard)
     }
 }
 
@@ -205,6 +240,7 @@ impl EngineManager {
         {
             return Err(denied());
         }
+        // Resume renews the reservation against live trusted floors and approvals.
         crate::runtime::fence::resume(&ctx).await?;
         let view = self.controls_view(&b.run_id).await?;
         let mut models = view
@@ -288,6 +324,7 @@ impl EngineManager {
         let prior = record.state.outcomes.get(r.request_id.as_str());
         if prior.is_some() {
             let snap = self.snapshot(&b.run_id).await?;
+            crate::rigour_floor::check_snapshot(&snap, &limits.rigour, limits.legacy)?;
             if snap
                 .pending_card()
                 .is_none_or(|card| card.id != r.decision_id)
