@@ -217,6 +217,66 @@ async fn formal_tlc_summary_matches_formal_proof_spec() -> TestResult {
 }
 
 #[tokio::test]
+async fn formal_unrelated_green_model_never_satisfies_approved_target() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(".swarm/formal/RigourFloor.tla", SPEC)?;
+    let missing_cfg_commit = repo.commit("target missing cfg")?;
+    let log = repo.scratch().join("tlc-unrelated.log");
+    let registry = with(FormalCheck::with_toolchain(FormalToolchain {
+        tlc: Some(fake_tlc(&repo, "tlc-unrelated", &log, 0)?),
+        ..FormalToolchain::default()
+    }));
+
+    let approved = FormalProofSpec::TlaPair {
+        tla_path: ".swarm/formal/RigourFloor.tla".to_owned(),
+        cfg_path: ".swarm/formal/RigourFloor.cfg".to_owned(),
+    };
+    let unrelated = FormalProofSpec::TlaPair {
+        tla_path: ".swarm/formal/Unrelated.tla".to_owned(),
+        cfg_path: ".swarm/formal/Unrelated.cfg".to_owned(),
+    };
+
+    // Without a matching .cfg for the approved target, formal fails closed without running TLC.
+    let mut ctx_missing = repo.ctx(&missing_cfg_commit, &missing_cfg_commit).await?;
+    ctx_missing.rigour = Rigour::Formal;
+    let missing_out = run(&registry, "formal", &ctx_missing).await?;
+    assert_eq!(
+        missing_out.status,
+        CheckStatus::Failed,
+        "{}",
+        missing_out.summary
+    );
+    assert!(!approved.matches_summary(&missing_out.summary));
+    assert_eq!(count(&log), 0);
+
+    // Adding an unrelated green .tla/.cfg pair records the unrelated pair and never satisfies the
+    // approved target's FormalProofSpec::matches_summary check.
+    repo.write(".swarm/formal/Unrelated.tla", SPEC)?;
+    repo.write(".swarm/formal/Unrelated.cfg", "INIT Init\nNEXT Next\n")?;
+    let unrelated_commit = repo.commit("unrelated green model")?;
+    let mut ctx_unrelated = repo.ctx(&missing_cfg_commit, &unrelated_commit).await?;
+    ctx_unrelated.rigour = Rigour::Formal;
+    let unrelated_out = run(&registry, "formal", &ctx_unrelated).await?;
+    assert_eq!(
+        unrelated_out.status,
+        CheckStatus::Passed,
+        "{}",
+        unrelated_out.summary
+    );
+    assert!(
+        unrelated.matches_summary(&unrelated_out.summary),
+        "expected summary naming exact verified pair {unrelated:?}, got: {}",
+        unrelated_out.summary
+    );
+    assert!(
+        !approved.matches_summary(&unrelated_out.summary),
+        "unrelated green model must never satisfy approved target: {}",
+        unrelated_out.summary
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn formal_base_script_execution_and_summary_match_formal_proof_spec() -> TestResult {
     let repo = Repo::new()?;
     let counter = repo.scratch().join("formal-base-script.count");
