@@ -676,7 +676,8 @@ async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation(
     fs::write(rig.inv_path(), &valid)?;
     rig.resume(&id).await?;
     rig.driver.wait_started(1).await?;
-    assert!(rig.owner(&id).await?.ok_or("rotated lease")?.fence > prior.fence);
+    let next = rig.owner(&id).await?.ok_or("rotated lease")?;
+    crate::assert_fence_rotated(prior.fence, next.fence);
     let snap = rig.engine.snapshot(&id).await?;
     assert_eq!(
         (snap.rigour, snap.minimum_rigour),
@@ -711,7 +712,8 @@ async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation(
     fs::write(rec.inv_path(), valid_rec)?;
     assert_eq!(rec.recover(&recover).await?.run_id, rid);
     rec.driver.wait_started(1).await?;
-    assert!(rec.owner(&rid).await?.ok_or("rotated")?.fence > prior_rec.fence);
+    let next_rec = rec.owner(&rid).await?.ok_or("rotated")?;
+    crate::assert_fence_rotated(prior_rec.fence, next_rec.fence);
     assert_eq!(rec.engine.snapshot(&rid).await?.rigour, Rigour::Formal);
     rec.engine.shutdown().await;
     Ok(())
@@ -774,7 +776,8 @@ async fn legacy_standard_parked_restart_preserves_cleanup_and_restored_recovery(
     fs::write(rig.inv_path(), saved)?;
     rig.resume(&id2).await?;
     rig.driver.wait_started(1).await?;
-    assert!(rig.owner(&id2).await?.ok_or("legacy rotated")?.fence > prior.fence);
+    let next = rig.owner(&id2).await?.ok_or("legacy rotated")?;
+    crate::assert_fence_rotated(prior.fence, next.fence);
     assert_eq!(rig.engine.snapshot(&id2).await?.rigour, Rigour::Standard);
     rig.engine.shutdown().await;
     Ok(())

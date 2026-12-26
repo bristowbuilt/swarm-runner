@@ -38,3 +38,11 @@ mod swarms;
 mod tweak_mcp;
 mod wiring_check;
 mod worktree_cleanup;
+
+/// Verifies monotonic scoped reservation fence rotation after live inventory revalidation.
+pub(crate) fn assert_fence_rotated(prior_fence: u64, next_fence: u64) {
+    assert!(
+        next_fence > prior_fence,
+        "expected rotated lease fence > {prior_fence}, got {next_fence}"
+    );
+}
