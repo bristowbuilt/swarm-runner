@@ -109,8 +109,8 @@ BindingStable ==
     IF phase = "Replaced"
     THEN binding = [original EXCEPT !.claim_id = 2]
     ELSE binding = original
-=========================================================================
 
+(*
 Run from the repository root with python3 -B -m doctest .swarm/formal/RigourFloor.tla
 
 >>> from pathlib import Path
@@ -164,3 +164,6 @@ Run from the repository root with python3 -B -m doctest .swarm/formal/RigourFloo
 ...     result = run(["python3", "-B", "scripts/check_v2_limits.py"], stdout=PIPE)
 ...     assert result.returncode == 0, result.stdout
 >>> test_artifacts_and_limits()
+
+*)
+=========================================================================
