@@ -11,6 +11,7 @@ use swarm_engine::execution::{
     ExecutionSnapshotRequest, ExecutionState, Policy, RecoverRunRequest, RelayDecisionRequest,
     Tool,
 };
+use swarm_engine::rigour_floor::{ScopedFloorRequest, resolve_scoped_floor};
 mod guard;
 
 type Grant = (AuthenticatedScope, Policy);
@@ -112,6 +113,23 @@ impl AppService {
                 if bundle["policy"] != json!(policy) {
                     return Err(denied());
                 }
+                let repo = self.repo(&scope.repo_id).await?;
+                let approval_ref = r.approval_ref.clone().map(TryInto::try_into).transpose()?;
+                // Check before dispatch. Admission revalidates and binds the selected
+                // metadata separately from the unchanged prerequisite bundle.
+                resolve_scoped_floor(ScopedFloorRequest {
+                    hub_home: &e.options().hub_home,
+                    repo_path: std::path::Path::new(&repo.path),
+                    context: &r.context,
+                    policy: &policy,
+                    requested: r.rigour.unwrap_or_default(),
+                    approval_ref: approval_ref.as_ref(),
+                    design_revision: r
+                        .design_revision
+                        .as_ref()
+                        .map(swarm_engine::execution::Identifier::as_str),
+                })
+                .await?;
                 let engine = Arc::clone(e);
                 let context = r.context.clone();
                 let bundle = bundle.clone();
@@ -222,6 +240,9 @@ fn schema(name: &str) -> Value {
         }
     }
     if name == AdmitRunRequest::NAME {
+        fields["rigour"] = json!({"type":"string","enum":["tweak","fast","standard","formal"]});
+        fields["approval_ref"] = json!({"type":"string"});
+        fields["design_revision"] = json!({"type":"string"});
         fields["predecessor_run_id"] = json!({"type":"string"});
         fields["issue_requirements"] = json!({"type":"object","propertyNames":{"format":"uuid"},"additionalProperties":{"type":"array","items":{"type":"string"}}});
     }
