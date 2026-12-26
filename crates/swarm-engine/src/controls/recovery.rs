@@ -27,6 +27,9 @@ pub(super) struct RecoveryPolicy {
     pub owned_paths: Vec<String>,
     pub max_cost_usd: f64,
     pub reassign_to: Option<String>,
+    /// Owner-only permission to replace an unavailable blind judge once.
+    #[serde(default)]
+    pub auto_rotate_reviewers: bool,
     pub direct_principal: String,
     pub private_inbound: String,
     pub private_outbound: String,

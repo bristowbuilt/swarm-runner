@@ -342,8 +342,65 @@ mod ledger;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod rotation_tests;
 
 impl crate::context::RunCtx {
+    /// Keep scoped recovery behind the owner policy. A successful family
+    /// change makes `judge_turn` discard the partial review and start over.
+    pub(crate) async fn rotate_scoped_judge(
+        &self,
+        spec: &crate::supervisor::TurnSpec,
+        record: &swarm_core::types::MemberRecord,
+        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
+    ) -> bool {
+        use swarm_core::types::VerifierLens;
+        use swarm_drivers::recovery::{FailureClass, classify_turn_failure};
+        if !self.config.auto_failover
+            || !spec.blinded
+            || spec.lens != Some(VerifierLens::BlindJudge)
+            || classify_turn_failure(result) != Some(FailureClass::QuotaExhausted)
+        {
+            return false;
+        }
+        let snap = self.snap();
+        let Some(round) = &snap.council else {
+            return false;
+        };
+        let pool = crate::model_router::configured_models(&self.config, &self.available)
+            .into_iter()
+            .filter(|m| self.available.contains(&m.driver))
+            .collect::<Vec<_>>();
+        let Some(failed) = pool
+            .iter()
+            .find(|m| m.provider == record.provider && m.model == record.model)
+        else {
+            return false;
+        };
+        let excluded = self.verifier_exclusions(std::slice::from_ref(failed));
+        if !pool.iter().any(|m| {
+            !round.expected_judges.iter().any(|(_, f)| *f == m.family)
+                && !excluded.iter().any(|prior| prior.same_model(m))
+        }) {
+            return false;
+        }
+        let models = pool
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.model))
+            .collect::<Vec<_>>();
+        if !ledger::permit_rotation(&self.shared.hub, &snap, &models)
+            .await
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if !self.rotate_exhausted_judge(spec, &excluded).await {
+            return false;
+        }
+        crate::context::lock(&self.quota_exhausted_models).push(failed.clone());
+        true
+    }
+
     /// Gate the supervisor's existing retry loop after charging the attempt.
     pub(crate) async fn stop_execution_failure(
         &self,

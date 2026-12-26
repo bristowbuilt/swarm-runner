@@ -21,7 +21,7 @@ use swarm_drivers::recovery::FailureClass;
 use swarm_store::{HubStore, RunStore, execution::Binding};
 type Res<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn fixture(action: Action) -> Res<(Binding, RecoverRunRequest, RunSnapshot)> {
+pub(super) fn fixture(action: Action) -> Res<(Binding, RecoverRunRequest, RunSnapshot)> {
     let r: RecoverRunRequest = serde_json::from_value(json!({
         "workspace_id":"ws","repo_id":"repo","issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301",
         "brief_revision":"rev","base_sha":"a".repeat(40),"attempt":1,"correlation_id":"corr","policy_version":"v1",
@@ -129,7 +129,7 @@ fn fixture(action: Action) -> Res<(Binding, RecoverRunRequest, RunSnapshot)> {
     Ok((b, r, s))
 }
 
-async fn claim(hub: &HubStore, b: &Binding) -> Res {
+pub(super) async fn claim(hub: &HubStore, b: &Binding) -> Res {
     let b = b.clone();
     hub.execution_write(move |w| w.claim(&b, &swarm_store::execution::ExecutionState::default()))
         .await?;
@@ -714,7 +714,7 @@ async fn verify_live_recovery(formal: bool) -> Res {
 
 #[tokio::test]
 async fn formal_recovery_enforces_bound_rigour_and_preserves_replay_and_fences() -> Res {
-    verify_live_recovery(true).await?;
+    Box::pin(verify_live_recovery(true)).await?;
     let (b, r, s) = formal_fixture("apr-1")?;
     let (b2, r2, s2) = formal_fixture("apr-2")?;
     let (sb, sr, ss) = fixture(Action::Retry)?;
@@ -776,7 +776,7 @@ async fn formal_recovery_enforces_bound_rigour_and_preserves_replay_and_fences()
 
 #[tokio::test]
 async fn legacy_standard_scoped_binding_recovers_as_standard_and_rejects_downgrade() -> Res {
-    verify_live_recovery(false).await?;
+    Box::pin(verify_live_recovery(false)).await?;
     let (b, r, s) = fixture(Action::Retry)?;
     let limits = recovery::policy(&b, &r.context, Action::Retry)?;
     let op = Operation::new(&r, None, "service");

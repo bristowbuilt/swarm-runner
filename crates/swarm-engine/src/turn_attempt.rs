@@ -304,6 +304,9 @@ impl RunCtx {
         let acted_on = verdict.await.unwrap_or(false);
         let step = format!("turn-{row_id}");
         if acted_on && broken && self.stop_execution_failure(record, result).await {
+            if self.rotate_scoped_judge(spec, record, result).await {
+                return Ok(None);
+            }
             self.report_turn_failure(spec, record, step, result);
             return Ok(None);
         }
