@@ -187,3 +187,75 @@ async fn unique_claim_isolated_decisions_and_fences() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn run_db_upgrades_additively_from_v15_and_v16_to_v17() -> TestResult {
+    use swarm_core::scheduler::RunSnapshot;
+
+    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    let baseline = crate::common::populated_snapshot()?;
+
+    // Additive v16 -> v17 upgrade.
+    let (_d16, path16, store16) = run_store().await?;
+    store16.save_snapshot(&baseline).await?;
+    drop(store16);
+    raw(&path16)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         PRAGMA user_version = 16;",
+    )?;
+    let upgraded16 = RunStore::open(&path16).await?;
+    assert_eq!(user_version(&path16)?, 17);
+    assert_eq!(upgraded16.load_snapshot().await?.as_ref(), Some(&baseline));
+
+    let mut raw_ext = serde_json::to_value(&baseline)?;
+    raw_ext["minimum_rigour"] = json!("formal");
+    raw_ext["approval_ref"] = json!("apr-v16-upgrade");
+    raw_ext["formal_proof"] = json!({
+        "kind": "tla_pair",
+        "tla_path": ".swarm/formal/RigourFloor.tla",
+        "cfg_path": ".swarm/formal/RigourFloor.cfg"
+    });
+    let ext_snap: RunSnapshot = serde_json::from_value(raw_ext)?;
+    upgraded16.save_snapshot(&ext_snap).await?;
+    drop(upgraded16);
+    assert_eq!(
+        RunStore::open(&path16).await?.load_snapshot().await?,
+        Some(ext_snap.clone())
+    );
+
+    // Additive v15 -> v17 upgrade preserves v15 data and adds both v16 and v17 columns.
+    let (_d15, path15, store15) = run_store().await?;
+    store15.save_snapshot(&baseline).await?;
+    drop(store15);
+    raw(&path15)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
+         ALTER TABLE council_rounds DROP COLUMN scope_disposition;
+         ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         PRAGMA user_version = 15;",
+    )?;
+    let upgraded15 = RunStore::open(&path15).await?;
+    assert_eq!(user_version(&path15)?, 17);
+    assert_eq!(upgraded15.load_snapshot().await?.as_ref(), Some(&baseline));
+    upgraded15.save_snapshot(&ext_snap).await?;
+    drop(upgraded15);
+    assert_eq!(
+        RunStore::open(&path15).await?.load_snapshot().await?,
+        Some(ext_snap)
+    );
+
+    // Pre-v15 run databases remain rejected.
+    let (_d14, path14) = temp_db("v14-run.db")?;
+    std::fs::create_dir_all(path14.parent().ok_or("no parent")?)?;
+    raw(&path14)?.pragma_update(None, "user_version", 14)?;
+    let err = RunStore::open(&path14)
+        .await
+        .err()
+        .ok_or("expected v14 rejection")?;
+    assert!(matches!(err, StoreError::MigrationFailed(_)), "{err:?}");
+    assert_eq!(user_version(&path14)?, 14);
+    Ok(())
+}

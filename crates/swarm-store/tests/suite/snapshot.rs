@@ -96,7 +96,7 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
 #[tokio::test]
 async fn schema_v16_persists_spec_brief_models_override_ticket_and_scoped_council_fields()
 -> TestResult {
-    assert_eq!(RUN_SCHEMA_VERSION, 16);
+    assert_eq!(RUN_SCHEMA_VERSION, 17);
     let (_dir, path, store) = run_store().await?;
     let snap = populated_snapshot()?;
     assert!(snap.models_override.is_some());
@@ -328,7 +328,7 @@ async fn duplicate_and_historical_false_positive_round_trip() -> TestResult {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows, ["false_positive", "duplicate"]);
-    assert_eq!(RUN_SCHEMA_VERSION, 16);
+    assert_eq!(RUN_SCHEMA_VERSION, 17);
     let reopened = RunStore::open(&path).await?;
     assert_eq!(reopened.load_snapshot().await?, Some(snap));
     assert_eq!(reopened.list_council_rounds().await?, [round]);
@@ -347,6 +347,9 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
     crate::common::raw(&path)?.execute_batch(
         "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
          ALTER TABLE council_rounds DROP COLUMN scope_disposition;
+         ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
          PRAGMA user_version=15;",
     )?;
     let store = RunStore::open(&path).await?;
@@ -378,5 +381,170 @@ async fn scope_and_defect_lineage_survive_reopen() -> TestResult {
     let reopened = RunStore::open(&path).await?;
     assert_eq!(reopened.load_snapshot().await?, Some(snap));
     assert_eq!(reopened.list_council_rounds().await?, [historical, active]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_v17_persists_rigour_approval_and_formal_proof_across_reopen() -> TestResult {
+    use serde_json::json;
+    use swarm_core::scheduler::RunSnapshot;
+
+    assert_eq!(RUN_SCHEMA_VERSION, 17);
+    let (_dir, path, store) = run_store().await?;
+    let conn = crate::common::raw(&path)?;
+    let meta_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(run_meta)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    for col in ["minimum_rigour", "approval_ref", "formal_proof_json"] {
+        assert!(meta_cols.iter().any(|c| c == col), "missing column {col}");
+    }
+    drop(conn);
+
+    let tla_proof = json!({
+        "kind": "tla_pair",
+        "tla_path": ".swarm/formal/RigourFloor.tla",
+        "cfg_path": ".swarm/formal/RigourFloor.cfg"
+    });
+    let mut raw_snap = serde_json::to_value(populated_snapshot()?)?;
+    raw_snap["minimum_rigour"] = json!("formal");
+    raw_snap["approval_ref"] = json!("apr-2026-01");
+    raw_snap["formal_proof"] = tla_proof.clone();
+    let snap: RunSnapshot = serde_json::from_value(raw_snap)?;
+
+    let encoded = serde_json::to_value(&snap)?;
+    assert_eq!(encoded["minimum_rigour"], json!("formal"));
+    assert_eq!(encoded["approval_ref"], json!("apr-2026-01"));
+    assert_eq!(encoded["formal_proof"], tla_proof);
+
+    store.save_snapshot(&snap).await?;
+    drop(store);
+
+    let reopened = RunStore::open(&path).await?;
+    let loaded = reopened
+        .load_snapshot()
+        .await?
+        .ok_or("missing reopened snapshot")?;
+    assert_eq!(loaded, snap);
+    let loaded_json = serde_json::to_value(&loaded)?;
+    assert_eq!(loaded_json["minimum_rigour"], json!("formal"));
+    assert_eq!(loaded_json["approval_ref"], json!("apr-2026-01"));
+    assert_eq!(loaded_json["formal_proof"], tla_proof);
+
+    // BaseScript formal proof also survives close and reopen.
+    let script_proof = json!({
+        "kind": "base_script",
+        "script_path": ".swarm/formal/check"
+    });
+    let mut raw_script = serde_json::to_value(&loaded)?;
+    raw_script["formal_proof"] = script_proof.clone();
+    let script_snap: RunSnapshot = serde_json::from_value(raw_script)?;
+    reopened.save_snapshot(&script_snap).await?;
+    drop(reopened);
+
+    let reopened2 = RunStore::open(&path).await?;
+    let loaded2 = reopened2
+        .load_snapshot()
+        .await?
+        .ok_or("missing base_script snapshot")?;
+    assert_eq!(
+        serde_json::to_value(&loaded2)?["formal_proof"],
+        script_proof
+    );
+
+    // Clearing optional v17 fields stores NULL and omits them from JSON.
+    let mut cleared_json = serde_json::to_value(&loaded2)?;
+    if let Some(obj) = cleared_json.as_object_mut() {
+        obj.remove("minimum_rigour");
+        obj.remove("approval_ref");
+        obj.remove("formal_proof");
+    }
+    let cleared: RunSnapshot = serde_json::from_value(cleared_json)?;
+    reopened2.save_snapshot(&cleared).await?;
+    drop(reopened2);
+
+    let conn = crate::common::raw(&path)?;
+    let (min_col, apr_col, proof_col): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT minimum_rigour, approval_ref, formal_proof_json FROM run_meta WHERE singleton_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    assert_eq!((min_col, apr_col, proof_col), (None, None, None));
+
+    // Corrupt persisted v17 columns fail closed as CorruptRow on load.
+    conn.execute(
+        "UPDATE run_meta SET formal_proof_json = ?1 WHERE singleton_id = 1",
+        [r#"{"kind":"base_script","script_path":"scripts/evil"}"#],
+    )?;
+    drop(conn);
+    let reopened3 = RunStore::open(&path).await?;
+    let err = reopened3
+        .load_snapshot()
+        .await
+        .err()
+        .ok_or("expected CorruptRow on invalid formal_proof_json")?;
+    assert!(matches!(err, StoreError::CorruptRow { .. }), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_snapshot_preserves_predecessor_rigour_contract_across_reopen() -> TestResult {
+    use serde_json::json;
+    use swarm_core::scheduler::{RunSnapshot, RunState};
+    use swarm_core::types::Rigour;
+
+    let (_dir, formal_path, formal_store) = run_store().await?;
+    let mut formal_snap = populated_snapshot()?;
+    formal_snap.rigour = Rigour::Formal;
+    formal_snap.state = RunState::Completed;
+    formal_snap.paused_from = None;
+    formal_snap.pause_reason = None;
+    let tla_proof = json!({
+        "kind": "tla_pair",
+        "tla_path": ".swarm/formal/RigourFloor.tla",
+        "cfg_path": ".swarm/formal/RigourFloor.cfg"
+    });
+    let mut raw_formal = serde_json::to_value(&formal_snap)?;
+    raw_formal["minimum_rigour"] = json!("formal");
+    raw_formal["approval_ref"] = json!("apr-2026-01");
+    raw_formal["formal_proof"] = tla_proof.clone();
+    let formal_snap: RunSnapshot = serde_json::from_value(raw_formal)?;
+    formal_store.save_snapshot(&formal_snap).await?;
+    drop(formal_store);
+
+    let reopened_formal = RunStore::open(&formal_path)
+        .await?
+        .load_snapshot()
+        .await?
+        .ok_or("missing formal predecessor snapshot")?;
+    assert_eq!(reopened_formal.state, RunState::Completed);
+    assert_eq!(reopened_formal.rigour, Rigour::Formal);
+    let reopened_formal_json = serde_json::to_value(&reopened_formal)?;
+    assert_eq!(reopened_formal_json["minimum_rigour"], json!("formal"));
+    assert_eq!(reopened_formal_json["approval_ref"], json!("apr-2026-01"));
+    assert_eq!(reopened_formal_json["formal_proof"], tla_proof);
+
+    // Legacy Standard terminal snapshot preserves Standard rigour without optional metadata.
+    let (_dir2, std_path, std_store) = run_store().await?;
+    let mut std_snap = populated_snapshot()?;
+    std_snap.rigour = Rigour::Standard;
+    std_snap.state = RunState::Completed;
+    std_snap.paused_from = None;
+    std_snap.pause_reason = None;
+    std_store.save_snapshot(&std_snap).await?;
+    drop(std_store);
+
+    let reopened_std = RunStore::open(&std_path)
+        .await?
+        .load_snapshot()
+        .await?
+        .ok_or("missing standard predecessor snapshot")?;
+    assert_eq!(reopened_std.state, RunState::Completed);
+    assert_eq!(reopened_std.rigour, Rigour::Standard);
+    let reopened_std_json = serde_json::to_value(&reopened_std)?;
+    assert!(reopened_std_json.get("minimum_rigour").is_none());
+    assert!(reopened_std_json.get("approval_ref").is_none());
+    assert!(reopened_std_json.get("formal_proof").is_none());
     Ok(())
 }
