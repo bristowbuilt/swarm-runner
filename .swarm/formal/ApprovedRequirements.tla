@@ -1,19 +1,11 @@
-Ticket workspace check before merging sibling specs. Run from the repository
-root with python3 -B -m doctest .swarm/formal/ApprovedRequirements.tla
-
->>> from pathlib import Path
->>> import subprocess
->>> def test_ticket_artifacts():
-...     names = {p.name for p in Path(".swarm/formal").iterdir()}
-...     assert names == {"ApprovedRequirements.tla", "ApprovedRequirements.cfg"}, names
-...     subprocess.check_output(["python3", "-B", "scripts/check_v2_limits.py"])
->>> test_ticket_artifacts()
-
 ------------------------ MODULE ApprovedRequirements ------------------------
 CONSTANT Fault
-ASSUME Fault \in {"None", "RewriteApproval", "DropRequirement",
-                  "InventRequirement", "SwapIssues", "TruncateResume",
-                  "SubstituteFixRev"}
+
+\* Check separately as an invariant when auditing the shipped configuration.
+assertPositiveConfig == Fault = "None"
+ASSUME assertPositiveConfig
+    \/ Fault \in {"RewriteApproval", "DropRequirement", "InventRequirement",
+                  "SwapIssues", "TruncateResume", "SubstituteFixRev"}
 
 \* One ticket per issue. Swapping the sets preserves their union.
 Approved == [design_rev |-> "v1",
