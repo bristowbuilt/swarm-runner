@@ -51,6 +51,7 @@ mod review_batches;
 mod review_contract;
 mod review_generated;
 mod review_input;
+pub mod rigour_floor;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;

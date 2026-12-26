@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
+use swarm_core::rigour_contract::{ApprovalRef, TrustedApprovalRecord};
 use swarm_store::{
     HubStore, StoreError,
     execution::{Binding, Reservation},
@@ -26,6 +27,8 @@ fn held(reason: &str) -> EngineError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
+    #[serde(default)]
+    approvals: BTreeMap<String, TrustedApprovalRecord>,
     capacity: Slots,
     repos: BTreeMap<String, Bundle>,
 }
@@ -151,7 +154,7 @@ fn build_lock(path: Option<&Path>, binding: &Binding) -> Result<BuildLock, Engin
     Ok(Some(file))
 }
 
-fn context(binding: &Binding) -> Result<C, EngineError> {
+pub(crate) fn context(binding: &Binding) -> Result<C, EngineError> {
     let value = binding.identity.get("context").unwrap_or(&binding.identity);
     Ok(serde_json::from_value(value.clone())?)
 }
@@ -192,9 +195,31 @@ async fn guard(
     {
         return Err(held("policy"));
     }
+    let bound = if binding.policy["resource"] == "scope"
+        || binding.policy.get("rigour_binding").is_some()
+        || !inventory.approvals.is_empty()
+    {
+        let catalog = inventory
+            .approvals
+            .into_iter()
+            .map(|(key, record)| Ok((ApprovalRef::try_from(key)?, record)))
+            .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
+        crate::rigour_floor::revalidate_binding(
+            home,
+            &root,
+            binding,
+            &c,
+            &bundle.policy,
+            Some(&catalog),
+        )
+        .await?
+    } else {
+        binding.rigour_binding_or_legacy()?
+    };
     if let Some(run) = hub.get_run(&binding.run_id).await? {
         let cost = run.total_cost_usd.unwrap_or_default();
-        if run.repo_id != c.repo_id
+        if run.rigour != bound.actual_rigour
+            || run.repo_id != c.repo_id
             || run.base_sha != c.base_sha
             || run.unreported_cost_turns > 0
             || !cost.is_finite()
@@ -299,6 +324,11 @@ pub(crate) async fn renew(
     lease: Reservation,
     restart: bool,
 ) -> Result<Reservation, EngineError> {
+    crate::rigour_floor::check_snapshot(
+        &ctx.snap(),
+        &b.rigour_binding_or_legacy()?,
+        b.policy.get("rigour_binding").is_none(),
+    )?;
     Ok(guard(
         &ctx.shared.hub,
         &ctx.shared.opts.hub_home,
@@ -329,11 +359,14 @@ pub(super) async fn dispatch(
     if c.repo_id != ctx.repo_id || c.base_sha != ctx.base_sha {
         return Err(held("runtime identity"));
     }
+    let bound = binding.rigour_binding_or_legacy()?;
+    let legacy = binding.policy.get("rigour_binding").is_none();
     let lease = crate::runtime::fence::lease(ctx)?;
     let mut active_lock = None;
     tokio::pin!(work);
     loop {
         let snap = ctx.snap();
+        crate::rigour_floor::check_snapshot(&snap, &bound, legacy)?;
         let cost = snap.usage.cost_usd.unwrap_or_default();
         if snap.peak_member_turns >= snap.budget.max_turns_per_worker
             || !cost.is_finite()
