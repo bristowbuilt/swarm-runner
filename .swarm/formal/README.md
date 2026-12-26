@@ -143,7 +143,8 @@ failed at authorized, before landing. All 31 counterexamples included
 ### Repeatable documentation checks
 
 Run `python3 -B -m doctest .swarm/formal/README.md` from the root to exercise
-the commands above and verify the companion names and directory contents.
+the commands above, verify companion names and directory contents, and run
+the repository limits and fixture checks.
 
 ~~~pycon
 >>> from pathlib import Path
@@ -187,5 +188,12 @@ the commands above and verify the companion names and directory contents.
 ...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
 ...     assert output.count("State 2:") == 31
 >>> test_tlc_evidence()
+>>> def test_repository_checks():
+...     import json
+...     subprocess.check_output(["python3", "-B", "scripts/check_v2_limits.py"])
+...     report = subprocess.check_output(["python3", "-B", "evals/run_eval.py",
+...                                       "--verify-fixtures", "--json"])
+...     assert json.loads(report)["passed"] is True
+>>> test_repository_checks()
 
 ~~~
