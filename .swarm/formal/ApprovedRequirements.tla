@@ -1,4 +1,4 @@
------------------------- MODULE ApprovedRequirements ------------------------
+---- MODULE ApprovedRequirements ----
 CONSTANT Fault
 
 \* Check separately as an invariant when auditing the shipped configuration.
@@ -14,10 +14,11 @@ Truncate(d) == [d EXCEPT !.requirements.a = @ \ {"R2"}]
 ChangeRev(d) == [d EXCEPT !.design_rev = "v2"]
 Absent == [i \in {} |-> i]
 
-VARIABLES phase, approval, admitted, brief, plan, handoff
-vars == <<phase, approval, admitted, brief, plan, handoff>>
+VARIABLES candidate, phase, approval, admitted, brief, plan, handoff
+vars == <<candidate, phase, approval, admitted, brief, plan, handoff>>
 
 Init ==
+    /\ candidate = Absent
     /\ phase = "Approved"
     /\ approval = Approved
     /\ admitted = Absent
@@ -29,58 +30,100 @@ Admit ==
     /\ phase = "Approved"
     /\ admitted' = approval
     /\ phase' = "Admitted"
-    /\ UNCHANGED <<approval, brief, plan, handoff>>
+    /\ UNCHANGED <<candidate, approval, brief, plan, handoff>>
 
-PrepareBrief ==
-    /\ phase = "Admitted"
-    /\ approval' = IF Fault = "RewriteApproval" THEN ChangeRev(approval) ELSE approval
-    /\ brief' = admitted
-    /\ phase' = "Briefed"
-    /\ UNCHANGED <<admitted, plan, handoff>>
+Invent(d) == [d EXCEPT !.requirements.a = @ \cup {"R4"}]
+Swap(d) == [d EXCEPT !.requirements = [a |-> @.b, b |-> @.a]]
+Candidates(d) == {d, Truncate(d), Invent(d), Swap(d), ChangeRev(d)}
 
-SubmitPlan ==
-    /\ phase = "Briefed"
-    /\ plan' = CASE Fault = "DropRequirement" -> Truncate(brief)
-                  [] Fault = "InventRequirement" ->
-                       [brief EXCEPT !.requirements.a = @ \cup {"R4"}]
-                  [] Fault = "SwapIssues" ->
-                       [brief EXCEPT !.requirements = [a |-> @.b, b |-> @.a]]
-                  [] OTHER -> brief
-    /\ phase' = "Accepted"
-    /\ UNCHANGED <<approval, admitted, brief, handoff>>
+\* Proposals never change committed outputs. Retain rejected inputs for traces.
+Propose(pending, choices) ==
+    /\ candidate' \in choices
+    /\ phase' = pending
+    /\ UNCHANGED <<approval, admitted, brief, plan, handoff>>
 
-\* Each consumer receives the previous stage's output.
-Deliver(from, to, payload) ==
-    /\ phase = from
-    /\ phase' = to
-    /\ handoff' = payload
-    /\ UNCHANGED <<approval, admitted, brief, plan>>
+Reject ==
+    /\ phase' = "Rejected"
+    /\ UNCHANGED <<candidate, approval, admitted, brief, plan, handoff>>
+
+ReviewApproval ==
+    IF candidate = admitted \/ Fault = "RewriteApproval"
+    THEN /\ approval' = candidate
+         /\ phase' = "PreparingBrief"
+         /\ UNCHANGED <<candidate, admitted, brief, plan, handoff>>
+    ELSE Reject
+
+ReviewBrief ==
+    IF candidate = admitted
+    THEN /\ brief' = candidate
+         /\ phase' = "Briefed"
+         /\ UNCHANGED <<candidate, approval, admitted, plan, handoff>>
+    ELSE Reject
+
+\* Check missing and extra requirements independently. A union-only
+\* comparison loses issue ownership even when every requirement survives.
+PlanAllowed ==
+    LET actual == candidate.requirements
+        required == brief.requirements
+    IN /\ candidate.design_rev = brief.design_rev
+       /\ IF Fault = "SwapIssues"
+          THEN (actual.a \cup actual.b) = (required.a \cup required.b)
+          ELSE \A i \in DOMAIN required :
+                   /\ Fault = "DropRequirement" \/ required[i] \subseteq actual[i]
+                   /\ Fault = "InventRequirement" \/ actual[i] \subseteq required[i]
+
+ReviewPlan ==
+    IF PlanAllowed
+    THEN /\ plan' = candidate
+         /\ phase' = "Accepted"
+         /\ UNCHANGED <<candidate, approval, admitted, brief, handoff>>
+    ELSE Reject
+
+ReviewHandoff(target) ==
+    LET allowed ==
+            /\ candidate.design_rev = admitted.design_rev
+               \/ (target = "Fixed" /\ Fault = "SubstituteFixRev")
+            /\ candidate.requirements = admitted.requirements
+               \/ (target = "Resumed" /\ Fault = "TruncateResume"
+                   /\ candidate = Truncate(admitted))
+    IN IF allowed
+       THEN /\ handoff' = candidate
+            /\ phase' = target
+            /\ UNCHANGED <<candidate, approval, admitted, brief, plan>>
+       ELSE Reject
 
 Next ==
     \/ Admit
-    \/ PrepareBrief
-    \/ SubmitPlan
-    \/ Deliver("Accepted", "Building", plan)
-    \/ Deliver("Building", "Resumed",
-               IF Fault = "TruncateResume" THEN Truncate(handoff) ELSE handoff)
-    \/ Deliver("Resumed", "Fixed",
-               IF Fault = "SubstituteFixRev" THEN ChangeRev(handoff) ELSE handoff)
-    \/ (phase = "Fixed" /\ UNCHANGED vars)
+    \/ (phase = "Admitted" /\ Propose("ApprovalPending", {approval, ChangeRev(approval)}))
+    \/ (phase = "ApprovalPending" /\ ReviewApproval)
+    \/ (phase = "PreparingBrief" /\ Propose("BriefPending", Candidates(admitted)))
+    \/ (phase = "BriefPending" /\ ReviewBrief)
+    \/ (phase = "Briefed" /\ Propose("PlanPending", Candidates(brief)))
+    \/ (phase = "PlanPending" /\ ReviewPlan)
+    \/ (phase = "Accepted" /\ Propose("BuilderPending", Candidates(plan)))
+    \/ (phase = "BuilderPending" /\ ReviewHandoff("Building"))
+    \/ (phase = "Building" /\ Propose("ResumePending", Candidates(handoff)))
+    \/ (phase = "ResumePending" /\ ReviewHandoff("Resumed"))
+    \/ (phase = "Resumed" /\ Propose("FixPending", Candidates(handoff)))
+    \/ (phase = "FixPending" /\ ReviewHandoff("Fixed"))
+    \/ (phase \in {"Rejected", "Fixed"} /\ UNCHANGED vars)
 
 ApprovalImmutable ==
     /\ approval = Approved
     /\ (phase # "Approved" => admitted = Approved)
 
 PlanComplete ==
-    /\ (phase \in {"Briefed", "Accepted", "Building", "Resumed", "Fixed"}
-        => brief = admitted)
-    /\ (phase \in {"Accepted", "Building", "Resumed", "Fixed"}
-        => plan = admitted)
+    /\ (brief # Absent => brief = admitted)
+    /\ (plan # Absent => plan = admitted)
+    /\ (phase \in {"Briefed", "PlanPending"} => brief = admitted)
+    /\ (phase \in {"Accepted", "BuilderPending", "Building", "ResumePending",
+                   "Resumed", "FixPending", "Fixed"} => brief = admitted /\ plan = admitted)
 
 HandoffFaithful ==
-    phase \in {"Building", "Resumed", "Fixed"} => handoff = admitted
+    phase \in {"Building", "ResumePending", "Resumed", "FixPending", "Fixed"}
+        => handoff = admitted
 
 \* Check separately as an invariant to obtain a successful execution trace.
 NoCompletion == ~(phase = "Fixed" /\ approval = admitted /\ brief = admitted
                   /\ plan = admitted /\ handoff = admitted)
-=============================================================================
+====
