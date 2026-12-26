@@ -517,12 +517,8 @@ fn apr_ref(s: &RunSnapshot) -> Option<&str> {
     s.approval_ref.as_ref().map(ApprovalRef::as_str)
 }
 
-#[tokio::test]
-async fn scoped_execute_resolves_trusted_approvals_and_floor() -> TestRes {
-    let fx = Fixture::open(None).await?;
-    let apr = fx.apr("apr-1", Some("ws"), "rev-1", "formal", false);
-    let pol = json!({"policy_version":"v1","max_retries":2,"minimum_rigour":"standard","require_approval_ref":true,"max_concurrent":2,"actions":["retry"]});
-    fx.write_scoped(&pol, &json!({"apr-1":apr}))?;
+async fn assert_scoped_rejections(fx: &Fixture, pol: &Value, apr: &Value) -> TestRes {
+    fx.write_scoped(pol, &json!({"apr-1":apr}))?;
     for bad in [
         fx.admit("b1", Some("formal"), None, Some("rev-1")),
         fx.admit("b2", Some("standard"), Some("apr-1"), Some("rev-1")),
@@ -538,19 +534,24 @@ async fn scoped_execute_resolves_trusted_approvals_and_floor() -> TestRes {
     ] {
         let mut bad = apr.clone();
         bad[f] = val;
-        fx.write_scoped(&pol, &json!({"apr-1":bad}))?;
-        fx.deny_admit(D, fx.admit(f, Some("formal"), Some("apr-1"), Some("rev-1")))
-            .await?;
+        fx.write_scoped(pol, &json!({"apr-1":bad}))?;
+        let p = fx.admit(f, Some("formal"), Some("apr-1"), Some("rev-1"));
+        fx.deny_admit(D, p).await?;
     }
     let mut bad_pol = pol.clone();
     bad_pol["minimum_rigour"] = json!("fast");
-    fx.write_scoped(&pol, &json!({"apr-1":apr}))?;
+    fx.write_scoped(pol, &json!({"apr-1":apr}))?;
     fx.write_res(&bad_pol, &json!({"apr-1":apr}))?;
-    fx.deny_admit(
-        D,
-        fx.admit("b-pol", Some("formal"), Some("apr-1"), Some("rev-1")),
-    )
-    .await?;
+    let p_pol = fx.admit("b-pol", Some("formal"), Some("apr-1"), Some("rev-1"));
+    fx.deny_admit(D, p_pol).await
+}
+
+#[tokio::test]
+async fn scoped_execute_resolves_trusted_approvals_and_floor() -> TestRes {
+    let fx = Fixture::open(None).await?;
+    let apr = fx.apr("apr-1", Some("ws"), "rev-1", "formal", false);
+    let pol = json!({"policy_version":"v1","max_retries":2,"minimum_rigour":"standard","require_approval_ref":true,"max_concurrent":2,"actions":["retry"]});
+    assert_scoped_rejections(&fx, &pol, &apr).await?;
 
     fx.write_scoped(&pol, &json!({"apr-1":apr}))?;
     let ok = fx.admit("b-ok", Some("formal"), Some("apr-1"), Some("rev-1"));
@@ -761,14 +762,18 @@ async fn owner_cli_override_and_actor_preserved_and_unreachable_from_mcp_or_scop
             .await
             .is_err()
     );
-    for (k, v) in [
-        ("cli_override_reason", json!("w")),
-        ("max_cost_usd", json!(20.0)),
-    ] {
-        let mut a = g.clone();
-        a[k] = v;
-        assert!(fx.mcp("launch_run", a).await.is_err(), "{k}");
-    }
+    let mut smug_cli = g.clone();
+    smug_cli["cli_override_reason"] = json!("w");
+    let cli_err = fx.mcp("launch_run", smug_cli).await.err().ok_or("cli")?;
+    assert!(cli_err.contains("unknown argument"), "{cli_err}");
+    let mut over = g.clone();
+    over["max_cost_usd"] = json!(20.0);
+    let cap_err = fx.mcp("launch_run", over).await.err().ok_or("cap")?;
+    assert!(cap_err.contains("ceiling"), "{cap_err}");
+    let mut under = g.clone();
+    under["max_cost_usd"] = json!(4.0);
+    let ok_cap = fx.run_snap(&fx.mcp("launch_run", under).await?).await?;
+    assert_eq!(ok_cap.budget.max_cost_usd, Some(4.0));
     for (tok, scheme) in [(D, "SwarmDispatcher"), (A, "SwarmPrivate")] {
         let list = fx.scoped(tok, "", json!({})).await?.to_string();
         assert!(!list.contains("launch_run") && !list.contains("cli_override"));
