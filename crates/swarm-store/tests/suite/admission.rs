@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use crate::common::{Res, TestResult, hub_store, sha};
 
-async fn open_hub() -> Res<(TempDir, HubStore)> {
+pub(crate) async fn open_hub() -> Res<(TempDir, HubStore)> {
     let (dir, _path, hub) = hub_store().await?;
     hub.register_repo(&HubRepoEntry {
         id: RepoId::parse("repo-a")?,
@@ -52,7 +52,7 @@ fn terminal_run(id: &str, rigour: Rigour) -> Res<HubRunEntry> {
     })
 }
 
-fn formal_meta(
+pub(crate) fn formal_meta(
     approval: &str,
     revision: &str,
     proof: Option<FormalProofSpec>,
@@ -70,7 +70,7 @@ fn formal_meta(
     })
 }
 
-const fn plain_meta(rigour: Rigour) -> BoundRigourMetadata {
+pub(crate) const fn plain_meta(rigour: Rigour) -> BoundRigourMetadata {
     BoundRigourMetadata {
         minimum_rigour: rigour,
         actual_rigour: rigour,
@@ -81,7 +81,7 @@ const fn plain_meta(rigour: Rigour) -> BoundRigourMetadata {
     }
 }
 
-fn tla_proof() -> FormalProofSpec {
+pub(crate) fn tla_proof() -> FormalProofSpec {
     FormalProofSpec::TlaPair {
         tla_path: ".swarm/formal/RigourFloor.tla".into(),
         cfg_path: ".swarm/formal/RigourFloor.cfg".into(),
@@ -94,7 +94,7 @@ fn base_script_proof() -> FormalProofSpec {
     }
 }
 
-fn scoped_binding(
+pub(crate) fn scoped_binding(
     claim_key: &str,
     run_id: &str,
     issue: &str,
@@ -121,7 +121,7 @@ fn scoped_binding(
     Ok(binding)
 }
 
-async fn seed_terminal(
+pub(crate) async fn seed_terminal(
     hub: &HubStore,
     id: &str,
     issue: &str,
@@ -151,7 +151,10 @@ async fn deny_claim(hub: &HubStore, binding: &Binding, resource: &str) -> TestRe
     Ok(())
 }
 
-async fn assert_rejected_without_claim(hub: &HubStore, candidate: Binding) -> TestResult {
+pub(crate) async fn assert_rejected_without_claim(
+    hub: &HubStore,
+    candidate: Binding,
+) -> TestResult {
     let key = candidate.claim_key.clone();
     let run_id = candidate.run_id.clone();
     let err = hub
@@ -167,39 +170,6 @@ async fn assert_rejected_without_claim(hub: &HubStore, candidate: Binding) -> Te
     assert!(stored_by_key.is_none(), "rejected claim must not persist");
     let stored_by_run = hub.execution_read(move |r| r.by_run(&run_id)).await?;
     assert!(stored_by_run.is_none(), "rejected run_id must not persist");
-    Ok(())
-}
-
-#[tokio::test]
-async fn explicit_formal_to_standard_replacement_rejected_without_claim() -> TestResult {
-    let (_dir, hub) = open_hub().await?;
-    let formal = formal_meta("apr-1", "rev-1", Some(tla_proof()), None)?;
-    seed_terminal(
-        &hub,
-        "prev-formal",
-        "issue-explicit",
-        Some(&formal),
-        Rigour::Formal,
-    )
-    .await?;
-
-    let explicit_std = scoped_binding(
-        "std-explicit",
-        "std-explicit",
-        "issue-explicit",
-        Some("prev-formal"),
-        Some(&plain_meta(Rigour::Standard)),
-    )?;
-    assert_rejected_without_claim(&hub, explicit_std).await?;
-
-    let legacy_std = scoped_binding(
-        "std-legacy-explicit",
-        "std-legacy-explicit",
-        "issue-explicit",
-        Some("prev-formal"),
-        None,
-    )?;
-    assert_rejected_without_claim(&hub, legacy_std).await?;
     Ok(())
 }
 
