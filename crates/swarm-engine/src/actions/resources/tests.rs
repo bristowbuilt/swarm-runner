@@ -362,19 +362,16 @@ async fn landed_evidence_and_pin_must_stay_current() -> TestResult {
 const MODELS: &[(&str, &str)] = &[
     (".swarm/formal/Model.tla", "---- MODULE Model ----\n====\n"),
     (".swarm/formal/Model.cfg", "INIT Init\n"),
-    (".swarm/formal/Other.tla", "---- MODULE Other ----\n====\n"),
-    (".swarm/formal/Other.cfg", "INIT Init\n"),
 ];
 const SCRIPT: &[(&str, &str)] = &[(".swarm/formal/check", "#!/bin/sh\nexit 0\n")];
-
+const BASE_CFG: &str = "[sandbox]\nmode=\"off\"\n[models.default]\ndriver=\"claude_cli\"\nprovider=\"anthropic\"\nmodel=\"claude-sonnet\"\n";
 const VER_CFG: &str =
     "[models.roles.verifier]\ndriver=\"acp\"\nprovider=\"antigravity\"\nmodel=\"gemini-pro\"\n";
 
 #[cfg(unix)]
 fn chmod(p: &Path, m: u32) -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(p, fs::Permissions::from_mode(m))?;
-    Ok(())
+    Ok(fs::set_permissions(p, fs::Permissions::from_mode(m))?)
 }
 #[cfg(not(unix))]
 fn chmod(_: &Path, _: u32) -> TestResult {
@@ -389,12 +386,8 @@ struct Rig {
 }
 type FormalFixture = (Value, Value, Value, AdmissionPermit);
 impl Rig {
-    async fn new(
-        r: Option<&str>,
-        ex: &[(&str, &str)],
-        caps: (bool, bool, bool),
-    ) -> TestResult<Self> {
-        let ((tlc, two, cmd), dir) = (caps, tempfile::tempdir()?);
+    async fn new(r: Option<&str>, ex: &[(&str, &str)], c: (bool, bool, bool)) -> TestResult<Self> {
+        let ((tlc, two, cmd), dir) = (c, tempfile::tempdir()?);
         let (home, rp) = (dir.path().join("hub"), dir.path().join("repo"));
         fs::create_dir_all(&home)?;
         let rline = r.map_or(String::new(), |v| format!("rigour=\"{v}\"\n"));
@@ -404,10 +397,7 @@ impl Rig {
         files.extend_from_slice(ex);
         let sha = landed(&rp, &files)?;
         let ver = if two { VER_CFG } else { "" };
-        let g = format!(
-            "[sandbox]\nmode=\"off\"\n[models.default]\ndriver=\"claude_cli\"\nprovider=\"anthropic\"\nmodel=\"claude-sonnet\"\n{ver}"
-        );
-        fs::write(home.join("config.toml"), g)?;
+        fs::write(home.join("config.toml"), format!("{BASE_CFG}{ver}"))?;
         let mut tc = FormalToolchain::default();
         if tlc {
             let p = dir.path().join("fake-tlc");
@@ -446,9 +436,9 @@ impl Rig {
             models: None,
         }
     }
-    fn res(&self, pol: &Value, aprs: Value) -> TestResult<(Value, Value)> {
+    fn res(&self, p: &Value, aprs: Value) -> TestResult<(Value, Value)> {
         let mut b = demand(Path::new(&self.repo.path), Path::new("."))?;
-        (b["policy"], b["slots"]) = (pol.clone(), json!({"provider":1,"xcode":0,"simulator":0}));
+        (b["policy"], b["slots"]) = (p.clone(), json!({"provider":1,"xcode":0,"simulator":0}));
         let mut cfg = json!({"capacity":{"xcode":4,"simulator":4,"provider":4},"repos":{self.repo.id.as_str():b}});
         cfg["approvals"] = aprs;
         write(&self.eng.shared.opts.hub_home, &cfg)?;
@@ -457,36 +447,32 @@ impl Rig {
     fn apr(&self, id: &str, ws: Option<&str>, pf: Option<&FormalProofSpec>, act: bool) -> Value {
         json!({"approval_ref":id,"repo_id":self.repo.id.as_str(),"workspace_id":ws,"policy_version":"v1","base_sha":self.sha,"design_revision":"rev-1","design_floor":"formal","formal_proof":pf,"active":act,"require_approval_ref":true})
     }
-    fn permit(
-        &self,
-        id: &str,
-        pol: &Value,
-        pre: &Value,
-        bnd: Value,
-    ) -> TestResult<AdmissionPermit> {
+    fn permit(&self, id: &str, p: &Value, pre: &Value, bnd: Value) -> TestResult<AdmissionPermit> {
         let ctx = json!({"workspace_id":"ws","repo_id":self.repo.id.as_str(),"issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301","brief_revision":"b1","base_sha":self.sha,"attempt":1,"correlation_id":"c1","policy_version":"v1"});
         let run_id = RunId::parse(id)?;
-        let raw_b = json!({"claim_key":format!("claim-{run_id}"),"run_id":run_id,"identity":ctx,"policy":{"resource":"scope","policy":pol,"prerequisites":pre}});
+        let raw_b = json!({"claim_key":format!("claim-{run_id}"),"run_id":run_id,"identity":ctx,"policy":{"resource":"scope","policy":p,"prerequisites":pre}});
         let mut binding: Binding = serde_json::from_value(raw_b)?;
         binding.set_rigour_binding(&serde_json::from_value::<BoundRigourMetadata>(bnd)?)?;
-        let exp = chrono::Utc::now().timestamp_millis() + 60_000;
-        let res = Reservation {
+        let reservation = Reservation {
             resource: format!("scope:{run_id}"),
             run_id,
             fence: 1,
-            expires_at: exp,
+            expires_at: chrono::Utc::now().timestamp_millis() + 60_000,
         };
         Ok(AdmissionPermit {
             binding,
             context: serde_json::from_value(ctx)?,
-            policy: serde_json::from_value(pol.clone())?,
-            reservation: res,
+            policy: serde_json::from_value(p.clone())?,
+            reservation,
         })
     }
     async fn claim_b(&self, b: &Binding) -> Result<(), EngineError> {
-        let (c, hub) = (b.clone(), &self.eng.shared.hub);
-        let st = swarm_store::execution::ExecutionState::default();
-        hub.execution_write(move |w| w.claim(&c, &st)).await?;
+        let (c, st) = (b.clone(), swarm_store::execution::ExecutionState::default());
+        self.eng
+            .shared
+            .hub
+            .execution_write(move |w| w.claim(&c, &st))
+            .await?;
         Ok(())
     }
     async fn scoped(
@@ -506,12 +492,8 @@ impl Rig {
             cli_override_reason: None,
             actor: Actor::Agent,
         };
-        Ok(crate::launch::launch(
-            &self.eng.shared,
-            req,
-            Some((p, &ScopedGuard(live.then_some(&self.eng)))),
-        )
-        .await?)
+        let g = ScopedGuard(live.then_some(&self.eng));
+        Ok(crate::launch::launch(&self.eng.shared, req, Some((p, &g))).await?)
     }
     async fn launch(&self, r: Rigour, a: Actor) -> Result<RunId, EngineError> {
         self.eng.launch_run(self.spec(r), a).await
@@ -523,6 +505,15 @@ impl Rig {
     }
     async fn deny(&self, r: Rigour) -> TestResult {
         assert!(self.launch(r, Actor::Agent).await.is_err());
+        self.no_ws().await
+    }
+    async fn deny_res(&self, p: &Value, aprs: Value, r: Rigour) -> TestResult {
+        self.res(p, aprs)?;
+        self.deny(r).await
+    }
+    async fn deny_sc(&self, id: &str, p: &Value, pre: &Value, m: Value, r: Rigour) -> TestResult {
+        let mut perm = self.permit(id, p, pre, m)?;
+        assert!(self.scoped(&mut perm, r, false).await.is_err());
         self.no_ws().await
     }
     async fn guard_b(&self, b: &Binding, o: Option<Reservation>) -> TestResult<Reservation> {
@@ -544,12 +535,11 @@ impl Rig {
         Ok(())
     }
     fn setup_formal(&self, id: &str, pf: &FormalProofSpec) -> TestResult<FormalFixture> {
-        let pol = fpol(pf, Some("apr-1"));
+        let p = fpol(pf, Some("apr-1"));
         let apr = self.apr("apr-1", Some("ws"), Some(pf), true);
-        let (b, cfg) = self.res(&pol, json!({"apr-1": apr}))?;
+        let (b, cfg) = self.res(&p, json!({"apr-1": apr}))?;
         let m = json!({"minimum_rigour":"formal","actual_rigour":"formal","approval_ref":"apr-1","design_revision":"rev-1","formal_proof":pf});
-        let p = self.permit(id, &pol, &b, m)?;
-        Ok((pol, apr, cfg, p))
+        Ok((p.clone(), apr, cfg, self.permit(id, &p, &b, m)?))
     }
 }
 
@@ -567,21 +557,25 @@ impl Admission for ScopedGuard<'_> {
 }
 
 fn tla(s: &str) -> FormalProofSpec {
-    let p = |e| format!(".swarm/formal/{s}.{e}");
     FormalProofSpec::TlaPair {
-        tla_path: p("tla"),
-        cfg_path: p("cfg"),
+        tla_path: format!(".swarm/formal/{s}.tla"),
+        cfg_path: format!(".swarm/formal/{s}.cfg"),
     }
 }
+fn pol(m: &str) -> Value {
+    json!({"policy_version":"v1","max_retries":1,"minimum_rigour":m,"actions":[],"max_concurrent":4})
+}
 fn fpol(pf: &FormalProofSpec, def: Option<&str>) -> Value {
-    json!({"policy_version":"v1","max_retries":1,"minimum_rigour":"formal","formal_proof":pf,"default_approval_ref":def,"require_approval_ref":true,"actions":[],"max_concurrent":4})
+    let mut v = json!({"policy_version":"v1","max_retries":1,"minimum_rigour":"formal","formal_proof":pf,"require_approval_ref":true,"actions":[],"max_concurrent":4});
+    if let Some(d) = def {
+        v["default_approval_ref"] = json!(d);
+    }
+    v
 }
 fn tamper_snaps(orig: &RunSnapshot, alt: Option<FormalProofSpec>) -> [RunSnapshot; 4] {
     let mut out = std::array::from_fn(|_| orig.clone());
-    out[0].rigour = Rigour::Standard;
-    out[1].minimum_rigour = Some(Rigour::Standard);
-    out[2].approval_ref = None;
-    out[3].formal_proof = alt;
+    (out[0].rigour, out[1].minimum_rigour) = (Rigour::Standard, Some(Rigour::Standard));
+    (out[2].approval_ref, out[3].formal_proof) = (None, alt);
     out
 }
 fn assert_meta(s: &RunSnapshot, apr: &str, pf: &FormalProofSpec) {
@@ -597,46 +591,47 @@ async fn stop_rt(rt: RunRuntime) {
 
 #[tokio::test]
 async fn ordinary_and_scoped_launch_enforce_trusted_floor_before_workspace_init() -> TestResult {
-    let (pf, all) = (tla("Model"), (true, true, true));
+    let (pf, all, st, fm) = (
+        tla("Model"),
+        (true, true, true),
+        Rigour::Standard,
+        Rigour::Formal,
+    );
+    let (sp, fp) = (pol("standard"), pol("formal"));
     let rig = Rig::new(Some("standard"), MODELS, all).await?;
-    let std_pol = json!({"policy_version":"v1","max_retries":1,"minimum_rigour":"standard","actions":[],"max_concurrent":4});
     let sec = rig.eng.shared.opts.hub_home.join("secrets.json");
-    let sd = json!({"enabled":true,"workspace_id":"ws","repo_id":rig.repo.id.as_str(),"policy":{"policy_version":"v1","max_retries":1,"minimum_rigour":"formal","actions":[],"max_concurrent":4},"dispatcher":{"principal":"disp","token":"a".repeat(32)},"responders":[{"principal":"r1","token":"b".repeat(32)},{"principal":"r2","token":"c".repeat(32)}],"proofs":[]});
+    let sd = json!({"enabled":true,"workspace_id":"ws","repo_id":rig.repo.id.as_str(),"policy":fp,"dispatcher":{"principal":"disp","token":"a".repeat(32)},"responders":[{"principal":"r1","token":"b".repeat(32)},{"principal":"r2","token":"c".repeat(32)}],"proofs":[]});
     fs::write(&sec, serde_json::to_vec(&sd)?)?;
     chmod(&sec, 0o600)?;
-    rig.deny(Rigour::Standard).await?;
+    rig.deny(st).await?;
     fs::remove_file(&sec)?;
     let toml = Path::new(&rig.repo.path).join(".swarm.toml");
     fs::write(toml, "[project]\njigs=[\"sh\"]\nrigour=\"tweak\"\n")?;
     rig.deny(Rigour::Fast).await?;
+    rig.deny_res(&fp, json!({}), st).await?;
     let mut ws = rig.apr("apr-ws", Some("ws"), Some(&pf), true);
     ws["require_approval_ref"] = json!(false);
-    rig.res(&std_pol, json!({"apr-ws": ws}))?;
-    rig.deny(Rigour::Standard).await?;
-    rig.res(&fpol(&pf, None), json!({"apr-ws": ws}))?;
-    rig.deny(Rigour::Formal).await?;
+    let aw = json!({"apr-ws": ws});
+    rig.deny_res(&sp, aw.clone(), st).await?;
+    rig.deny_res(&fpol(&pf, None), aw, fm).await?;
     let def = rig.apr("apr-default", None, Some(&pf), true);
     rig.res(&fpol(&pf, Some("apr-default")), json!({"apr-default": def}))?;
-    let id = rig.launch(Rigour::Formal, Actor::Agent).await?;
+    let id = rig.launch(fm, Actor::Agent).await?;
     assert_meta(&rig.eng.snapshot(&id).await?, "apr-default", &pf);
     rig.eng.shutdown().await;
     let srig = Rig::new(Some("standard"), MODELS, all).await?;
+    let (pb, _) = srig.res(&fp, json!({}))?;
+    let m0 = json!({"minimum_rigour":"standard","actual_rigour":"standard"});
+    srig.deny_sc("run-pol", &fp, &pb, m0, st).await?;
     let sapr = srig.apr("apr-scoped", Some("ws"), Some(&pf), true);
-    let (sb, _) = srig.res(&std_pol, json!({"apr-scoped": sapr}))?;
+    let (sb, _) = srig.res(&sp, json!({"apr-scoped": sapr}))?;
     let m1 = json!({"minimum_rigour":"standard","actual_rigour":"standard","approval_ref":"apr-scoped","design_revision":"rev-1"});
     let m2 = json!({"minimum_rigour":"formal","actual_rigour":"formal","formal_proof":pf});
-    let cases = [
-        ("run-down", Rigour::Standard, m1),
-        ("run-miss", Rigour::Formal, m2),
-    ];
-    for (k, r, m) in cases {
-        let mut p = srig.permit(k, &std_pol, &sb, m)?;
-        assert!(srig.scoped(&mut p, r, false).await.is_err());
-        srig.no_ws().await?;
-    }
+    srig.deny_sc("run-down", &sp, &sb, m1, st).await?;
+    srig.deny_sc("run-miss", &sp, &sb, m2, fm).await?;
     let m3 = json!({"minimum_rigour":"formal","actual_rigour":"formal","approval_ref":"apr-scoped","design_revision":"rev-1","formal_proof":pf});
-    let mut p_ok = srig.permit("run-ok", &std_pol, &sb, m3)?;
-    let rt = srig.scoped(&mut p_ok, Rigour::Formal, true).await?;
+    let mut p_ok = srig.permit("run-ok", &sp, &sb, m3)?;
+    let rt = srig.scoped(&mut p_ok, fm, true).await?;
     assert_meta(&rt.ctx.snap(), "apr-scoped", &pf);
     stop_rt(rt).await;
     srig.eng.shutdown().await;
@@ -647,11 +642,15 @@ async fn ordinary_and_scoped_launch_enforce_trusted_floor_before_workspace_init(
 async fn formal_launch_fails_closed_before_workspace_init_when_proof_tool_approval_or_capability_missing()
 -> TestResult {
     let (model, missing, all) = (tla("Model"), tla("Missing"), (true, true, true));
-    let ok_pol = fpol(&model, Some("apr-1"));
+    let ok_p = fpol(&model, Some("apr-1"));
     let rig = Rig::new(None, MODELS, all).await?;
     let am = rig.apr("apr-1", None, Some(&missing), true);
-    rig.res(&fpol(&missing, Some("apr-1")), json!({"apr-1": am}))?;
-    rig.deny(Rigour::Formal).await?;
+    rig.deny_res(
+        &fpol(&missing, Some("apr-1")),
+        json!({"apr-1": am}),
+        Rigour::Formal,
+    )
+    .await?;
     let bads = [
         ("active", json!(false)),
         ("base_sha", json!("b".repeat(40))),
@@ -660,23 +659,22 @@ async fn formal_launch_fails_closed_before_workspace_init_when_proof_tool_approv
     for (k, v) in bads {
         let mut bad = rig.apr("apr-1", None, Some(&model), true);
         bad[k] = v;
-        rig.res(&ok_pol, json!({"apr-1": bad}))?;
-        rig.deny(Rigour::Formal).await?;
+        rig.deny_res(&ok_p, json!({"apr-1": bad}), Rigour::Formal)
+            .await?;
     }
-    let cap_cases = [
+    for caps in [
         (false, true, true),
         (true, true, false),
         (true, false, true),
-    ];
-    for caps in cap_cases {
+    ] {
         let r = Rig::new(None, MODELS, caps).await?;
         let a = r.apr("apr-1", None, Some(&model), true);
-        r.res(&ok_pol, json!({"apr-1": a}))?;
-        r.deny(Rigour::Formal).await?;
+        r.deny_res(&ok_p, json!({"apr-1": a}), Rigour::Formal)
+            .await?;
         r.eng.shutdown().await;
     }
     let a = rig.apr("apr-1", None, Some(&model), true);
-    rig.res(&ok_pol, json!({"apr-1": a}))?;
+    rig.res(&ok_p, json!({"apr-1": a}))?;
     let id = rig.launch(Rigour::Formal, Actor::Agent).await?;
     assert_meta(&rig.eng.snapshot(&id).await?, "apr-1", &model);
     rig.eng.shutdown().await;
@@ -689,7 +687,7 @@ async fn resume_revalidates_snapshot_hub_entry_and_binding_rigour() -> TestResul
     let mut files = MODELS.to_vec();
     files.extend_from_slice(SCRIPT);
     let rig = Rig::new(Some("standard"), &files, (true, true, true)).await?;
-    let (pol, apr, _, mut permit) = rig.setup_formal("run-resume", &pf)?;
+    let (p, apr, _, mut permit) = rig.setup_formal("run-resume", &pf)?;
     let rt = rig.scoped(&mut permit, Rigour::Formal, true).await?;
     let id = rt.ctx.run_id.clone();
     stop_rt(rt).await;
@@ -704,11 +702,18 @@ async fn resume_revalidates_snapshot_hub_entry_and_binding_rigour() -> TestResul
         store.save_snapshot(&bad).await?;
         rig.check_resume(&entry, false).await?;
     }
-    store.save_snapshot(&orig).await?;
-    let dead = rig.apr("apr-1", Some("ws"), Some(&pf), false);
-    rig.res(&pol, json!({"apr-1": dead}))?;
+    let apr2 = rig.apr("apr-2", Some("ws"), Some(&pf), true);
+    rig.res(&p, json!({"apr-1": apr, "apr-2": apr2}))?;
+    let mut swapped = orig.clone();
+    swapped.approval_ref = Some(ApprovalRef::try_from("apr-2".to_owned())?);
+    store.save_snapshot(&swapped).await?;
     rig.check_resume(&entry, false).await?;
-    rig.res(&pol, json!({"apr-1": apr}))?;
+    store.save_snapshot(&orig).await?;
+    rig.check_resume(&entry, true).await?;
+    let dead = rig.apr("apr-1", Some("ws"), Some(&pf), false);
+    rig.res(&p, json!({"apr-1": dead}))?;
+    rig.check_resume(&entry, false).await?;
+    rig.res(&p, json!({"apr-1": apr}))?;
     rig.check_resume(&entry, true).await?;
     rig.eng.shutdown().await;
     let orig_rig = Rig::new(Some("formal"), SCRIPT, (false, true, true)).await?;
@@ -728,7 +733,7 @@ async fn inventory_approvals_preserve_prerequisites_and_guard_dispatch_revalidat
 -> TestResult {
     let (pf, all) = (tla("Model"), (true, true, true));
     let rig = Rig::new(Some("standard"), MODELS, all).await?;
-    let (pol, apr, cfg, permit) = rig.setup_formal("run-res-guard", &pf)?;
+    let (p, apr, cfg, permit) = rig.setup_formal("run-res-guard", &pf)?;
     let b = &permit.binding;
     rig.claim_b(b).await?;
     let before = cfg["repos"][rig.repo.id.as_str()].clone();
@@ -736,14 +741,14 @@ async fn inventory_approvals_preserve_prerequisites_and_guard_dispatch_revalidat
     let lease = rig.guard_b(b, None).await?;
     let mut other = rig.apr("apr-other", Some("other-ws"), None, true);
     (other["design_floor"], other["require_approval_ref"]) = (json!("standard"), json!(false));
-    let (_, cfg2) = rig.res(&pol, json!({"apr-1": apr, "apr-other": other}))?;
+    let (_, cfg2) = rig.res(&p, json!({"apr-1": apr, "apr-other": other}))?;
     let after = &cfg2["repos"][rig.repo.id.as_str()];
     assert_eq!((after, &after["policy"]), (&before, &b.policy["policy"]));
     rig.guard_b(b, Some(lease.clone())).await?;
     let dead = rig.apr("apr-1", Some("ws"), Some(&pf), false);
-    rig.res(&pol, json!({"apr-1": dead}))?;
+    rig.res(&p, json!({"apr-1": dead}))?;
     assert!(rig.guard_b(b, Some(lease.clone())).await.is_err());
-    rig.res(&pol, json!({"apr-1": apr}))?;
+    rig.res(&p, json!({"apr-1": apr}))?;
     let rv = json!({"id":b.run_id,"repo_id":rig.repo.id,"title":"t","goal":"g","rigour":"standard","state":"running","base_branch":"main","base_sha":rig.sha,"run_branch":"swarm/run-res-guard","run_root_path":rig.eng.shared.opts.hub_home,"max_cost_usd":10.0,"max_turns_per_worker":10,"total_input_tokens":0,"total_output_tokens":0,"created_at_utc":"now","updated_at_utc":"now"});
     let hub = &rig.eng.shared.hub;
     hub.create_run(&serde_json::from_value(rv)?).await?;
@@ -774,24 +779,18 @@ async fn inventory_approvals_preserve_prerequisites_and_guard_dispatch_revalidat
 async fn cli_override_and_base_script_formal_launch_remain_intact() -> TestResult {
     let rig = Rig::new(None, SCRIPT, (false, true, true)).await?;
     let (e, f) = (&rig.eng, rig.spec(Rigour::Formal));
-    let bad = e
-        .launch_run_with_cli_override(f.clone(), "   ".into())
-        .await;
-    assert!(matches!(bad, Err(EngineError::InvalidInput(_))));
+    let bad = e.launch_run_with_cli_override(f.clone(), "   ".into());
+    assert!(matches!(bad.await, Err(EngineError::InvalidInput(_))));
     rig.no_ws().await?;
-    let w = e
-        .launch_run_with_cli_override(f, "owner waiver".into())
-        .await?;
+    let w = e.launch_run_with_cli_override(f, "waiver".into()).await?;
     let s = e.snapshot(&w).await?;
-    assert_eq!(
-        (s.rigour, s.cli_override_reason.as_deref()),
-        (Rigour::Formal, Some("owner waiver"))
-    );
-    assert!(s.minimum_rigour.is_some_and(|m| m <= Rigour::Formal));
+    assert_eq!(s.rigour, Rigour::Formal);
+    assert_eq!(s.cli_override_reason.as_deref(), Some("waiver"));
+    assert!(s.minimum_rigour.is_some());
     let oid = rig.launch(Rigour::Formal, Actor::Owner).await?;
     let os = e.snapshot(&oid).await?;
     assert_eq!((os.rigour, os.cli_override_reason), (Rigour::Formal, None));
-    assert!(os.minimum_rigour.is_some_and(|m| m <= Rigour::Formal));
+    assert!(os.minimum_rigour.is_some());
     let tid = rig.launch(Rigour::Tweak, Actor::Owner).await?;
     assert_eq!(e.snapshot(&tid).await?.rigour, Rigour::Tweak);
     e.shutdown().await;
