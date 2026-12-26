@@ -551,3 +551,236 @@ async fn pending_policy_and_journal_identity() -> Result {
     }
     Ok(())
 }
+
+use swarm_core::rigour_contract::{BoundRigourMetadata, FormalProofSpec};
+
+fn formal_tla_spec(name: &str) -> FormalProofSpec {
+    FormalProofSpec::TlaPair {
+        tla_path: format!(".swarm/formal/{name}.tla"),
+        cfg_path: format!(".swarm/formal/{name}.cfg"),
+    }
+}
+
+fn complete_formal(s: &mut RunSnapshot, formal_summary: Option<&str>) -> Result {
+    s.state = RunState::Completed;
+    let mut add = |kind, summary: &str| -> Result {
+        let mut p = proof(s)?;
+        (p.kind, p.summary) = (kind, summary.into());
+        s.proofs.push(p);
+        Ok(())
+    };
+    add(ProofKind::FullCheck, "full: passed")?;
+    add(ProofKind::SpecTests, "spec: passed")?;
+    if let Some(summary) = formal_summary {
+        add(ProofKind::ProjectCheck("formal".into()), summary)?;
+    }
+    pass_council(s, vec![])
+}
+
+fn assert_inconsistent(res: &std::result::Result<ExecutionSnapshotReply, EngineError>) {
+    assert!(
+        matches!(res, Err(EngineError::Conflict(msg)) if msg == "inconsistent execution evidence"),
+        "expected Conflict('inconsistent execution evidence'), got {res:?}"
+    );
+}
+
+async fn setup_bound_run(
+    path: &Path,
+    policy: serde_json::Value,
+    bound: Option<&BoundRigourMetadata>,
+    hub_rigour: Rigour,
+) -> Result<(
+    EngineManager,
+    ExecutionSnapshotRequest,
+    RunStore,
+    RunSnapshot,
+)> {
+    let m = open(path).await?;
+    let context: C = serde_json::from_value(json!({
+        "workspace_id":"ws","repo_id":"alpha","issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301",
+        "brief_revision":"rev","base_sha":"a".repeat(40),"attempt":1,"correlation_id":"corr","policy_version":"v1"
+    }))?;
+    let run_id = RunId::parse("run-1")?;
+    let mut b = Binding {
+        claim_key: "key".into(),
+        identity: to_value(&context)?,
+        policy,
+        run_id: run_id.clone(),
+    };
+    if let Some(meta) = bound {
+        b.set_rigour_binding(meta)?;
+    }
+    m.hub()
+        .execution_write(move |w| w.claim(&b, &swarm_store::execution::ExecutionState::default()))
+        .await?;
+    let repo: swarm_store::HubRepoEntry = serde_json::from_value(
+        json!({"id":"alpha","name":"alpha","path":path,"default_base_branch":"main","github_enabled":false,"created_at_utc":"now"}),
+    )?;
+    m.hub().register_repo(&repo).await?;
+    let entry: swarm_store::HubRunEntry = serde_json::from_value(
+        json!({"id":run_id,"repo_id":"alpha","title":"t","goal":"g","rigour":hub_rigour,"state":"running","base_branch":"main","base_sha":context.base_sha,"run_branch":"swarm/run-1","run_root_path":path,"max_cost_usd":10.0,"max_turns_per_worker":10,"total_input_tokens":0,"total_output_tokens":0,"created_at_utc":"now","updated_at_utc":"now"}),
+    )?;
+    m.hub().create_run(&entry).await?;
+    let store = RunStore::open(m.shared.run_db_dir(&run_id).join("run.db")).await?;
+    let mut s = RunSnapshot::new(
+        context.repo_id.clone(),
+        run_id.clone(),
+        bound.map_or(Rigour::Standard, |meta| meta.actual_rigour),
+        CommitSha::parse(&"b".repeat(40))?,
+        TreeOid::parse(&"c".repeat(40))?,
+        vec![ModelFamily::Claude, ModelFamily::OpenAi],
+        vec![],
+        swarm_core::types::BudgetConfig::default(),
+    )?;
+    if let Some(meta) = bound {
+        s.minimum_rigour = Some(meta.minimum_rigour);
+        s.approval_ref.clone_from(&meta.approval_ref);
+        s.formal_proof.clone_from(&meta.formal_proof);
+    }
+    s.state = RunState::Running;
+    store.save_snapshot(&s).await?;
+    Ok((m, ExecutionSnapshotRequest { context, run_id }, store, s))
+}
+
+#[tokio::test]
+async fn reconcile_rejects_inconsistent_rigour_approval_and_formal_evidence() -> Result {
+    let (pf, other_pf) = (formal_tla_spec("Model"), formal_tla_spec("Other"));
+    let bound: BoundRigourMetadata = serde_json::from_value(json!({
+        "minimum_rigour":"formal","actual_rigour":"formal","approval_ref":"apr-1",
+        "design_revision":"rev-1","formal_proof":pf
+    }))?;
+    let fpol = json!({"resource":"scope","policy":{"policy_version":"v1","max_retries":1,"minimum_rigour":"formal","formal_proof":pf,"default_approval_ref":"apr-1","require_approval_ref":true,"actions":["retry"],"max_concurrent":1}});
+
+    for bad_pol in [
+        fpol.clone(),
+        json!({"policy":fpol["policy"],"rigour_binding":{"minimum_rigour":"formal","actual_rigour":"standard","approval_ref":"apr-1","design_revision":"rev-1"}}),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (m, r, _, _) = setup_bound_run(dir.path(), bad_pol, None, Rigour::Formal).await?;
+        assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+    }
+    let hm = tempfile::tempdir()?;
+    let (m, r, _, _) =
+        setup_bound_run(hm.path(), fpol.clone(), Some(&bound), Rigour::Standard).await?;
+    assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+
+    let ldir = tempfile::tempdir()?;
+    let (lm, lr, lstore, mut ls) =
+        setup_bound_run(ldir.path(), json!({}), None, Rigour::Standard).await?;
+    for (rigour, floor) in [(Rigour::Fast, None), (Rigour::Standard, Some(Rigour::Fast))] {
+        (ls.rigour, ls.minimum_rigour) = (rigour, floor);
+        lstore.save_snapshot(&ls).await?;
+        assert_inconsistent(&lm.execution_snapshot_v1(&lr).await);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (m, r, store, orig) =
+        setup_bound_run(dir.path(), fpol, Some(&bound), Rigour::Formal).await?;
+    for idx in 0..7 {
+        let mut bad = orig.clone();
+        match idx {
+            0 => bad.rigour = Rigour::Standard,
+            1 => bad.minimum_rigour = Some(Rigour::Standard),
+            2 => bad.minimum_rigour = None,
+            3 => bad.approval_ref = None,
+            4 => bad.approval_ref = Some("apr-2".to_owned().try_into()?),
+            5 => bad.formal_proof = None,
+            _ => bad.formal_proof = Some(other_pf.clone()),
+        }
+        store.save_snapshot(&bad).await?;
+        assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+    }
+
+    for summary in [
+        None,
+        Some("formal: .swarm/formal/Other.tla (.swarm/formal/Other.cfg): passed"),
+    ] {
+        let mut bad = orig.clone();
+        complete_formal(&mut bad, summary)?;
+        store.save_snapshot(&bad).await?;
+        assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+    }
+    let mut ok = orig;
+    complete_formal(
+        &mut ok,
+        Some("formal: .swarm/formal/Model.tla (.swarm/formal/Model.cfg): passed"),
+    )?;
+    store.save_snapshot(&ok).await?;
+    assert_eq!(
+        m.execution_snapshot_v1(&r).await?.state,
+        ExecutionState::Completed
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_emits_bound_receipt_metadata_omits_legacy_and_preserves_delivery() -> Result {
+    let pf = formal_tla_spec("Model");
+    let bound: BoundRigourMetadata = serde_json::from_value(json!({
+        "minimum_rigour":"standard","actual_rigour":"formal","approval_ref":"apr-1",
+        "design_revision":"rev-1","formal_proof":pf
+    }))?;
+    let pol = json!({"resource":"scope","policy":{"policy_version":"v1","max_retries":1,"minimum_rigour":"standard","formal_proof":pf,"default_approval_ref":"apr-1","require_approval_ref":true,"actions":["retry"],"max_concurrent":1}});
+    let dir = tempfile::tempdir()?;
+    let (m, r, store, mut s) =
+        setup_bound_run(dir.path(), pol, Some(&bound), Rigour::Formal).await?;
+    s.state = RunState::Running;
+    assert_eq!(
+        m.execution_snapshot_v1(&r).await?.state,
+        ExecutionState::Running
+    );
+    complete_formal(
+        &mut s,
+        Some("formal: .swarm/formal/Model.tla (.swarm/formal/Model.cfg): passed"),
+    )?;
+    let mut forged = s.clone();
+    forged.approval_ref = Some("apr-forged".to_owned().try_into()?);
+    store.save_snapshot(&forged).await?;
+    assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+    store.save_snapshot(&s).await?;
+    let mut bview = m.execution_snapshot_v1(&r).await?;
+    let head = s.run_root_head.clone().ok_or("head")?;
+    assert!(!bview.verified_delivery(&r.context.base_sha, &head));
+    let rec = bview.receipt.as_mut().ok_or("bound receipt")?;
+    assert_eq!(
+        (rec.minimum_rigour, rec.actual_rigour),
+        (Some(Rigour::Standard), Some(Rigour::Formal))
+    );
+    assert_eq!(
+        rec.approval_ref.as_ref().map(Identifier::as_str),
+        Some("apr-1")
+    );
+    assert!(
+        rec.approved
+            && rec
+                .checks
+                .iter()
+                .any(|c| c.name == "project.formal" && c.status == "passed")
+    );
+    rec.landed = true;
+    assert!(bview.verified_delivery(&r.context.base_sha, &head));
+
+    let ldir = tempfile::tempdir()?;
+    let (lm, lr, lstore, mut ls) =
+        setup_bound_run(ldir.path(), json!({}), None, Rigour::Standard).await?;
+    ls.state = RunState::Completed;
+    ls.proofs.push(proof(&ls)?);
+    pass_council(&mut ls, vec![])?;
+    lstore.save_snapshot(&ls).await?;
+    let mut lview = lm.execution_snapshot_v1(&lr).await?;
+    let lhead = ls.run_root_head.clone().ok_or("legacy head")?;
+    let lrec = lview.receipt.as_mut().ok_or("legacy receipt")?;
+    assert_eq!(
+        (lrec.minimum_rigour, lrec.actual_rigour, &lrec.approval_ref),
+        (None, None, &None)
+    );
+    let raw = to_value(&*lrec)?;
+    assert!(
+        raw.get("minimum_rigour").is_none()
+            && raw.get("actual_rigour").is_none()
+            && raw.get("approval_ref").is_none()
+    );
+    lrec.landed = true;
+    assert!(lview.verified_delivery(&lr.context.base_sha, &lhead));
+    Ok(())
+}
