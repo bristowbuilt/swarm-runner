@@ -9,8 +9,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use swarm_checks::VisualQaCheck;
 use swarm_checks::{
-    BenchmarkCheck, BuildJobLimiter, CheckCache, CheckContext, CheckContextSpec, CheckError,
-    FormalCheck, FormalToolchain, ProjectCheckRegistry, build_check_context, trigger_matches,
+    BenchmarkCheck, BoxFuture, BuildJobLimiter, CheckCache, CheckContext, CheckContextSpec,
+    CheckError, FormalCheck, FormalToolchain, ProjectCheck, ProjectCheckRegistry,
+    build_check_context, trigger_matches,
 };
 use swarm_core::config::EffectiveConfig;
 use swarm_core::gates::ProofKind;
@@ -140,6 +141,76 @@ async fn formal_prefers_the_base_commit_custom_script() -> TestResult {
     Ok(())
 }
 
+#[allow(
+    dead_code,
+    reason = "pre-implementation fallback shadowed once CheckContext::with_formal_proof exists"
+)]
+trait PreImplWithFormalProof {
+    fn with_formal_proof(self, formal_proof: Option<FormalProofSpec>) -> Self;
+}
+
+impl PreImplWithFormalProof for CheckContext {
+    fn with_formal_proof(self, _formal_proof: Option<FormalProofSpec>) -> Self {
+        self
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "pre-implementation fallback bypassed once ProjectCheck::preflight(&self, ctx) exists"
+)]
+trait PreImplPreflight {
+    fn preflight<'a>(&'a mut self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<(), CheckError>>;
+}
+
+impl<T: ProjectCheck> PreImplPreflight for T {
+    fn preflight<'a>(
+        &'a mut self,
+        _ctx: &'a CheckContext,
+    ) -> BoxFuture<'a, Result<(), CheckError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "pre-implementation fallback shadowed once FormalCheck::verify_formal_readiness exists"
+)]
+trait PreImplVerifyFormalReadiness {
+    fn verify_formal_readiness<'a>(
+        &'a self,
+        ctx: &'a CheckContext,
+    ) -> BoxFuture<'a, Result<(), CheckError>>;
+}
+
+impl PreImplVerifyFormalReadiness for FormalCheck {
+    fn verify_formal_readiness<'a>(
+        &'a self,
+        _ctx: &'a CheckContext,
+    ) -> BoxFuture<'a, Result<(), CheckError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[allow(
+    unused_mut,
+    clippy::needless_pass_by_value,
+    reason = "owned mut receiver resolves ProjectCheck::preflight(&self) ahead of PreImplPreflight::preflight(&mut self)"
+)]
+async fn call_preflight<T: ProjectCheck>(
+    mut check: T,
+    ctx: &CheckContext,
+) -> Result<(), CheckError> {
+    check.preflight(ctx).await
+}
+
+fn formal_spec(name: &str) -> FormalProofSpec {
+    FormalProofSpec::TlaPair {
+        tla_path: format!(".swarm/formal/{name}.tla"),
+        cfg_path: format!(".swarm/formal/{name}.cfg"),
+    }
+}
+
 fn fake_tlc(repo: &Repo, name: &str, log: &std::path::Path, code: i32) -> Res<std::path::PathBuf> {
     #[cfg(not(windows))]
     {
@@ -161,13 +232,239 @@ fn fake_tlc(repo: &Repo, name: &str, log: &std::path::Path, code: i32) -> Res<st
     }
 }
 
+async fn formal_ctx(repo: &Repo, base: &swarm_core::ids::CommitSha) -> Res<CheckContext> {
+    Ok(build_check_context(CheckContextSpec {
+        repo_path: repo.path.clone(),
+        worktree_path: repo.path.clone(),
+        base_sha: base.clone(),
+        head_sha: base.clone(),
+        rigour: Rigour::Formal,
+        effective_config: EffectiveConfig::default(),
+        opt_in_flags: BTreeSet::new(),
+        sandbox: SandboxPolicy::off(repo.path.to_string_lossy()),
+        timeout: Duration::from_secs(60),
+    })
+    .await?)
+}
+
 #[tokio::test]
-async fn formal_tlc_summary_matches_formal_proof_spec() -> TestResult {
+async fn formal_tla_pair_target_runs_only_approved_pair_and_matches_summary() -> TestResult {
     let repo = Repo::new()?;
     repo.write(".swarm/formal/RigourFloor.tla", SPEC)?;
     repo.write(".swarm/formal/RigourFloor.cfg", "INIT Init\nNEXT Next\n")?;
-    let base = repo.commit("formal tla pair")?;
-    let ctx = build_check_context(CheckContextSpec {
+    repo.write(".swarm/formal/Other.tla", SPEC)?;
+    repo.write(".swarm/formal/Other.cfg", "INIT Init\nNEXT Next\n")?;
+    let base = repo.commit("two formal pairs")?;
+
+    let approved = formal_spec("RigourFloor");
+    let ctx = formal_ctx(&repo, &base)
+        .await?
+        .with_formal_proof(Some(approved.clone()));
+
+    let log = repo.scratch().join("tlc-target.log");
+    let ok_check = FormalCheck::with_toolchain(FormalToolchain {
+        tlc: Some(fake_tlc(&repo, "tlc-target", &log, 0)?),
+        ..FormalToolchain::default()
+    });
+    // Pre-workspace readiness reads from base_sha even when worktree_path does not yet exist.
+    let mut pre_ws_ctx = ctx.clone();
+    pre_ws_ctx.worktree_path = repo.scratch().join("pre-workspace-absent");
+    assert!(call_preflight(ok_check.clone(), &pre_ws_ctx).await.is_ok());
+    assert!(ok_check.verify_formal_readiness(&pre_ws_ctx).await.is_ok());
+
+    let passed = run(&with(ok_check), "formal", &ctx).await?;
+    assert_eq!(passed.status, CheckStatus::Passed, "{}", passed.summary);
+    assert_eq!(passed.kind, ProofKind::ProjectCheck("formal".to_owned()));
+    assert!(
+        approved.matches_summary(&passed.summary),
+        "expected summary matching {approved:?}, got: {}",
+        passed.summary
+    );
+    assert_eq!(count(&log), 1, "must run TLC only on the approved pair");
+    let invoked = std::fs::read_to_string(&log)?;
+    assert!(invoked.contains("RigourFloor.cfg"), "{invoked}");
+    assert!(invoked.contains("RigourFloor.tla"), "{invoked}");
+    assert!(!invoked.contains("Other.tla"), "{invoked}");
+
+    let fail_log = repo.scratch().join("tlc-target-fail.log");
+    let fail_reg = with(FormalCheck::with_toolchain(FormalToolchain {
+        tlc: Some(fake_tlc(&repo, "tlc-target-fail", &fail_log, 12)?),
+        ..FormalToolchain::default()
+    }));
+    let failed = run(&fail_reg, "formal", &ctx).await?;
+    assert_eq!(failed.status, CheckStatus::Failed, "{}", failed.summary);
+    assert!(!approved.matches_summary(&failed.summary));
+    Ok(())
+}
+
+#[tokio::test]
+async fn formal_run_and_preflight_fail_closed_when_approved_target_pair_is_missing() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(".swarm/formal/Unrelated.tla", SPEC)?;
+    repo.write(".swarm/formal/Unrelated.cfg", "INIT Init\nNEXT Next\n")?;
+    let base = repo.commit("only unrelated green model")?;
+
+    let approved = formal_spec("RigourFloor");
+    let ctx = formal_ctx(&repo, &base)
+        .await?
+        .with_formal_proof(Some(approved.clone()));
+    let log = repo.scratch().join("tlc-unrelated-missing.log");
+    let formal = FormalCheck::with_toolchain(FormalToolchain {
+        tlc: Some(fake_tlc(&repo, "tlc-unrelated-missing", &log, 0)?),
+        ..FormalToolchain::default()
+    });
+
+    let out = run(&with(formal.clone()), "formal", &ctx).await?;
+    assert_eq!(out.status, CheckStatus::Failed, "{}", out.summary);
+    assert_eq!(count(&log), 0, "must not execute unrelated model");
+    assert!(!approved.matches_summary(&out.summary));
+    assert!(
+        call_preflight(formal.clone(), &ctx).await.is_err(),
+        "FormalCheck::preflight must fail closed when approved target is missing"
+    );
+    assert!(
+        formal.verify_formal_readiness(&ctx).await.is_err(),
+        "FormalCheck::verify_formal_readiness must fail closed when approved target is missing"
+    );
+    assert!(
+        call_preflight(BenchmarkCheck, &ctx).await.is_ok(),
+        "ProjectCheck::preflight default must be a no-op"
+    );
+
+    // Target .tla without its matching .cfg must still fail closed alongside unrelated green pair.
+    repo.write(".swarm/formal/RigourFloor.tla", SPEC)?;
+    let partial = repo.commit("target missing cfg")?;
+    let ctx_partial = formal_ctx(&repo, &partial)
+        .await?
+        .with_formal_proof(Some(approved));
+    let out_partial = run(&with(formal.clone()), "formal", &ctx_partial).await?;
+    assert_eq!(
+        out_partial.status,
+        CheckStatus::Failed,
+        "{}",
+        out_partial.summary
+    );
+    assert_eq!(count(&log), 0);
+    assert!(call_preflight(formal.clone(), &ctx_partial).await.is_err());
+    assert!(formal.verify_formal_readiness(&ctx_partial).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn formal_base_script_vs_tla_pair_override_and_missing_tlc() -> TestResult {
+    let repo = Repo::new()?;
+    let script_hits = repo.scratch().join("formal-base-script.count");
+    repo.script(
+        ".swarm/formal/check",
+        &format!("{}\nexit 0", bump(&script_hits)),
+    )?;
+    repo.write(".swarm/formal/RigourFloor.tla", SPEC)?;
+    repo.write(".swarm/formal/RigourFloor.cfg", "INIT Init\nNEXT Next\n")?;
+    let base = repo.commit("base script and tla pair")?;
+    // Untrusted worktree script edit must remain ignored.
+    repo.script(".swarm/formal/check", "exit 1")?;
+
+    let base_spec = FormalProofSpec::BaseScript {
+        script_path: ".swarm/formal/check".to_owned(),
+    };
+    let tla_spec = formal_spec("RigourFloor");
+    let no_tlc = FormalCheck::with_toolchain(FormalToolchain::default());
+    let no_tlc_reg = with(no_tlc.clone());
+
+    // 1. formal_proof == None prefers base `.swarm/formal/check` without requiring TLC.
+    let ctx_none = formal_ctx(&repo, &base).await?;
+    let out_none = run(&no_tlc_reg, "formal", &ctx_none).await?;
+    assert_eq!(out_none.status, CheckStatus::Passed, "{}", out_none.summary);
+    assert_eq!(count(&script_hits), 1);
+    assert!(
+        base_spec.matches_summary(&out_none.summary),
+        "{}",
+        out_none.summary
+    );
+    assert!(call_preflight(no_tlc.clone(), &ctx_none).await.is_ok());
+    assert!(no_tlc.verify_formal_readiness(&ctx_none).await.is_ok());
+
+    // 2. FormalProofSpec::BaseScript runs base `.swarm/formal/check` without requiring TLC.
+    let ctx_script = ctx_none.clone().with_formal_proof(Some(base_spec.clone()));
+    let out_script = run(&no_tlc_reg, "formal", &ctx_script).await?;
+    assert_eq!(
+        out_script.status,
+        CheckStatus::Passed,
+        "{}",
+        out_script.summary
+    );
+    assert_eq!(count(&script_hits), 2);
+    assert!(
+        base_spec.matches_summary(&out_script.summary),
+        "{}",
+        out_script.summary
+    );
+    assert!(call_preflight(no_tlc.clone(), &ctx_script).await.is_ok());
+
+    // 3. FormalProofSpec::TlaPair bypasses base `.swarm/formal/check` and fails with MissingTool
+    // when TLC is unavailable.
+    let ctx_tla = ctx_none.with_formal_proof(Some(tla_spec.clone()));
+    let out_missing_tlc = run(&no_tlc_reg, "formal", &ctx_tla).await?;
+    assert_eq!(
+        out_missing_tlc.status,
+        CheckStatus::MissingTool,
+        "{}",
+        out_missing_tlc.summary
+    );
+    assert_eq!(count(&script_hits), 2, "TlaPair must not run base script");
+    assert!(call_preflight(no_tlc.clone(), &ctx_tla).await.is_err());
+    assert!(no_tlc.verify_formal_readiness(&ctx_tla).await.is_err());
+
+    // 4. With TLC available, FormalProofSpec::TlaPair runs TLC instead of base script.
+    let tlc_log = repo.scratch().join("tlc-override.log");
+    let with_tlc = FormalCheck::with_toolchain(FormalToolchain {
+        tlc: Some(fake_tlc(&repo, "tlc-override", &tlc_log, 0)?),
+        ..FormalToolchain::default()
+    });
+    let out_tla = run(&with(with_tlc.clone()), "formal", &ctx_tla).await?;
+    assert_eq!(out_tla.status, CheckStatus::Passed, "{}", out_tla.summary);
+    assert_eq!(count(&script_hits), 2, "TlaPair must bypass base script");
+    assert_eq!(count(&tlc_log), 1);
+    assert!(
+        tla_spec.matches_summary(&out_tla.summary),
+        "{}",
+        out_tla.summary
+    );
+    assert!(call_preflight(with_tlc.clone(), &ctx_tla).await.is_ok());
+
+    // 5. FormalProofSpec::BaseScript fails closed when `.swarm/formal/check` is absent on base.
+    let no_script_repo = Repo::new()?;
+    let empty_base = no_script_repo.commit("no base script")?;
+    no_script_repo.script(".swarm/formal/check", "exit 0")?;
+    let ctx_absent = formal_ctx(&no_script_repo, &empty_base)
+        .await?
+        .with_formal_proof(Some(base_spec));
+    let out_absent = run(&no_tlc_reg, "formal", &ctx_absent).await?;
+    assert!(
+        matches!(
+            out_absent.status,
+            CheckStatus::MissingTool | CheckStatus::Failed
+        ),
+        "absent base script must fail closed, got: {} ({:?})",
+        out_absent.summary,
+        out_absent.status
+    );
+    assert!(call_preflight(no_tlc.clone(), &ctx_absent).await.is_err());
+    assert!(no_tlc.verify_formal_readiness(&ctx_absent).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_context_spec_unchanged_and_formal_cache_isolates_targets() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(".swarm/formal/ModelA.tla", SPEC)?;
+    repo.write(".swarm/formal/ModelA.cfg", "INIT Init\nNEXT Next\n")?;
+    repo.write(".swarm/formal/ModelB.tla", SPEC)?;
+    repo.write(".swarm/formal/ModelB.cfg", "INIT Init\nNEXT Next\n")?;
+    let base = repo.commit("two models on same commit")?;
+
+    // Exact 9-field CheckContextSpec literal guards unowned launch.rs compatibility.
+    let base_ctx = build_check_context(CheckContextSpec {
         repo_path: repo.path.clone(),
         worktree_path: repo.path.clone(),
         base_sha: base.clone(),
@@ -180,157 +477,19 @@ async fn formal_tlc_summary_matches_formal_proof_spec() -> TestResult {
     })
     .await?;
 
-    let spec = FormalProofSpec::TlaPair {
-        tla_path: ".swarm/formal/RigourFloor.tla".to_owned(),
-        cfg_path: ".swarm/formal/RigourFloor.cfg".to_owned(),
-    };
-    let log = repo.scratch().join("tlc-pass.log");
-    let ok_reg = with(FormalCheck::with_toolchain(FormalToolchain {
-        tlc: Some(fake_tlc(&repo, "tlc-pass", &log, 0)?),
-        ..FormalToolchain::default()
-    }));
-    let passed = run(&ok_reg, "formal", &ctx).await?;
-    assert_eq!(passed.status, CheckStatus::Passed, "{}", passed.summary);
-    assert_eq!(passed.kind, ProofKind::ProjectCheck("formal".to_owned()));
-    assert!(
-        spec.matches_summary(&passed.summary),
-        "expected summary matching {spec:?}, got: {}",
-        passed.summary
-    );
-    let invoked = std::fs::read_to_string(&log)?;
-    assert!(invoked.contains("RigourFloor.cfg"), "{invoked}");
-    assert!(invoked.contains("RigourFloor.tla"), "{invoked}");
+    let spec_a = formal_spec("ModelA");
+    let spec_b = formal_spec("ModelB");
+    let spec_missing = formal_spec("ModelC");
+    let ctx_a = base_ctx.clone().with_formal_proof(Some(spec_a.clone()));
+    let ctx_b = base_ctx.clone().with_formal_proof(Some(spec_b.clone()));
+    let ctx_missing = base_ctx.clone().with_formal_proof(Some(spec_missing));
+    assert_eq!(ctx_a.base_sha, ctx_b.base_sha);
+    assert_eq!(ctx_a.commit_sha, ctx_b.commit_sha);
+    assert_eq!(ctx_a.code_tree_oid, ctx_b.code_tree_oid);
 
-    let fail_log = repo.scratch().join("tlc-fail.log");
-    let fail_reg = with(FormalCheck::with_toolchain(FormalToolchain {
-        tlc: Some(fake_tlc(&repo, "tlc-fail", &fail_log, 12)?),
-        ..FormalToolchain::default()
-    }));
-    let failed = run(&fail_reg, "formal", &ctx).await?;
-    assert_eq!(failed.status, CheckStatus::Failed, "{}", failed.summary);
-    assert!(
-        !spec.matches_summary(&failed.summary),
-        "failed outcome must not match FormalProofSpec::matches_summary: {}",
-        failed.summary
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn formal_unrelated_green_model_never_satisfies_approved_target() -> TestResult {
-    let repo = Repo::new()?;
-    repo.write(".swarm/formal/RigourFloor.tla", SPEC)?;
-    let missing_cfg_commit = repo.commit("target missing cfg")?;
-    let log = repo.scratch().join("tlc-unrelated.log");
+    let log = repo.scratch().join("tlc-cache-targets.log");
     let registry = with(FormalCheck::with_toolchain(FormalToolchain {
-        tlc: Some(fake_tlc(&repo, "tlc-unrelated", &log, 0)?),
-        ..FormalToolchain::default()
-    }));
-
-    let approved = FormalProofSpec::TlaPair {
-        tla_path: ".swarm/formal/RigourFloor.tla".to_owned(),
-        cfg_path: ".swarm/formal/RigourFloor.cfg".to_owned(),
-    };
-    let unrelated = FormalProofSpec::TlaPair {
-        tla_path: ".swarm/formal/Unrelated.tla".to_owned(),
-        cfg_path: ".swarm/formal/Unrelated.cfg".to_owned(),
-    };
-
-    // Without a matching .cfg for the approved target, formal fails closed without running TLC.
-    let mut ctx_missing = repo.ctx(&missing_cfg_commit, &missing_cfg_commit).await?;
-    ctx_missing.rigour = Rigour::Formal;
-    let missing_out = run(&registry, "formal", &ctx_missing).await?;
-    assert_eq!(
-        missing_out.status,
-        CheckStatus::Failed,
-        "{}",
-        missing_out.summary
-    );
-    assert!(!approved.matches_summary(&missing_out.summary));
-    assert_eq!(count(&log), 0);
-
-    // Adding an unrelated green .tla/.cfg pair records the unrelated pair and never satisfies the
-    // approved target's FormalProofSpec::matches_summary check.
-    repo.write(".swarm/formal/Unrelated.tla", SPEC)?;
-    repo.write(".swarm/formal/Unrelated.cfg", "INIT Init\nNEXT Next\n")?;
-    let unrelated_commit = repo.commit("unrelated green model")?;
-    let mut ctx_unrelated = repo.ctx(&missing_cfg_commit, &unrelated_commit).await?;
-    ctx_unrelated.rigour = Rigour::Formal;
-    let unrelated_out = run(&registry, "formal", &ctx_unrelated).await?;
-    assert_eq!(
-        unrelated_out.status,
-        CheckStatus::Passed,
-        "{}",
-        unrelated_out.summary
-    );
-    assert!(
-        unrelated.matches_summary(&unrelated_out.summary),
-        "expected summary naming exact verified pair {unrelated:?}, got: {}",
-        unrelated_out.summary
-    );
-    assert!(
-        !approved.matches_summary(&unrelated_out.summary),
-        "unrelated green model must never satisfy approved target: {}",
-        unrelated_out.summary
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn formal_base_script_execution_and_summary_match_formal_proof_spec() -> TestResult {
-    let repo = Repo::new()?;
-    let counter = repo.scratch().join("formal-base-script.count");
-    repo.script(
-        ".swarm/formal/check",
-        &format!("{}\nexit 0", bump(&counter)),
-    )?;
-    let base = repo.commit("base formal check")?;
-    // Untrusted worktree edits and unrelated TLA files must not override base `.swarm/formal/check`.
-    repo.script(".swarm/formal/check", "exit 1")?;
-    repo.write(".swarm/formal/Unrelated.tla", SPEC)?;
-    repo.write(".swarm/formal/Unrelated.cfg", "INIT Init\nNEXT Next\n")?;
-
-    let registry = with(FormalCheck::with_toolchain(FormalToolchain::default()));
-    let mut ctx = repo.ctx(&base, &base).await?;
-    ctx.rigour = Rigour::Formal;
-    let out = run(&registry, "formal", &ctx).await?;
-    assert_eq!(out.status, CheckStatus::Passed, "{}", out.summary);
-    assert_eq!(count(&counter), 1);
-
-    let spec = FormalProofSpec::BaseScript {
-        script_path: ".swarm/formal/check".to_owned(),
-    };
-    assert!(
-        spec.matches_summary(&out.summary),
-        "expected summary matching {spec:?}, got: {}",
-        out.summary
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn check_context_spec_fields_unchanged_and_formal_cache_isolates_models() -> TestResult {
-    let repo = Repo::new()?;
-    repo.write(".swarm/formal/ModelA.tla", SPEC)?;
-    repo.write(".swarm/formal/ModelA.cfg", "INIT Init\nNEXT Next\n")?;
-    let base = repo.commit("model a")?;
-
-    let ctx_a = build_check_context(CheckContextSpec {
-        repo_path: repo.path.clone(),
-        worktree_path: repo.path.clone(),
-        base_sha: base.clone(),
-        head_sha: base.clone(),
-        rigour: Rigour::Formal,
-        effective_config: EffectiveConfig::default(),
-        opt_in_flags: BTreeSet::new(),
-        sandbox: SandboxPolicy::off(repo.path.to_string_lossy()),
-        timeout: Duration::from_secs(60),
-    })
-    .await?;
-
-    let log = repo.scratch().join("tlc-cache.log");
-    let registry = with(FormalCheck::with_toolchain(FormalToolchain {
-        tlc: Some(fake_tlc(&repo, "tlc-cache", &log, 0)?),
+        tlc: Some(fake_tlc(&repo, "tlc-cache-targets", &log, 0)?),
         ..FormalToolchain::default()
     }));
     let limiter = BuildJobLimiter::new(1)?;
@@ -339,61 +498,58 @@ async fn check_context_spec_fields_unchanged_and_formal_cache_isolates_models() 
     let first = registry
         .run_check("formal", &ctx_a, &limiter, &cache)
         .await?;
-    let cached = registry
+    let hit = registry
         .run_check("formal", &ctx_a, &limiter, &cache)
         .await?;
     assert_eq!(first.status, CheckStatus::Passed, "{}", first.summary);
-    assert_eq!(cached.status, CheckStatus::Passed, "{}", cached.summary);
-    assert_eq!(count(&log), 1, "identical formal run should reuse cache");
-    let spec_a = FormalProofSpec::TlaPair {
-        tla_path: ".swarm/formal/ModelA.tla".to_owned(),
-        cfg_path: ".swarm/formal/ModelA.cfg".to_owned(),
-    };
-    assert!(
-        spec_a.matches_summary(&first.summary),
-        "expected summary matching {spec_a:?}, got: {}",
-        first.summary
-    );
+    assert_eq!(hit.status, CheckStatus::Passed, "{}", hit.summary);
+    assert!(spec_a.matches_summary(&first.summary), "{}", first.summary);
+    assert_eq!(count(&log), 1, "repeat run of ModelA must hit cache");
+    assert_eq!(cache.len(), 1);
 
-    std::fs::remove_file(repo.path.join(".swarm/formal/ModelA.tla"))?;
-    std::fs::remove_file(repo.path.join(".swarm/formal/ModelA.cfg"))?;
-    repo.write(".swarm/formal/ModelB.tla", SPEC)?;
-    repo.write(".swarm/formal/ModelB.cfg", "INIT Init\nNEXT Next\n")?;
-    let model_b = repo.commit("model b")?;
-
-    let ctx_b = build_check_context(CheckContextSpec {
-        repo_path: repo.path.clone(),
-        worktree_path: repo.path.clone(),
-        base_sha: base,
-        head_sha: model_b,
-        rigour: Rigour::Formal,
-        effective_config: EffectiveConfig::default(),
-        opt_in_flags: BTreeSet::new(),
-        sandbox: SandboxPolicy::off(repo.path.to_string_lossy()),
-        timeout: Duration::from_secs(60),
-    })
-    .await?;
-    assert_eq!(ctx_a.code_tree_oid, ctx_b.code_tree_oid);
-
+    // Same base_sha, commit_sha, and code_tree_oid with a different FormalProofSpec must not hit
+    // ModelA's cached pass.
     let second = registry
         .run_check("formal", &ctx_b, &limiter, &cache)
         .await?;
     assert_eq!(second.status, CheckStatus::Passed, "{}", second.summary);
-    assert_eq!(
-        count(&log),
-        2,
-        "distinct formal commit with same code_tree_oid must not hit prior cache"
-    );
-    let spec_b = FormalProofSpec::TlaPair {
-        tla_path: ".swarm/formal/ModelB.tla".to_owned(),
-        cfg_path: ".swarm/formal/ModelB.cfg".to_owned(),
-    };
     assert!(
         spec_b.matches_summary(&second.summary),
-        "expected summary matching {spec_b:?}, got: {}",
+        "{}",
         second.summary
     );
     assert!(!spec_a.matches_summary(&second.summary));
+    assert_eq!(
+        count(&log),
+        2,
+        "ModelB must re-run TLC instead of hitting ModelA cache"
+    );
+    assert_eq!(cache.len(), 2);
+
+    // Missing target on the same commit must fail closed and never inherit ModelA/ModelB cache.
+    let missing = registry
+        .run_check("formal", &ctx_missing, &limiter, &cache)
+        .await?;
+    assert_eq!(missing.status, CheckStatus::Failed, "{}", missing.summary);
+    assert_eq!(count(&log), 2);
+    assert_eq!(cache.len(), 2);
+
+    // Unspecified target (`formal_proof: None`) has its own cache key distinct from targeted runs.
+    let untargeted = registry
+        .run_check("formal", &base_ctx, &limiter, &cache)
+        .await?;
+    assert_eq!(
+        untargeted.status,
+        CheckStatus::Passed,
+        "{}",
+        untargeted.summary
+    );
+    assert_eq!(
+        count(&log),
+        4,
+        "untargeted run checks both ModelA and ModelB"
+    );
+    assert_eq!(cache.len(), 3);
     Ok(())
 }
 
