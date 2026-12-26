@@ -20,6 +20,57 @@ CONSTANT Fault
 ...                    check=True, stdout=subprocess.PIPE)
 >>> test_receipt_files()
 
+>>> from pathlib import Path
+>>> from subprocess import run, PIPE, STDOUT
+>>> from tempfile import TemporaryDirectory
+>>> def check_receipt(fault="None", probe=None):
+...     spec = Path(".swarm/formal/DeliveryReceipt.tla")
+...     with TemporaryDirectory() as tmp:
+...         cfg = Path(tmp) / "receipt.cfg"
+...         config = spec.with_suffix(".cfg").read_text().replace('"None"', f'"{fault}"')
+...         cfg.write_text(config + (f"\nINVARIANT {probe}\n" if probe else ""))
+...         args = ["tlc", "-workers", "auto", "-metadir", tmp + "/meta"]
+...         positive = fault == "None" and not probe
+...         if positive:
+...             args.extend(["-dump", tmp + "/states"])
+...         result = run(args + ["-config", cfg, spec], stdout=PIPE, stderr=STDOUT,
+...                      text=True, timeout=30)
+...         if positive:
+...             assert result.returncode == 0, result.stdout
+...             return next(Path(tmp).glob("states*")).read_text().split("State ")
+...         assert result.returncode != 0 and "State 2:" in result.stdout, result.stdout
+...         return result.stdout
+>>> def test_receipt_candidates():
+...     states = check_receipt()
+...     for defect in ('"failed"', '"skipped"', "approved |-> FALSE"):
+...         assert any('phase = "rejected"' in s and defect in s for s in states), defect
+...     assert any('phase = "landed"' in s and 'landed |-> TRUE' in s for s in states)
+>>> test_receipt_candidates()
+>>> def test_landing_probes():
+...     for probe, head, tree in [("NoInitialLanding", "h1", "t1"),
+...                               ("NoChangedTreeLanding", "h2", "t2"),
+...                               ("NoSameTreeLanding", "h2", "t1")]:
+...         trace = check_receipt(probe=probe)
+...         assert f"Invariant {probe} is violated" in trace, trace
+...         last = trace.rsplit("State ", 1)[1]
+...         assert 'phase = "landed"' in last and 'landed |-> TRUE' in last, last
+...         assert f'head = "{head}"' in last and f'tree = "{tree}"' in last, last
+>>> test_landing_probes()
+>>> def test_receipt_faults():
+...     for invariant, faults in [
+...         ("DeliverySound", "BaselineCheck DegradedCouncil ReducedCouncil "
+...                           "UnresolvedBlocker PendingDecision AcceptFailedCheck"),
+...         ("IndependentVerdicts", "OmitMaintainability OmitReuse OmitRegression DuplicateVerdict"),
+...         ("ExactCoverage", "EmptyEvidence PartialEvidence ExtraEvidence CrossIssueEvidence"),
+...         ("FreshSignoff", "StaleHead StaleSameTree")]:
+...         for fault in faults.split():
+...             trace = check_receipt(fault)
+...             assert f"Invariant {invariant} is violated" in trace, trace
+...             if fault == "AcceptFailedCheck":
+...                 last = trace.rsplit("State ", 1)[1]
+...                 assert 'phase = "authorized"' in last and '"failed"' in last, last
+>>> test_receipt_faults()
+
 *)
 
 \* Present every single-defect input even in the positive run.
@@ -28,9 +79,20 @@ ReviewFaults == {"OmitMaintainability", "OmitReuse", "OmitRegression",
                  "DuplicateVerdict"}
 EvidenceFaults == {"EmptyEvidence", "PartialEvidence", "ExtraEvidence",
                    "CrossIssueEvidence"}
-Inputs == ReviewFaults \cup EvidenceFaults \cup
-          {"Clean", "BaselineCheck", "DegradedCouncil", "ReducedCouncil",
-           "UnresolvedBlocker", "PendingDecision"}
+AdmissionFaults == ReviewFaults \cup EvidenceFaults \cup
+                   {"BaselineCheck", "DegradedCouncil", "ReducedCouncil",
+                    "UnresolvedBlocker", "PendingDecision"}
+ASSUME Fault \in AdmissionFaults \cup
+       {"None", "AcceptFailedCheck", "StaleHead", "StaleSameTree"}
+Inputs == AdmissionFaults \cup {"Clean", "FailedCheck", "MissingCheck", "Unapproved"}
+
+\* One formal run with a required project check. Missing proofs are skipped.
+RequiredChecks == {"full_check", "spec_tests", "project.formal"}
+Outcomes(d) ==
+    [name \in RequiredChecks |->
+        CASE name = "spec_tests" /\ d = "FailedCheck" -> "failed"
+          [] name = "project.formal" /\ d = "MissingCheck" -> "skipped"
+          [] OTHER -> "passed"]
 
 \* Each slot represents an approved NamedStatus. A duplicate occupies a slot.
 Approvals(d) ==
@@ -63,14 +125,15 @@ Init ==
     /\ pending = FALSE
     /\ receipt = "absent"
 
-\* Aggregate passing checks and a round of approvals bound to this commit.
+\* Bind check outcomes and a review round to this commit.
 Collect ==
     /\ phase = "collect"
     /\ \E d \in Inputs :
-        /\ proof' = [sha |-> head, oid |-> tree, inherited |-> d = "BaselineCheck"]
+        /\ proof' = [sha |-> head, oid |-> tree, outcomes |-> Outcomes(d),
+                     inherited |-> d = "BaselineCheck"]
         /\ review' = [sha |-> head, oid |-> tree, names |-> Approvals(d),
                       degraded |-> d = "DegradedCouncil", reduced |-> d = "ReducedCouncil",
-                      blocked |-> d = "UnresolvedBlocker"]
+                      blocked |-> d = "UnresolvedBlocker", approved |-> d # "Unapproved"]
         /\ witnesses' = Merged(d)
         /\ pending' = (d = "PendingDecision")
     /\ phase' = "build"
@@ -79,11 +142,16 @@ Collect ==
 Build ==
     /\ phase = "build"
     /\ receipt' = [result |-> head, oid |-> tree, checks |-> proof,
-                   verdicts |-> review, evidence |-> witnesses]
+                   verdicts |-> review, evidence |-> witnesses,
+                   approved |-> review.approved, landed |-> FALSE]
     /\ phase' = "inspect"
     /\ UNCHANGED <<head, tree, proof, review, witnesses, pending>>
 
 Admit(r) ==
+    /\ r.approved
+    /\ \A name \in RequiredChecks :
+        \/ r.checks.outcomes[name] = "passed"
+        \/ (Fault = "AcceptFailedCheck" /\ r.checks.outcomes[name] = "failed")
     /\ ~r.checks.inherited \/ Fault = "BaselineCheck"
     /\ ~r.verdicts.degraded \/ Fault = "DegradedCouncil"
     /\ ~r.verdicts.reduced \/ Fault = "ReducedCouncil"
@@ -114,7 +182,8 @@ Advance ==
 Land ==
     /\ phase = "authorized"
     /\ phase' = "landed"
-    /\ UNCHANGED <<head, tree, proof, review, witnesses, pending, receipt>>
+    /\ receipt' = [receipt EXCEPT !.landed = TRUE]
+    /\ UNCHANGED <<head, tree, proof, review, witnesses, pending>>
 
 Next == Collect \/ Build \/ Inspect \/ Advance \/ Land
         \/ (phase \in {"landed", "rejected"} /\ UNCHANGED vars)
@@ -122,7 +191,11 @@ Next == Collect \/ Build \/ Inspect \/ Advance \/ Land
 Signed == phase \in {"authorized", "landed"}
 
 DeliverySound ==
-    Signed => /\ ~pending
+    Signed => /\ receipt.landed = (phase = "landed")
+              /\ receipt.approved
+              /\ receipt.checks.sha = head /\ receipt.checks.oid = tree
+              /\ receipt.checks.outcomes = [name \in RequiredChecks |-> "passed"]
+              /\ ~pending
               /\ ~receipt.checks.inherited
               /\ ~receipt.verdicts.degraded
               /\ ~receipt.verdicts.reduced
