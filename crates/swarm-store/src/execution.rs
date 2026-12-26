@@ -59,19 +59,17 @@ impl Binding {
     }
 
     fn check_policy(&self, bound: Option<&BoundRigourMetadata>) -> Result<(), StoreError> {
+        // Older scoped claims stored only resource or predecessor fields.
         let policy = self
             .policy
             .get("policy")
-            .and_then(Value::as_object)
-            .ok_or_else(|| conflict("missing execution policy"))?;
+            .unwrap_or(&self.policy)
+            .as_object()
+            .ok_or_else(|| conflict("invalid execution policy"))?;
         let Some(bound) = bound else {
             if !self.identity["workspace_id"]
                 .as_str()
                 .is_some_and(valid_identifier)
-                || !policy
-                    .get("policy_version")
-                    .and_then(Value::as_str)
-                    .is_some_and(valid_identifier)
                 || [
                     "minimum_rigour",
                     "formal_proof",
@@ -313,6 +311,40 @@ impl<'a> ExecutionWriter<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_scoped_replacements_without_nested_policy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut binding = Binding {
+            run_id: RunId::parse("next")?,
+            claim_key: "next".into(),
+            identity: json!({"workspace_id":"ws","repo_id":"repo-a","issue_uuid":"issue"}),
+            policy: json!({}),
+        };
+        for policy in [
+            json!({}),
+            json!({"resource":"scope"}),
+            json!({"predecessor_run_id":"previous"}),
+            json!({"resource":"scope","predecessor_run_id":"previous","inferred_predecessor":true}),
+            json!({"policy":{}}),
+        ] {
+            binding.policy = policy;
+            assert_eq!(binding.rigour_binding()?, None);
+            let legacy = binding.rigour_binding_or_legacy()?;
+            assert_eq!(legacy.minimum_rigour, Rigour::Standard);
+            assert_eq!(legacy.actual_rigour, Rigour::Standard);
+        }
+        for invalid in [
+            Value::Null,
+            json!({"policy":null}),
+            json!({"minimum_rigour":"formal"}),
+            json!({"resource":"scope","rigour_binding":null}),
+        ] {
+            binding.policy = invalid;
+            assert!(binding.rigour_binding_or_legacy().is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn binding_codec_preserves_policy_and_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
