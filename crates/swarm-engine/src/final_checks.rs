@@ -16,6 +16,7 @@ use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::scheduler::{FinalCheckOutcome, RunSnapshot, SchedulerEvent};
 use swarm_core::spec::SpecRecord;
+use swarm_git::tree::hash_spec_files;
 
 use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;

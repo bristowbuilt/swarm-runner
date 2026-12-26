@@ -155,7 +155,21 @@ fn unapproved_drift_has_no_exception() -> R {
 fn an_exception_needs_its_own_run_card_tree_and_locked_spec() -> R {
     let snap = repaired_with(&drifted(), &drifted())?;
     assert!(!is_tampered(&snap));
-    let breaks: [Break; 6] = [
+    let breaks: [Break; 9] = [
+        |s| {
+            s.decisions[0].body.clear();
+            Ok(())
+        },
+        |s| {
+            s.spec_exceptions[0].head_sha = swarm_core::ids::CommitSha::parse(&"9".repeat(40))?;
+            Ok(())
+        },
+        |s| {
+            let new = "a".repeat(40);
+            s.spec_exceptions[0].approved_oid = Some(new.clone());
+            s.current_spec_file_hashes.insert(test_path("t1"), new);
+            Ok(())
+        },
         |s| {
             s.spec_exceptions[0].run_id = RunId::parse("run-2")?;
             Ok(())

@@ -189,6 +189,76 @@ async fn unique_claim_isolated_decisions_and_fences() -> TestResult {
 }
 
 #[tokio::test]
+async fn upgrade_distinguishes_both_preview_layouts_and_preserves_history() -> TestResult {
+    let repairs = "ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+                   ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+                   ALTER TABLE run_meta DROP COLUMN carried_findings_json;";
+    let rigour = "ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+                  ALTER TABLE run_meta DROP COLUMN approval_ref;
+                  ALTER TABLE run_meta DROP COLUMN formal_proof_json;";
+    for (n, ddl) in [(17, repairs), (17, rigour), (18, repairs)] {
+        let (_dir, path, store) = run_store().await?;
+        let mut snapshot = crate::common::populated_snapshot()?;
+        if ddl == rigour {
+            snapshot.minimum_rigour = None;
+            snapshot.approval_ref = None;
+            snapshot.formal_proof = None;
+            snapshot.repair_attempts = vec![serde_json::from_value(json!({
+                "round_id":"r1", "attempt":1, "fix_round":0, "finding_ids":[2],
+                "file_paths":["a.rs"], "failure":"validation", "reason":"fence",
+                "head":null,"recovery_ref":null
+            }))?];
+        } else {
+            snapshot.minimum_rigour = Some(swarm_core::types::Rigour::Standard);
+            snapshot.approval_ref = Some(String::from("apr-upgrade").try_into()?);
+        }
+        store.save_snapshot(&snapshot).await?;
+        drop(store);
+        let delivery = if n == 17 {
+            "ALTER TABLE run_meta DROP COLUMN delivery_scope_json;"
+        } else {
+            ""
+        };
+        raw(&path)?.execute_batch(&format!("{ddl}{delivery}PRAGMA user_version={n};"))?;
+        let migrated = RunStore::open(&path).await?;
+        assert_eq!(migrated.load_snapshot().await?.as_ref(), Some(&snapshot));
+        assert_eq!(user_version(&path)?, i64::try_from(RUN_SCHEMA_VERSION)?);
+        drop(migrated);
+        assert_eq!(
+            RunStore::open(&path).await?.load_snapshot().await?,
+            Some(snapshot)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_or_incomplete_layout_keeps_its_previous_version() -> TestResult {
+    for (version, drop_column) in [(17, "minimum_rigour"), (18, "spec_exceptions_json")] {
+        let (_dir, path, store) = run_store().await?;
+        store
+            .save_snapshot(&crate::common::populated_snapshot()?)
+            .await?;
+        drop(store);
+        raw(&path)?.execute_batch(&format!(
+            "ALTER TABLE run_meta DROP COLUMN {drop_column};PRAGMA user_version={version};"
+        ))?;
+        assert!(matches!(
+            RunStore::open(&path).await,
+            Err(StoreError::MigrationFailed(_))
+        ));
+        assert_eq!(user_version(&path)?, version);
+        let exists: i64 = raw(&path)?.query_row(
+            "SELECT count(*) FROM pragma_table_info('run_meta') WHERE name=?1",
+            [drop_column],
+            |r| r.get(0),
+        )?;
+        assert_eq!(exists, 0, "partial upgrade survived rollback");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn run_db_upgrades_additively_from_v15_and_v16() -> TestResult {
     use swarm_core::scheduler::RunSnapshot;
 

@@ -39,10 +39,8 @@ impl SpecLock {
         }
         spec.test_paths.retain(|path| hashes.contains_key(path));
         spec.locked_hashes = hashes;
-        // The red run counted the original tests; the approved ones must still run.
-        if let Some(red) = &mut spec.red_test {
-            red.total_tests = red.total_tests.min(1);
-        }
+        // An exception pins a file state. It grants no authority to weaken
+        // the independent suite's observed test-count requirement.
         (!spec.test_paths.is_empty()).then_some(spec)
     }
 }
@@ -196,7 +194,9 @@ mod tests {
                 "edited.sh": blob(repo, base, "edited.sh")?,
                 "gone.sh": blob(repo, base, "gone.sh")?,
             },
-            "state": "locked", "red_test": null, "verdict": null,
+            "state": "locked", "red_test": {
+                "compiled":true,"total_tests":19,"failed_tests":1,"non_hollow":true,"detail":"red"
+            }, "verdict": null,
         }))?);
         let card: DecisionCard = serde_json::from_value(json!({
             "id": "dc-1", "run_id": "run", "kind": "gate_override",
@@ -212,6 +212,12 @@ mod tests {
                 "head_sha": drift, "code_tree_oid": tree, "approved_oid": oid,
             }))?);
         }
+        snap.decisions[0].body = snap
+            .spec_exceptions
+            .iter()
+            .map(swarm_core::spec::SpecException::approval_line)
+            .collect::<Vec<_>>()
+            .join("\n");
         Ok(snap)
     }
 
@@ -244,7 +250,12 @@ mod tests {
             .into_iter()
             .next()
             .and_then(super::SpecLock::into_approved);
-        assert_eq!(run.ok_or("nothing to run")?.test_paths, ["edited.sh"]);
+        let active = run.ok_or("nothing to run")?;
+        assert_eq!(active.test_paths, ["edited.sh"]);
+        assert_eq!(
+            active.red_test.ok_or("missing red evidence")?.total_tests,
+            19
+        );
 
         // Any further change does not, not even back to the lock or for a removed file.
         let edits = [

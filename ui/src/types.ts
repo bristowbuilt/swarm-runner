@@ -342,6 +342,7 @@ export interface RepairAttempt {
 export interface DeliveryStatus {
   execution: RunState;
   state: "pending" | "ready" | "blocked" | "cancelled";
+  evidence_gap?: string;
   blockers: {
     origin_run_id: string;
     round_id: string;

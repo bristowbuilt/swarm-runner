@@ -16,7 +16,7 @@ pub enum DeliveryState {
     /// The run has not finished.
     Pending,
     Ready,
-    /// The run finished with confirmed P0/P1 findings no independent review saw resolved.
+    /// Work finished with open defects or incomplete approved-design evidence.
     Blocked,
     Cancelled,
 }
@@ -28,6 +28,8 @@ pub struct DeliveryStatus {
     pub state: DeliveryState,
     /// Confirmed P0/P1 findings still open, whatever the run's state.
     pub blockers: Vec<UnresolvedDefectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_gap: Option<String>,
 }
 
 impl RunSnapshot {
@@ -36,8 +38,15 @@ impl RunSnapshot {
         if let Some(round) = &self.council {
             add_confirmed(round, &self.run_id, &mut blockers);
         }
+        let evidence_gap = if self.state == RunState::Completed && blockers.is_empty() {
+            self.delivery_blocker().map(str::to_owned)
+        } else {
+            None
+        };
         let state = match self.state {
-            RunState::Completed if blockers.is_empty() => DeliveryState::Ready,
+            RunState::Completed if blockers.is_empty() && evidence_gap.is_none() => {
+                DeliveryState::Ready
+            }
             RunState::Completed => DeliveryState::Blocked,
             RunState::Cancelled => DeliveryState::Cancelled,
             _ => DeliveryState::Pending,
@@ -46,6 +55,7 @@ impl RunSnapshot {
             execution: self.state,
             state,
             blockers,
+            evidence_gap,
         }
     }
 
@@ -54,6 +64,12 @@ impl RunSnapshot {
         let status = self.delivery_status();
         if status.state != DeliveryState::Blocked {
             return None;
+        }
+        if let Some(reason) = status.evidence_gap {
+            return Some(format!(
+                "run '{}' is missing required delivery evidence ({reason})",
+                self.run_id
+            ));
         }
         let mut text = format!(
             "run '{}' finished, but {} confirmed P0/P1 finding(s) are unresolved, so its result \

@@ -212,7 +212,10 @@ async fn http_actor_header_validation_and_agent_pause_steer_and_launch_ceilings(
     let repo_id = h.register().await?;
 
     assert_bad_actor_headers(&http, &url, &token).await?;
-    assert_agent_pause_and_steer(&h, &http, &url, &token, &http_mcp, &repo_id).await?;
+    Box::pin(assert_agent_pause_and_steer(
+        &h, &http, &url, &token, &http_mcp, &repo_id,
+    ))
+    .await?;
     assert_agent_launch_cost_ceiling(&h, &local_mcp, &http_mcp, &repo_id).await?;
 
     server.abort();

@@ -260,6 +260,11 @@ fn dropped_tests_unreviewed_edits_and_duplicate_infrastructure_fail_closed() -> 
             }
             _ => s.specs[0].verdict = None,
         }
+        assert!(s.delivery_refusal().is_some(), "apply fault {fault}");
+        assert!(
+            s.delivery_status().evidence_gap.is_some(),
+            "status fault {fault}"
+        );
         assert!(!t.delivered(true)?, "fault {fault}");
     }
     Ok(())

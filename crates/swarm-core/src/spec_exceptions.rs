@@ -28,7 +28,23 @@ pub struct SpecException {
     pub approved_oid: Option<String>,
 }
 
+fn approval_line(spec: &SpecId, head: &CommitSha, path: &str, oid: Option<&str>) -> String {
+    let state = oid.map_or_else(|| "removed".into(), |oid| format!("as blob `{oid}`"));
+    let path = path.escape_debug();
+    format!("- `{path}` {state} (spec `{spec}`, commit `{head}`)")
+}
+
 impl SpecException {
+    /// Exact text displayed when the owner approved this file state.
+    pub fn approval_line(&self) -> String {
+        approval_line(
+            &self.spec_id,
+            &self.head_sha,
+            &self.path,
+            self.approved_oid.as_deref(),
+        )
+    }
+
     /// Whether the saved approval still backs this exception for `run_id` and `spec`.
     fn is_backed(&self, run_id: &RunId, decisions: &[DecisionCard], spec: &SpecRecord) -> bool {
         self.run_id == *run_id
@@ -42,6 +58,7 @@ impl SpecException {
                     && card.status == DecisionStatus::Approved
                     && card.gate_id == gate_for(&ProofKind::SpecTests)
                     && card.code_tree_oid.as_ref() == Some(&self.code_tree_oid)
+                    && card.body.lines().any(|line| line == self.approval_line())
             })
     }
 }
@@ -111,12 +128,13 @@ pub(crate) fn approval_note(snapshot: &RunSnapshot, gate_id: &str) -> String {
     if gate_for(&ProofKind::SpecTests).as_deref() != Some(gate_id) {
         return String::new();
     }
+    let Some(head) = snapshot.run_root_head.as_ref() else {
+        return String::new();
+    };
     let mut files = String::new();
-    for (_, path, oid) in drift(snapshot) {
-        let _ = match oid {
-            Some(oid) => write!(files, "\n- `{path}` as blob `{oid}`"),
-            None => write!(files, "\n- `{path}` removed"),
-        };
+    for (spec, path, oid) in drift(snapshot) {
+        let line = approval_line(&spec, head, &path, oid.as_deref());
+        let _ = write!(files, "\n{line}");
     }
     if files.is_empty() {
         return files;
@@ -138,7 +156,9 @@ pub(crate) fn record_approved(snapshot: &mut RunSnapshot, card_id: &DecisionCard
         &gate_for(&ProofKind::SpecTests).unwrap_or_default(),
     );
     let approved = snapshot.decisions.iter().any(|card| {
-        &card.id == card_id
+        !note.is_empty()
+            && &card.id == card_id
+            && card.run_id == snapshot.run_id
             && card.kind == DecisionKind::GateOverride
             && card.status == DecisionStatus::Approved
             && card.gate_id == gate_for(&ProofKind::SpecTests)

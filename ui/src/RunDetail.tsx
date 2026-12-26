@@ -88,15 +88,17 @@ export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: ()
 
       {blocked && (
         <div className="banner amber">
-          <strong>Finished, but not deliverable.</strong> These confirmed findings are unresolved, so the result cannot
-          be applied or opened as a pull request:
-          <ul>
+          <strong>Delivery blocked.</strong>{" "}
+          {data.delivery?.evidence_gap
+            ? `Required evidence is incomplete (${data.delivery.evidence_gap}).`
+            : "Resolve the confirmed findings before applying the result or opening a pull request."}
+          {!!data.delivery?.blockers.length && <ul>
             {data.delivery?.blockers.map((b) => (
               <li key={`${b.origin_run_id}:${b.round_id}:${b.finding_id}`}>
                 {b.severity} <span className="mono">{b.file_path}</span>: {b.summary}
               </li>
             ))}
-          </ul>
+          </ul>}
         </div>
       )}
 
