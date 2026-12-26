@@ -130,7 +130,7 @@ async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineEr
     let Some(entry) = hub.get_run(&s.run_id).await? else {
         return Ok(false);
     };
-    if entry.base_sha != c.base_sha || entry.repo_id != c.repo_id {
+    if entry.rigour != s.rigour || entry.base_sha != c.base_sha || entry.repo_id != c.repo_id {
         return Err(conflict());
     }
     if entry.applied_at_utc.is_none() {
@@ -233,12 +233,46 @@ pub(crate) fn pending(s: &RunSnapshot, record: &ExecutionRecord) -> Vec<Pending>
     result
 }
 
+fn validate_formal_evidence(s: &RunSnapshot) -> Result<(), EngineError> {
+    use swarm_core::{gates::ProofKind, ports::CheckStatus, scheduler::RunState};
+    let Some(target) = &s.formal_proof else {
+        return Ok(());
+    };
+    let proof = s.proofs.iter().rev().find(|p| {
+        p.ticket_id.is_none()
+            && matches!(&p.kind, ProofKind::ProjectCheck(id) if id == "formal")
+            && Some(&p.commit_sha) == s.run_root_head.as_ref()
+            && Some(&p.code_tree_oid) == s.code_tree_oid.as_ref()
+    });
+    // A running check may still be absent or failing. A claimed pass must
+    // always identify the approved target, and completion requires that pass.
+    if let Some(p) = proof.filter(|p| p.passed || p.status == CheckStatus::Passed) {
+        if p.passed
+            && p.status == CheckStatus::Passed
+            && !p.inherited_from_baseline
+            && target.matches_summary(&p.summary)
+        {
+            return Ok(());
+        }
+        return Err(conflict());
+    }
+    if s.state == RunState::Completed {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 async fn reconcile(
     hub: &HubStore,
     store: &RunStore,
     mut record: ExecutionRecord,
 ) -> Result<ExecutionSnapshotReply, EngineError> {
     let c: C = serde_json::from_value(record.binding.identity.clone())?;
+    let bound = record
+        .binding
+        .rigour_binding_or_legacy()
+        .map_err(|_err| conflict())?;
+    let legacy = record.binding.policy.get("rigour_binding").is_none();
     let run = record.binding.run_id.clone();
     let requirements = record
         .binding
@@ -256,19 +290,29 @@ async fn reconcile(
             .copied()
             .unwrap_or_default();
         let (snapshot, high, rows) = store.execution_source(offset).await?;
-        let s = snapshot.ok_or_else(conflict)?;
+        let mut s = snapshot.ok_or_else(conflict)?;
         if s.run_id != run || s.repo_id != c.repo_id || high < offset {
             return Err(conflict());
         }
+        crate::rigour_floor::check_snapshot(&s, &bound, legacy).map_err(|_err| conflict())?;
+        validate_formal_evidence(&s)?;
         let mut view = empty(hub, &run).await?;
         view.state = serde_json::from_value(to_value(s.state)?)?;
         view.decisions = pending(&s, &record);
-        view.receipt = crate::final_checks::receipt::build(
-            &s,
-            &c.base_sha,
-            landed(hub, &s, &c).await?,
-            &requirements,
-        );
+        let landed = landed(hub, &s, &c).await?;
+        view.receipt = if legacy {
+            // A resumed legacy snapshot may have an explicit Standard floor.
+            s.minimum_rigour = None;
+            crate::final_checks::receipt::build(&s, &c.base_sha, landed, &requirements)
+        } else {
+            crate::final_checks::receipt::build_with_binding(
+                &s,
+                &c.base_sha,
+                landed,
+                &requirements,
+                Some(&bound),
+            )
+        };
         let batch = journal::Batch::new(&record, view, rows, offset, high)?;
         let binding = record.binding.clone();
         if let Some(result) = hub
@@ -282,4 +326,58 @@ async fn reconcile(
             return Err(conflict());
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn appended_formal_proof_supersedes_wrong_target() -> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::{
+        gates::{ProofKind, ProofRecord},
+        ids::{CommitSha, MemberName, RepoId, TreeOid},
+        ports::CheckStatus,
+        rigour_contract::FormalProofSpec,
+        scheduler::RunState,
+        types::{BudgetConfig, ModelFamily, Rigour},
+    };
+    let dir = tempfile::tempdir()?;
+    let store = RunStore::open(dir.path().join("run.db")).await?;
+    let head = CommitSha::parse(&"b".repeat(40))?;
+    let tree = TreeOid::parse(&"c".repeat(40))?;
+    let mut s = RunSnapshot::new(
+        RepoId::parse("repo")?,
+        RunId::parse("run")?,
+        Rigour::Formal,
+        head.clone(),
+        tree.clone(),
+        vec![ModelFamily::Claude, ModelFamily::OpenAi],
+        vec![],
+        BudgetConfig::default(),
+    )?;
+    s.state = RunState::Completed;
+    s.formal_proof = Some(FormalProofSpec::BaseScript {
+        script_path: ".swarm/formal/check".into(),
+    });
+    let mut proof = ProofRecord {
+        ticket_id: None,
+        kind: ProofKind::ProjectCheck("formal".into()),
+        commit_sha: head,
+        code_tree_oid: tree,
+        actor: MemberName::parse("checker")?,
+        passed: true,
+        status: CheckStatus::Passed,
+        summary: "formal: unrelated: passed".into(),
+        output: None,
+        duration_ms: 1,
+        env_keys: vec![],
+        inherited_from_baseline: false,
+        created_at_utc: "now".into(),
+    };
+    s.proofs.push(proof.clone());
+    store.save_snapshot(&s).await?;
+    assert!(validate_formal_evidence(&store.load_snapshot().await?.ok_or("snapshot")?).is_err());
+    proof.summary = "formal: .swarm/formal/check: passed".into();
+    s.proofs.push(proof);
+    store.save_snapshot(&s).await?;
+    validate_formal_evidence(&store.load_snapshot().await?.ok_or("snapshot")?)?;
+    Ok(())
 }

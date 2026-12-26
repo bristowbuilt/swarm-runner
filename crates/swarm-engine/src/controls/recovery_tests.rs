@@ -466,3 +466,335 @@ async fn pending_rejects_replaced_rerun_after_progress() -> Res {
 }
 
 mod choices;
+
+use crate::execution::{
+    Admission, AdmissionPermit, AdmitRunRequest, Call, Decisions as _, Pending, ResourceLifecycle,
+};
+use crate::{EngineError, EngineManager, EngineOptions};
+use std::{fs, sync::Arc};
+use swarm_core::ids::{CommitSha, DecisionCardId};
+use swarm_core::rigour_contract::{BoundRigourMetadata, FormalProofSpec};
+
+const PF: &str = r#"{"kind":"tla_pair","tla_path":".swarm/formal/Model.tla","cfg_path":".swarm/formal/Model.cfg"}"#;
+const REPO_SEED: &str = "mkdir -p ../hub .swarm/jigs/sh .swarm/formal && printf '[project]\\njigs=[\"sh\"]\\nrigour=\"standard\"\\n' > .swarm.toml && printf '#!/bin/sh\\nexit 0\\n' > .swarm/jigs/sh/check && printf '#!/bin/sh\\nexit 0\\n' > ../fake-tlc && chmod +x ../fake-tlc && printf '[sandbox]\\nmode=\"off\"\\n[models.default]\\ndriver=\"claude_cli\"\\nprovider=\"anthropic\"\\nmodel=\"claude-sonnet\"\\n[models.roles.verifier]\\ndriver=\"acp\"\\nprovider=\"antigravity\"\\nmodel=\"gemini-pro\"\\n' > ../hub/config.toml && printf -- '---- MODULE Model ----\\n====\\n' > .swarm/formal/Model.tla && printf 'INIT Init\\n' > .swarm/formal/Model.cfg && git init -b main -q && git add -A && git -c user.name=T -c user.email=t@e commit -qm t && git rev-parse HEAD";
+
+fn formal_fixture(apr: &str) -> Res<(Binding, RecoverRunRequest, RunSnapshot)> {
+    let (mut b, r, mut s) = fixture(Action::Retry)?;
+    let pf: serde_json::Value = serde_json::from_str(PF)?;
+    let bound: BoundRigourMetadata = serde_json::from_value(
+        json!({"minimum_rigour":"formal","actual_rigour":"formal","approval_ref":apr,"design_revision":"rev-1","formal_proof":pf}),
+    )?;
+    b.policy = json!({"resource":"scope","recovery":b.policy["recovery"],"policy":{"actions":[Action::Retry,Action::Repair],"max_retries":2,"policy_version":"v1","max_concurrent":2,"minimum_rigour":"formal","formal_proof":pf,"default_approval_ref":apr,"require_approval_ref":true}});
+    b.set_rigour_binding(&bound)?;
+    (s.rigour, s.minimum_rigour) = (Rigour::Formal, Some(Rigour::Formal));
+    (s.approval_ref, s.formal_proof) = (bound.approval_ref, bound.formal_proof);
+    Ok((b, r, s))
+}
+
+struct LiveGuard<'a>(&'a EngineManager);
+impl Admission for LiveGuard<'_> {
+    fn reserve<'a>(
+        &'a self,
+        _: &'a AuthenticatedScope,
+        _: &'a AdmitRunRequest,
+    ) -> Call<'a, AdmissionPermit> {
+        Box::pin(async { Err(EngineError::Conflict("unused".into())) })
+    }
+    fn revalidate<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
+        self.0.prepare(p)
+    }
+    fn release<'a>(&'a self, p: &'a AdmissionPermit) -> Call<'a, ()> {
+        self.0.cleanup(p)
+    }
+}
+
+async fn wait_paused(
+    eng: &EngineManager,
+    b: &Binding,
+    prev: Option<&DecisionCardId>,
+    issue: bool,
+) -> Res<(DecisionCardId, CommitSha)> {
+    for _ in 0..500 {
+        let s = eng.snapshot(&b.run_id).await?;
+        if s.state == RunState::Paused
+            && let Some(c) = s.pending_card().filter(|c| prev.is_none_or(|o| &c.id != o))
+        {
+            let (id, rev) = (c.id.clone(), s.run_root_head.ok_or("head")?);
+            if issue {
+                eng.issue(
+                    b,
+                    serde_json::from_value::<Pending>(
+                        json!({"decision_id":id,"action":"retry","revision":rev}),
+                    )?,
+                )
+                .await?;
+            }
+            return Ok((id, rev));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Err("timeout".into())
+}
+
+async fn start_live_recovery(
+    formal: bool,
+) -> Res<(
+    tempfile::TempDir,
+    EngineManager,
+    Arc<swarm_drivers::MockDriverExecutor>,
+    Binding,
+    serde_json::Value,
+)> {
+    let dir = tempfile::tempdir()?;
+    let (home, rp) = (dir.path().join("hub"), dir.path().join("repo"));
+    fs::create_dir_all(&rp)?;
+    let out = std::process::Command::new("sh")
+        .args(["-c", REPO_SEED])
+        .current_dir(&rp)
+        .output()?;
+    let sha = String::from_utf8(out.stdout)?.trim().to_owned();
+    let tc = swarm_checks::FormalToolchain {
+        tlc: Some(dir.path().join("fake-tlc")),
+        ..Default::default()
+    };
+    let mut checks = swarm_checks::ProjectCheckRegistry::new();
+    checks.register(Arc::new(swarm_checks::FormalCheck::with_toolchain(tc)))?;
+    let mut opts = EngineOptions::new(&home);
+    (opts.available_drivers, opts.resume_runs) =
+        (Some(vec![DriverKind::ClaudeCli, DriverKind::Acp]), false);
+    opts.spec_test_command = Some(vec!["sh".into(), "-c".into(), "exit 0".into()]);
+    opts.mcp_bridge_command = Some(vec!["/bin/false".into()]);
+    let driver = Arc::new(swarm_drivers::MockDriverExecutor::with_handler(|_| {
+        let mut o = swarm_drivers::MockDriverExecutor::quota_exhausted();
+        o.usage.cost_usd = Some(0.01);
+        Ok(o)
+    }));
+    let drv = Arc::clone(&driver) as Arc<dyn swarm_drivers::DriverExecutor>;
+    let eng = EngineManager::open(opts, drv, checks).await?;
+    let repo = eng.register_repo(&rp, None).await?;
+    let pf: serde_json::Value = serde_json::from_str(PF)?;
+    let mut policy =
+        json!({"policy_version":"v1","max_retries":2,"actions":["retry"],"max_concurrent":4});
+    let mut approvals = json!({});
+    if formal {
+        policy = json!({"policy_version":"v1","max_retries":2,"minimum_rigour":"formal","formal_proof":pf,"default_approval_ref":"apr-1","require_approval_ref":true,"actions":["retry"],"max_concurrent":4});
+        approvals = json!({"apr-1":{"approval_ref":"apr-1","repo_id":repo.id.as_str(),"workspace_id":"ws","policy_version":"v1","base_sha":sha,"design_revision":"rev-1","design_floor":"formal","formal_proof":pf,"active":true,"require_approval_ref":true}});
+    }
+    let rec = json!({"models":["anthropic/claude-sonnet","antigravity/gemini-pro"],"owned_paths":["src/**"],"max_cost_usd":10.0,"direct_principal":"service","private_inbound":"dm-in","private_outbound":"dm-out","reassign_to":null});
+    #[cfg(unix)]
+    let mid = {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = rp.metadata()?;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let mid = (0_u64, 0_u64);
+    let bundle = json!({"policy":policy,"slots":{"provider":1,"xcode":0,"simulator":0},"paths":["."],"mount":rp,"mount_identity":mid,"max_cost_usd":10.0,"large_build":false,"prerequisites":[],"recovery":rec});
+    let rcfg = json!({"capacity":{"xcode":4,"simulator":4,"provider":4},"repos":{repo.id.as_str():bundle},"approvals":approvals});
+    fs::write(home.join("resources.json"), serde_json::to_vec(&rcfg)?)?;
+    let v = json!({"workspace_id":"ws","repo_id":repo.id.as_str(),"issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301","brief_revision":"rev","base_sha":sha,"attempt":1,"correlation_id":"corr","policy_version":"v1"});
+    let run_id = RunId::parse(if formal { "run-formal" } else { "run-legacy" })?;
+    let mut b: Binding = serde_json::from_value(
+        json!({"claim_key":format!("claim-{run_id}"),"run_id":run_id,"identity":v,"policy":{"resource":"scope","policy":policy,"prerequisites":bundle,"recovery":rec}}),
+    )?;
+    if formal {
+        b.set_rigour_binding(&serde_json::from_value::<BoundRigourMetadata>(json!({"minimum_rigour":"formal","actual_rigour":"formal","approval_ref":"apr-1","design_revision":"rev-1","formal_proof":pf}))?)?;
+    }
+    claim(&eng.shared.hub, &b).await?;
+    let permit = AdmissionPermit {
+        binding: b.clone(),
+        context: serde_json::from_value(v.clone())?,
+        policy: serde_json::from_value(policy)?,
+        reservation: eng.reserve_resources(&b).await?,
+    };
+    let rigour = [Rigour::Standard, Rigour::Formal][usize::from(formal)];
+    let spec = crate::launch::LaunchSpec {
+        repo_id: repo.id.clone(),
+        title: "t".into(),
+        goal: "g".into(),
+        rigour,
+        max_cost_usd: Some(10.0),
+        opt_in_flags: std::collections::BTreeSet::new(),
+        models: None,
+    };
+    let req = crate::launch::LaunchRequest {
+        replacement: None,
+        repo,
+        cli_override_reason: None,
+        actor: Actor::Agent,
+        spec,
+    };
+    let rt = crate::launch::launch(&eng.shared, req, Some((&permit, &LiveGuard(&eng)))).await?;
+    eng.runs.lock().await.insert(run_id, rt);
+    Ok((dir, eng, driver, b, v))
+}
+
+async fn verify_live_recovery(formal: bool) -> Res {
+    let (_dir, eng, driver, b, mut v) = start_live_recovery(formal).await?;
+    let run_id = b.run_id.clone();
+    let (c1, rev1) = wait_paused(&eng, &b, None, true).await?;
+    let b_chk = b.clone();
+    let pending = eng
+        .hub()
+        .execution_read(move |rd| rd.checked(&b_chk))
+        .await?
+        .pending;
+    let issued = serde_json::to_string(&pending)?;
+    assert!(!formal || (issued.contains("formal") && issued.contains("apr-1")));
+    let ctx_c: crate::execution::C = serde_json::from_value(v.clone())?;
+    let direct = AuthenticatedScope {
+        workspace_id: ctx_c.workspace_id,
+        repo_id: ctx_c.repo_id,
+        actions: vec![Action::Retry],
+        principal: "service".into(),
+    };
+    let private = AuthenticatedScope {
+        principal: "dm-in".into(),
+        ..direct.clone()
+    };
+    (v["run_id"], v["action"]) = (json!(run_id), json!("retry"));
+    let mk_req = |id: &str, c: &DecisionCardId, rv: &CommitSha| -> Res<RecoverRunRequest> {
+        let mut r = v.clone();
+        (r["request_id"], r["decision_id"], r["revision"]) = (json!(id), json!(c), json!(rv));
+        Ok(serde_json::from_value(r)?)
+    };
+    let mk_relay =
+        |id: &str, c: &DecisionCardId, rv: &CommitSha, dref: &str| -> Res<RelayDecisionRequest> {
+            let mut r = json!(mk_req(id, c, rv)?);
+            (r["approved"], r["decision_ref"]) = (json!(true), json!(dref));
+            Ok(serde_json::from_value(r)?)
+        };
+    let recover1 = mk_req("11111111-1111-4111-8111-111111111111", &c1, &rev1)?;
+    let relay1 = mk_relay("22222222-2222-4222-8222-222222222222", &c1, &rev1, "dm-bad")?;
+    let ctx = eng.live(&run_id).await?;
+    let saved = ctx.snap();
+    if formal {
+        let rpath = eng.shared.opts.hub_home.join("resources.json");
+        let orig = fs::read(&rpath)?;
+        let mut revoked: serde_json::Value = serde_json::from_slice(&orig)?;
+        revoked["approvals"]["apr-1"]["active"] = json!(false);
+        fs::write(&rpath, serde_json::to_vec(&revoked)?)?;
+        assert!(eng.recover_run_v1(&direct, &recover1).await.is_err());
+        assert!(eng.relay_decision_v1(&private, &relay1).await.is_err());
+        fs::write(&rpath, orig)?;
+        for (rg, drop_apr) in [(Rigour::Standard, false), (Rigour::Formal, true)] {
+            let mut bad = saved.clone();
+            bad.rigour = rg;
+            if drop_apr {
+                bad.approval_ref = None;
+            }
+            *ctx.snapshot.write().map_err(|e| e.to_string())? = bad;
+            assert!(eng.recover_run_v1(&direct, &recover1).await.is_err());
+            assert!(eng.relay_decision_v1(&private, &relay1).await.is_err());
+        }
+    } else {
+        let mut down = saved.clone();
+        down.rigour = Rigour::Fast;
+        *ctx.snapshot.write().map_err(|e| e.to_string())? = down;
+        assert!(b.policy.get("rigour_binding").is_none());
+        assert!(eng.recover_run_v1(&direct, &recover1).await.is_err());
+    }
+    *ctx.snapshot.write().map_err(|e| e.to_string())? = saved;
+    assert_eq!(driver.requests().len(), 1);
+    let r1 = eng.recover_run_v1(&direct, &recover1).await?;
+    let fenced = eng.hub().scoped_owner(run_id.clone()).await?.is_some();
+    assert!(r1.run_id == run_id && fenced && eng.recover_run_v1(&direct, &recover1).await? == r1);
+    let (c2, rev2) = wait_paused(&eng, &b, Some(&c1), formal).await?;
+    assert_eq!(driver.requests().len(), 2);
+    if formal {
+        let relay2 = mk_relay("33333333-3333-4333-8333-333333333333", &c2, &rev2, "dm-ok")?;
+        let r2 = eng.relay_decision_v1(&private, &relay2).await?;
+        assert!(r2.run_id == run_id && eng.relay_decision_v1(&private, &relay2).await? == r2);
+        wait_paused(&eng, &b, Some(&c2), false).await?;
+        assert!(driver.requests().len() == 3 && eng.hub().scoped_owner(run_id).await?.is_some());
+    }
+    eng.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn formal_recovery_enforces_bound_rigour_and_preserves_replay_and_fences() -> Res {
+    verify_live_recovery(true).await?;
+    let (b, r, s) = formal_fixture("apr-1")?;
+    let (b2, r2, s2) = formal_fixture("apr-2")?;
+    let (sb, sr, ss) = fixture(Action::Retry)?;
+    let limits = recovery::policy(&b, &r.context, Action::Retry)?;
+    let op = Operation::new(&r, None, "service");
+    let guard = limits.guard(&b, &s, &op.pending)?;
+    let gstr = serde_json::to_string(&guard)?;
+    assert!(limits.within(&s) && gstr.contains("formal") && gstr.contains("apr-1"));
+    for (ob, or, os) in [(&b2, &r2, &s2), (&sb, &sr, &ss)] {
+        assert_ne!(
+            guard,
+            recovery::policy(ob, &or.context, Action::Retry)?.guard(ob, os, &op.pending)?
+        );
+    }
+    let mut missing = b.clone();
+    missing
+        .policy
+        .as_object_mut()
+        .ok_or("obj")?
+        .remove("rigour_binding");
+    assert!(recovery::policy(&missing, &r.context, Action::Retry).is_err());
+    for v in [
+        json!(null),
+        json!({"minimum_rigour":"standard","actual_rigour":"standard"}),
+        json!({"minimum_rigour":"formal","actual_rigour":"standard","approval_ref":"apr-1","design_revision":"rev-1"}),
+    ] {
+        let mut bad = b.clone();
+        bad.policy["rigour_binding"] = v;
+        assert!(recovery::policy(&bad, &r.context, Action::Retry).is_err());
+    }
+    assert!(limits.guard(&b2, &s, &op.pending).is_err());
+    let alt: FormalProofSpec =
+        serde_json::from_value(json!({"kind":"base_script","script_path":".swarm/formal/check"}))?;
+    for idx in 0..7 {
+        let mut bad = s.clone();
+        match idx {
+            0 => bad.rigour = Rigour::Standard,
+            1 => bad.minimum_rigour = Some(Rigour::Standard),
+            2 => bad.minimum_rigour = None,
+            3 => bad.approval_ref = None,
+            4 => bad.approval_ref = Some("apr-2".to_owned().try_into()?),
+            5 => bad.formal_proof = None,
+            _ => bad.formal_proof = Some(alt.clone()),
+        }
+        assert!(!limits.within(&bad) && limits.guard(&b, &bad, &op.pending).is_err());
+    }
+    let dir = tempfile::tempdir()?;
+    let hub = HubStore::open(dir.path().join("hub.db")).await?;
+    claim(&hub, &b).await?;
+    let mut down = s;
+    (down.state, down.pause_reason, down.rigour) = (RunState::Running, None, Rigour::Standard);
+    down.decisions.clear();
+    assert!(
+        !ledger::permit_supervisor_retry(&hub, &down, "openai/gpt", FailureClass::Transient)
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_standard_scoped_binding_recovers_as_standard_and_rejects_downgrade() -> Res {
+    verify_live_recovery(false).await?;
+    let (b, r, s) = fixture(Action::Retry)?;
+    let limits = recovery::policy(&b, &r.context, Action::Retry)?;
+    let op = Operation::new(&r, None, "service");
+    let mut with_floor = s.clone();
+    with_floor.minimum_rigour = Some(Rigour::Standard);
+    assert!(b.policy.get("rigour_binding").is_none());
+    assert!(limits.within(&s) && limits.within(&with_floor));
+    limits.guard(&b, &s, &op.pending)?;
+    limits.guard(&b, &with_floor, &op.pending)?;
+    for idx in 0..4 {
+        let mut bad = s.clone();
+        match idx {
+            0 => bad.rigour = Rigour::Fast,
+            1 => bad.minimum_rigour = Some(Rigour::Fast),
+            2 => bad.rigour = Rigour::Formal,
+            _ => bad.approval_ref = Some("apr-1".to_owned().try_into()?),
+        }
+        assert!(!limits.within(&bad) && limits.guard(&b, &bad, &op.pending).is_err());
+    }
+    Ok(())
+}
