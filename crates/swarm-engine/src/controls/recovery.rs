@@ -6,8 +6,9 @@ use super::{
     RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
 };
 use crate::execution::{
-    Action, AuthenticatedScope, C, Call, Decisions, Pending, Policy, RecoverRunRequest,
-    RelayDecisionRequest, RunReply,
+    Action, AuthenticatedScope, C, Call, Cursor, Decisions, Event, ExecutionEventsReply,
+    ExecutionEventsRequest, ExecutionSnapshotReply, ExecutionSnapshotRequest, ExecutionState,
+    Pending, Policy, RecoverRunRequest, RelayDecisionRequest, RunReply,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -227,7 +228,199 @@ pub(super) fn choice(action: Action) -> &'static str {
     }
 }
 
+// Only expose the same public categories as the execution journal. The
+// historical payload can contain private step names, messages and errors.
+fn legacy_event(event: &swarm_core::ports::DomainEvent) -> (&swarm_core::ids::RunId, &'static str) {
+    use swarm_core::ports::DomainEvent;
+    match event {
+        DomainEvent::DecisionOpened { run_id, .. } => (run_id, "decision_opened"),
+        DomainEvent::DecisionResolved { run_id, .. } => (run_id, "decision_resolved"),
+        DomainEvent::StepRerunRequested { run_id, .. }
+        | DomainEvent::ModelReassigned { run_id, .. } => (run_id, "recovery"),
+        DomainEvent::RunCompleted { run_id, .. } | DomainEvent::CouncilReduced { run_id, .. } => {
+            (run_id, "verification")
+        }
+        DomainEvent::RunStateChanged { run_id, .. }
+        | DomainEvent::RunError { run_id, .. }
+        | DomainEvent::MemberUpdated { run_id, .. }
+        | DomainEvent::TicketStateChanged { run_id, .. }
+        | DomainEvent::UsageRecorded { run_id, .. } => (run_id, "progress"),
+    }
+}
+
+fn legacy_page(
+    page: &ExecutionEventsRequest,
+    high: u64,
+    rows: Vec<swarm_store::StoredEvent>,
+) -> Result<ExecutionEventsReply, EngineError> {
+    let id = &page.run_id;
+    let mut reply = ExecutionEventsReply {
+        events: vec![],
+        next_cursor: page.after_cursor,
+        gap: high.checked_sub(page.after_cursor.get()) != Some(rows.len() as u64),
+    };
+    if !reply.gap {
+        for row in rows.into_iter().take(usize::from(page.limit.get())) {
+            let seq = u64::try_from(row.seq).map_err(|_err| denied())?;
+            let (run, kind) = legacy_event(&row.event);
+            if run != id || seq != reply.next_cursor.get() + 1 {
+                return Err(denied());
+            }
+            reply.next_cursor = Cursor::try_from(seq).map_err(|_err| denied())?;
+            reply.events.push(Event {
+                cursor: reply.next_cursor,
+                event_id: format!("execution.{id}.{seq}")
+                    .try_into()
+                    .map_err(|_err| denied())?,
+                run_id: id.clone(),
+                correlation_id: page.context.correlation_id.clone(),
+                kind: kind.to_owned().try_into().map_err(|_err| denied())?,
+                state: ExecutionState::Completed,
+                actor: "engine".to_owned().try_into().map_err(|_err| denied())?,
+            });
+        }
+    }
+    Ok(reply)
+}
+
 impl EngineManager {
+    /// Historical evidence links stored a bare policy against an already
+    /// completed ordinary run. They have no scoped admission or Hub journal.
+    /// Read only the immutable run log, never issue a lease or claim delivery.
+    pub async fn legacy_execution_evidence(
+        &self,
+        request: &ExecutionSnapshotRequest,
+        policy: &Policy,
+        page: Option<&ExecutionEventsRequest>,
+    ) -> Result<(ExecutionSnapshotReply, Option<ExecutionEventsReply>), EngineError> {
+        let id = &request.run_id;
+        let c = &request.context;
+        let key = id.clone();
+        let record = self
+            .hub()
+            .execution_read(move |r| {
+                let record = r.by_run(&key)?;
+                if let Some(link) = &record
+                    && r.head(&link.binding)? != 0
+                {
+                    return Ok(None);
+                }
+                Ok(record)
+            })
+            .await?
+            .ok_or_else(denied)?;
+        if record.binding.identity != json!(c)
+            || record.binding.policy != json!(policy)
+            || record.binding.rigour_binding()?.is_some()
+            || record.state != swarm_store::execution::ExecutionState::default()
+            || policy.policy_version != c.policy_version
+            || page.is_some_and(|p| p.context != *c || p.run_id != *id)
+        {
+            return Err(denied());
+        }
+        let entry = self.run_entry(id).await?;
+        if entry.state != RunState::Completed
+            || entry.repo_id != c.repo_id
+            || entry.base_sha != c.base_sha
+            || entry.rigour >= swarm_core::types::Rigour::Standard
+        {
+            return Err(denied());
+        }
+        let repo = self.repo(&entry.repo_id).await?;
+        let bound = crate::rigour_floor::resolve_ordinary_floor(
+            crate::rigour_floor::OrdinaryFloorRequest {
+                hub_home: &self.options().hub_home,
+                repo_path: std::path::Path::new(&repo.path),
+                repo_id: &entry.repo_id,
+                base_sha: &entry.base_sha,
+                requested: entry.rigour,
+            },
+        )
+        .await?;
+        // For a snapshot only the high-water mark is needed.
+        let after = page.map_or(i64::MAX as u64, |p| p.after_cursor.get());
+        let (snapshot, high, rows) = self.run_store(id).await?.execution_source(after).await?;
+        let snap = snapshot.ok_or_else(denied)?;
+        if snap.run_id != *id
+            || snap.repo_id != entry.repo_id
+            || snap.state != entry.state
+            || snap.approval_ref.is_some()
+            || snap.formal_proof.is_some()
+        {
+            return Err(denied());
+        }
+        crate::rigour_floor::check_snapshot(&snap, &bound, false)?;
+        let state = ExecutionState::Completed;
+        let view = ExecutionSnapshotReply {
+            run_id: id.clone(),
+            state,
+            cursor: Cursor::try_from(high).map_err(|_err| denied())?,
+            leases: vec![],
+            decisions: vec![],
+            receipt: crate::final_checks::receipt::build_with_binding(
+                &snap,
+                &entry.base_sha,
+                false,
+                &std::collections::BTreeMap::new(),
+                Some(&bound),
+            ),
+        };
+        let reply = page.map(|p| legacy_page(p, high, rows)).transpose()?;
+        Ok((view, reply))
+    }
+
+    /// Retry a failed startup for an authenticated paused scope. The caller
+    /// verifies that this Hub still owns the session under the runtime lock.
+    pub async fn restore_paused_scope(
+        &self,
+        binding: &Binding,
+        current_session: impl FnOnce() -> bool + Send,
+    ) -> Result<(), EngineError> {
+        let id = &binding.run_id;
+        let mut runs = self.runs.lock().await;
+        if runs.contains_key(id) {
+            return Ok(());
+        }
+        if !self.options().resume_runs
+            || binding.policy["resource"] != "scope"
+            || !current_session()
+        {
+            return Err(denied());
+        }
+        let entry = self.run_entry(id).await?;
+        let expected = binding.clone();
+        self.hub()
+            .execution_read(move |r| r.checked(&expected))
+            .await?;
+        if entry.state != RunState::Paused || self.hub().scoped_owner(id.clone()).await?.is_none() {
+            return Err(denied());
+        }
+        let store = swarm_store::RunStore::open(self.shared.run_db_dir(id).join("run.db")).await?;
+        if store
+            .load_snapshot()
+            .await?
+            .is_none_or(|s| s.state != RunState::Paused)
+        {
+            return Err(denied());
+        }
+        // Reuse startup's pinned floor, approval, workspace and preflight checks.
+        let runtime = crate::launch::resume(&self.shared, &entry)
+            .await?
+            .ok_or_else(denied)?;
+        let ctx = std::sync::Arc::clone(&runtime.ctx);
+        runs.insert(id.clone(), runtime);
+        drop(runs);
+        // The loop rotates the persisted lease before processing recovery.
+        // Do not race that rotation with the first decision guard.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while crate::runtime::fence::lease(&ctx).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_err| denied())
+    }
+
     async fn checked_guard(
         &self,
         b: &Binding,

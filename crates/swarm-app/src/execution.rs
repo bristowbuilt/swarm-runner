@@ -48,7 +48,15 @@ impl AppService {
         policy: &Policy,
     ) -> Result<ExecutionSnapshotReply, AppError> {
         let engine = self.engine();
-        let mut view = engine.execution_snapshot_v1(request).await?;
+        let mut view = match engine.execution_snapshot_v1(request).await {
+            Err(swarm_engine::EngineError::Conflict(_)) => {
+                return Ok(engine
+                    .legacy_execution_evidence(request, policy, None)
+                    .await?
+                    .0);
+            }
+            result => result?,
+        };
         if view.state != ExecutionState::Paused {
             return Ok(view);
         }
@@ -59,6 +67,19 @@ impl AppService {
             .await?
             .ok_or_else(denied)?;
         let candidates = std::mem::take(&mut view.decisions);
+        if !candidates.is_empty()
+            && record.binding.policy["resource"] == "scope"
+            && (record.binding.policy["policy"] != json!(policy)
+                || engine
+                    .restore_paused_scope(&record.binding, || {
+                        crate::auth::read_hub_token(&engine.options().hub_home)
+                            .is_ok_and(|token| token.as_deref() == Some(self.hub_token()))
+                    })
+                    .await
+                    .is_err())
+        {
+            return Ok(view);
+        }
         let mut issued = Vec::new();
         for p in candidates {
             if policy.actions.contains(&p.action)
@@ -158,7 +179,21 @@ impl AppService {
                 return Ok(json!(self.scoped_snapshot(&decode(body)?, &policy).await?));
             }
             ExecutionEventsRequest::NAME => {
-                return Ok(json!(e.execution_events_v1(&decode(body)?).await?));
+                let page = decode::<ExecutionEventsRequest>(body)?;
+                let reply = match e.execution_events_v1(&page).await {
+                    Err(swarm_engine::EngineError::Conflict(_)) => {
+                        let request = ExecutionSnapshotRequest {
+                            context: page.context.clone(),
+                            run_id: page.run_id.clone(),
+                        };
+                        e.legacy_execution_evidence(&request, &policy, Some(&page))
+                            .await?
+                            .1
+                            .ok_or_else(denied)?
+                    }
+                    result => result?,
+                };
+                return Ok(json!(reply));
             }
             RecoverRunRequest::NAME => {
                 let r = decode::<RecoverRunRequest>(body)?;
