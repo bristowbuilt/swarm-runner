@@ -3,6 +3,25 @@ EXTENDS FiniteSets, Sequences
 
 CONSTANT Fault
 
+(* Repository checks run from the root with
+   python3 -B -m doctest .swarm/formal/DeliveryReceipt.tla
+
+>>> def test_receipt_files():
+...     from pathlib import Path
+...     import subprocess
+...     root = Path(".swarm/formal")
+...     assert not (root / "check").exists()
+...     assert {p.name for p in root.glob("DeliveryReceipt*")} == {
+...         "DeliveryReceipt.tla", "DeliveryReceipt.cfg"}
+...     assert all(p.is_file() and (p.name == "README.md" or
+...                (p.suffix in {".cfg", ".tla"} and p.with_suffix(".cfg").is_file()
+...                 and p.with_suffix(".tla").is_file())) for p in root.iterdir())
+...     subprocess.run(["python3", "-B", "scripts/check_v2_limits.py"],
+...                    check=True, stdout=subprocess.PIPE)
+>>> test_receipt_files()
+
+*)
+
 \* Present every single-defect input even in the positive run.
 \* Fault changes admission or invalidation only.
 ReviewFaults == {"OmitMaintainability", "OmitReuse", "OmitRegression",
@@ -109,12 +128,14 @@ DeliverySound ==
               /\ ~receipt.verdicts.reduced
               /\ ~receipt.verdicts.blocked
 
+assertDistinct(names) == Cardinality({names[k] : k \in DOMAIN names}) = Len(names)
+
 IndependentVerdicts ==
     Signed =>
         LET names == receipt.verdicts.names
             roles == {names[k] : k \in DOMAIN names}
         IN /\ roles = {"council", "maintainability", "reuse", "regression"}
-           /\ Cardinality(roles) = Len(names)
+           /\ assertDistinct(names)
 
 ExactCoverage ==
     Signed =>
