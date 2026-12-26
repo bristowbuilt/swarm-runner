@@ -621,7 +621,7 @@ async fn ordinary_and_scoped_launch_enforce_trusted_floor_before_workspace_init(
     rig.eng.shutdown().await;
     let srig = Rig::new(Some("standard"), MODELS, all).await?;
     let (pb, _) = srig.res(&fp, json!({}))?;
-    let m0 = json!({"minimum_rigour":"standard","actual_rigour":"standard"});
+    let m0 = json!({"minimum_rigour":"formal","actual_rigour":"formal"});
     srig.deny_sc("run-pol", &fp, &pb, m0, st).await?;
     let sapr = srig.apr("apr-scoped", Some("ws"), Some(&pf), true);
     let (sb, _) = srig.res(&sp, json!({"apr-scoped": sapr}))?;
