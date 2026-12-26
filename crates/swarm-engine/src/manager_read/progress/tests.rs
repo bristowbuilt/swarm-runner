@@ -675,7 +675,7 @@ async fn reconcile_rejects_inconsistent_rigour_approval_and_formal_evidence() ->
 
     let dir = tempfile::tempdir()?;
     let (m, r, store, orig) =
-        setup_bound_run(dir.path(), fpol, Some(&bound), Rigour::Formal).await?;
+        setup_bound_run(dir.path(), fpol.clone(), Some(&bound), Rigour::Formal).await?;
     for idx in 0..7 {
         let mut bad = orig.clone();
         match idx {
@@ -691,25 +691,31 @@ async fn reconcile_rejects_inconsistent_rigour_approval_and_formal_evidence() ->
         assert_inconsistent(&m.execution_snapshot_v1(&r).await);
     }
 
-    for summary in [
-        None,
-        Some("formal: .swarm/formal/Other.tla (.swarm/formal/Other.cfg): passed"),
+    for (summary, expect_ok) in [
+        (None, false),
+        (
+            Some("formal: .swarm/formal/Other.tla (.swarm/formal/Other.cfg): passed"),
+            false,
+        ),
+        (
+            Some("formal: .swarm/formal/Model.tla (.swarm/formal/Model.cfg): passed"),
+            true,
+        ),
     ] {
-        let mut bad = orig.clone();
-        complete_formal(&mut bad, summary)?;
-        store.save_snapshot(&bad).await?;
-        assert_inconsistent(&m.execution_snapshot_v1(&r).await);
+        let fdir = tempfile::tempdir()?;
+        let (fm, fr, fstore, mut fsnap) =
+            setup_bound_run(fdir.path(), fpol.clone(), Some(&bound), Rigour::Formal).await?;
+        complete_formal(&mut fsnap, summary)?;
+        fstore.save_snapshot(&fsnap).await?;
+        let persisted = fstore.load_snapshot().await?.ok_or("persisted snapshot")?;
+        assert_eq!(persisted.proofs.len(), 2 + usize::from(summary.is_some()));
+        let reply = fm.execution_snapshot_v1(&fr).await;
+        if expect_ok {
+            assert_eq!(reply?.state, ExecutionState::Completed);
+        } else {
+            assert_inconsistent(&reply);
+        }
     }
-    let mut ok = orig;
-    complete_formal(
-        &mut ok,
-        Some("formal: .swarm/formal/Model.tla (.swarm/formal/Model.cfg): passed"),
-    )?;
-    store.save_snapshot(&ok).await?;
-    assert_eq!(
-        m.execution_snapshot_v1(&r).await?.state,
-        ExecutionState::Completed
-    );
     Ok(())
 }
 
