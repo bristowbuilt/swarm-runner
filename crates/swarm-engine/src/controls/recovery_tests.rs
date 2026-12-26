@@ -476,8 +476,7 @@ use swarm_core::ids::{CommitSha, DecisionCardId};
 use swarm_core::rigour_contract::{BoundRigourMetadata, FormalProofSpec};
 
 const PF: &str = r#"{"kind":"tla_pair","tla_path":".swarm/formal/Model.tla","cfg_path":".swarm/formal/Model.cfg"}"#;
-const REPO_SEED: &str = "mkdir -p ../hub .swarm/jigs/sh .swarm/formal && printf '[project]\\njigs=[\"sh\"]\\nrigour=\"standard\"\\n' > .swarm.toml && printf '#!/bin/sh\\nexit 0\\n' > .swarm/jigs/sh/check && printf '#!/bin/sh\\nexit 0\\n' > ../fake-tlc && chmod +x ../fake-tlc && printf -- '---- MODULE Model ----\\n====\\n' > .swarm/formal/Model.tla && printf 'INIT Init\\n' > .swarm/formal/Model.cfg && git init -b main -q && git add -A && git -c user.name=T -c user.email=t@e commit -qm t && git rev-parse HEAD";
-const CFG: &str = "[sandbox]\nmode=\"off\"\n[models.default]\ndriver=\"claude_cli\"\nprovider=\"anthropic\"\nmodel=\"claude-sonnet\"\n[models.roles.verifier]\ndriver=\"acp\"\nprovider=\"antigravity\"\nmodel=\"gemini-pro\"\n";
+const REPO_SEED: &str = "mkdir -p ../hub .swarm/jigs/sh .swarm/formal && printf '[project]\\njigs=[\"sh\"]\\nrigour=\"standard\"\\n' > .swarm.toml && printf '#!/bin/sh\\nexit 0\\n' > .swarm/jigs/sh/check && printf '#!/bin/sh\\nexit 0\\n' > ../fake-tlc && chmod +x ../fake-tlc && printf '[sandbox]\\nmode=\"off\"\\n[models.default]\\ndriver=\"claude_cli\"\\nprovider=\"anthropic\"\\nmodel=\"claude-sonnet\"\\n[models.roles.verifier]\\ndriver=\"acp\"\\nprovider=\"antigravity\"\\nmodel=\"gemini-pro\"\\n' > ../hub/config.toml && printf -- '---- MODULE Model ----\\n====\\n' > .swarm/formal/Model.tla && printf 'INIT Init\\n' > .swarm/formal/Model.cfg && git init -b main -q && git add -A && git -c user.name=T -c user.email=t@e commit -qm t && git rev-parse HEAD";
 
 fn formal_fixture(apr: &str) -> Res<(Binding, RecoverRunRequest, RunSnapshot)> {
     let (mut b, r, mut s) = fixture(Action::Retry)?;
@@ -537,7 +536,15 @@ async fn wait_paused(
     Err("timeout".into())
 }
 
-async fn verify_live_recovery(formal: bool) -> Res {
+async fn start_live_recovery(
+    formal: bool,
+) -> Res<(
+    tempfile::TempDir,
+    EngineManager,
+    Arc<swarm_drivers::MockDriverExecutor>,
+    Binding,
+    serde_json::Value,
+)> {
     let dir = tempfile::tempdir()?;
     let (home, rp) = (dir.path().join("hub"), dir.path().join("repo"));
     fs::create_dir_all(&rp)?;
@@ -546,7 +553,6 @@ async fn verify_live_recovery(formal: bool) -> Res {
         .current_dir(&rp)
         .output()?;
     let sha = String::from_utf8(out.stdout)?.trim().to_owned();
-    fs::write(home.join("config.toml"), CFG)?;
     let tc = swarm_checks::FormalToolchain {
         tlc: Some(dir.path().join("fake-tlc")),
         ..Default::default()
@@ -567,10 +573,9 @@ async fn verify_live_recovery(formal: bool) -> Res {
     let eng = EngineManager::open(opts, drv, checks).await?;
     let repo = eng.register_repo(&rp, None).await?;
     let pf: serde_json::Value = serde_json::from_str(PF)?;
-    let (mut policy, mut approvals) = (
-        json!({"policy_version":"v1","max_retries":2,"actions":["retry"],"max_concurrent":4}),
-        json!({}),
-    );
+    let mut policy =
+        json!({"policy_version":"v1","max_retries":2,"actions":["retry"],"max_concurrent":4});
+    let mut approvals = json!({});
     if formal {
         policy = json!({"policy_version":"v1","max_retries":2,"minimum_rigour":"formal","formal_proof":pf,"default_approval_ref":"apr-1","require_approval_ref":true,"actions":["retry"],"max_concurrent":4});
         approvals = json!({"apr-1":{"approval_ref":"apr-1","repo_id":repo.id.as_str(),"workspace_id":"ws","policy_version":"v1","base_sha":sha,"design_revision":"rev-1","design_floor":"formal","formal_proof":pf,"active":true,"require_approval_ref":true}});
@@ -586,9 +591,8 @@ async fn verify_live_recovery(formal: bool) -> Res {
     let mid = (0_u64, 0_u64);
     let bundle = json!({"policy":policy,"slots":{"provider":1,"xcode":0,"simulator":0},"paths":["."],"mount":rp,"mount_identity":mid,"max_cost_usd":10.0,"large_build":false,"prerequisites":[],"recovery":rec});
     let rcfg = json!({"capacity":{"xcode":4,"simulator":4,"provider":4},"repos":{repo.id.as_str():bundle},"approvals":approvals});
-    let rpath = home.join("resources.json");
-    fs::write(&rpath, serde_json::to_vec(&rcfg)?)?;
-    let mut v = json!({"workspace_id":"ws","repo_id":repo.id.as_str(),"issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301","brief_revision":"rev","base_sha":sha,"attempt":1,"correlation_id":"corr","policy_version":"v1"});
+    fs::write(home.join("resources.json"), serde_json::to_vec(&rcfg)?)?;
+    let v = json!({"workspace_id":"ws","repo_id":repo.id.as_str(),"issue_uuid":"71a29442-b59a-4508-99cf-0865702f6301","brief_revision":"rev","base_sha":sha,"attempt":1,"correlation_id":"corr","policy_version":"v1"});
     let run_id = RunId::parse(if formal { "run-formal" } else { "run-legacy" })?;
     let mut b: Binding = serde_json::from_value(
         json!({"claim_key":format!("claim-{run_id}"),"run_id":run_id,"identity":v,"policy":{"resource":"scope","policy":policy,"prerequisites":bundle,"recovery":rec}}),
@@ -603,11 +607,7 @@ async fn verify_live_recovery(formal: bool) -> Res {
         policy: serde_json::from_value(policy)?,
         reservation: eng.reserve_resources(&b).await?,
     };
-    let rigour = if formal {
-        Rigour::Formal
-    } else {
-        Rigour::Standard
-    };
+    let rigour = [Rigour::Standard, Rigour::Formal][usize::from(formal)];
     let spec = crate::launch::LaunchSpec {
         repo_id: repo.id.clone(),
         title: "t".into(),
@@ -625,25 +625,34 @@ async fn verify_live_recovery(formal: bool) -> Res {
         spec,
     };
     let rt = crate::launch::launch(&eng.shared, req, Some((&permit, &LiveGuard(&eng)))).await?;
-    eng.runs.lock().await.insert(run_id.clone(), rt);
+    eng.runs.lock().await.insert(run_id, rt);
+    Ok((dir, eng, driver, b, v))
+}
 
+async fn verify_live_recovery(formal: bool) -> Res {
+    let (_dir, eng, driver, b, mut v) = start_live_recovery(formal).await?;
+    let run_id = b.run_id.clone();
     let (c1, rev1) = wait_paused(&eng, &b, None, true).await?;
     let b_chk = b.clone();
-    let issued = serde_json::to_string(
-        &eng.hub()
-            .execution_read(move |rd| rd.checked(&b_chk))
-            .await?
-            .pending,
-    )?;
+    let pending = eng
+        .hub()
+        .execution_read(move |rd| rd.checked(&b_chk))
+        .await?
+        .pending;
+    let issued = serde_json::to_string(&pending)?;
     assert!(!formal || (issued.contains("formal") && issued.contains("apr-1")));
-    let mk_scope = |p: &str| AuthenticatedScope {
-        workspace_id: permit.context.workspace_id.clone(),
-        repo_id: permit.context.repo_id.clone(),
+    let ctx_c: crate::execution::C = serde_json::from_value(v.clone())?;
+    let direct = AuthenticatedScope {
+        workspace_id: ctx_c.workspace_id,
+        repo_id: ctx_c.repo_id,
         actions: vec![Action::Retry],
-        principal: p.into(),
+        principal: "service".into(),
     };
-    v["run_id"] = json!(run_id);
-    v["action"] = json!("retry");
+    let private = AuthenticatedScope {
+        principal: "dm-in".into(),
+        ..direct.clone()
+    };
+    (v["run_id"], v["action"]) = (json!(run_id), json!("retry"));
     let mk_req = |id: &str, c: &DecisionCardId, rv: &CommitSha| -> Res<RecoverRunRequest> {
         let mut r = v.clone();
         (r["request_id"], r["decision_id"], r["revision"]) = (json!(id), json!(c), json!(rv));
@@ -655,18 +664,19 @@ async fn verify_live_recovery(formal: bool) -> Res {
             (r["approved"], r["decision_ref"]) = (json!(true), json!(dref));
             Ok(serde_json::from_value(r)?)
         };
-    let (direct, private) = (mk_scope("service"), mk_scope("dm-in"));
     let recover1 = mk_req("11111111-1111-4111-8111-111111111111", &c1, &rev1)?;
     let relay1 = mk_relay("22222222-2222-4222-8222-222222222222", &c1, &rev1, "dm-bad")?;
     let ctx = eng.live(&run_id).await?;
     let saved = ctx.snap();
     if formal {
-        let mut revoked = rcfg.clone();
+        let rpath = eng.shared.opts.hub_home.join("resources.json");
+        let orig = fs::read(&rpath)?;
+        let mut revoked: serde_json::Value = serde_json::from_slice(&orig)?;
         revoked["approvals"]["apr-1"]["active"] = json!(false);
         fs::write(&rpath, serde_json::to_vec(&revoked)?)?;
         assert!(eng.recover_run_v1(&direct, &recover1).await.is_err());
         assert!(eng.relay_decision_v1(&private, &relay1).await.is_err());
-        fs::write(&rpath, serde_json::to_vec(&rcfg)?)?;
+        fs::write(&rpath, orig)?;
         for (rg, drop_apr) in [(Rigour::Standard, false), (Rigour::Formal, true)] {
             let mut bad = saved.clone();
             bad.rigour = rg;
@@ -686,12 +696,9 @@ async fn verify_live_recovery(formal: bool) -> Res {
     }
     *ctx.snapshot.write().map_err(|e| e.to_string())? = saved;
     assert_eq!(driver.requests().len(), 1);
-    let (r1, fenced) = (
-        eng.recover_run_v1(&direct, &recover1).await?,
-        eng.hub().scoped_owner(run_id.clone()).await?.is_some(),
-    );
-    assert!(r1.run_id == run_id && fenced);
-    assert_eq!(eng.recover_run_v1(&direct, &recover1).await?, r1);
+    let r1 = eng.recover_run_v1(&direct, &recover1).await?;
+    let fenced = eng.hub().scoped_owner(run_id.clone()).await?.is_some();
+    assert!(r1.run_id == run_id && fenced && eng.recover_run_v1(&direct, &recover1).await? == r1);
     let (c2, rev2) = wait_paused(&eng, &b, Some(&c1), formal).await?;
     assert_eq!(driver.requests().len(), 2);
     if formal {
