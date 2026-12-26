@@ -65,6 +65,7 @@ impl Repo {
     /// A context checking `commit` in the repo's own checkout against `base`.
     pub(crate) async fn ctx(&self, base: &CommitSha, commit: &CommitSha) -> Res<CheckContext> {
         Ok(CheckContext {
+            formal_proof: None,
             repo_path: self.path.clone(),
             worktree_path: self.path.clone(),
             base_sha: base.clone(),

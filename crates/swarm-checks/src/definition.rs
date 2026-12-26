@@ -107,6 +107,7 @@ pub async fn build_check_context(spec: CheckContextSpec) -> Result<CheckContext,
     let env =
         build_check_env_for_sandbox(&spec.effective_config, &BTreeMap::new(), spec.sandbox.mode);
     Ok(CheckContext {
+        formal_proof: None,
         repo_path,
         worktree_path,
         base_sha: spec.base_sha,

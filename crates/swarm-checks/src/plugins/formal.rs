@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
+use swarm_core::rigour_contract::FormalProofSpec;
 use swarm_core::types::Rigour;
-use swarm_git::tree::read_file_at_commit;
+use swarm_git::tree::{list_files_at_commit, read_file_at_commit};
 use swarm_sandbox::platform::{
     is_executable_file, login_shell_path, resolve_executable_in_path, user_home_dir,
 };
@@ -91,24 +92,71 @@ impl FormalCheck {
         }
     }
 
+    fn invocation(&self, env: &BTreeMap<String, String>) -> Option<(PathBuf, Vec<String>)> {
+        match &self.toolchain {
+            Some(tools) => tools.invocation(),
+            None => FormalToolchain::detect_in_env(env).invocation(),
+        }
+    }
+
+    /// Check immutable base inputs and host tooling without executing the proof.
+    pub async fn verify_formal_readiness(&self, ctx: &CheckContext) -> Result<(), CheckError> {
+        let files = list_files_at_commit(&ctx.repo_path, ctx.base_sha.as_str(), SPEC_DIR).await?;
+        let has_script = files.iter().any(|file| file == CUSTOM_SCRIPT);
+        if let Some(proof) = &ctx.formal_proof {
+            proof.validate()?;
+        }
+        let ready = match &ctx.formal_proof {
+            Some(FormalProofSpec::BaseScript { .. }) => {
+                return if has_script {
+                    Ok(())
+                } else {
+                    Err(CheckError::InvalidInput(format!(
+                        "{ID}: missing {CUSTOM_SCRIPT} on base"
+                    )))
+                };
+            }
+            Some(FormalProofSpec::TlaPair { tla_path, cfg_path }) => {
+                files.contains(tla_path) && files.contains(cfg_path)
+            }
+            None if has_script => return Ok(()),
+            None => files.iter().any(|file| {
+                file.strip_suffix(".tla")
+                    .is_some_and(|stem| files.binary_search(&format!("{stem}.cfg")).is_ok())
+            }),
+        };
+        if !ready {
+            return Err(CheckError::InvalidInput(format!(
+                "{ID}: missing model or config on base"
+            )));
+        }
+        if self.invocation(&ctx.env_for(&BTreeMap::new())).is_none() {
+            return Err(CheckError::InvalidInput(format!("{ID}: TLC not found")));
+        }
+        Ok(())
+    }
+
     async fn run_tlc(&self, ctx: &CheckContext) -> Result<CheckOutcome, CheckError> {
         let kind = ProofKind::ProjectCheck(ID.to_owned());
-        let specs = find_specs(&ctx.worktree_path.join(SPEC_DIR))?;
+        let specs = find_specs(ctx)?;
         if specs.is_empty() {
             return Ok(ctx.outcome(
                 kind,
                 CheckStatus::Failed,
-                format!("{ID}: no {SPEC_DIR}/**/*.tla spec with a matching .cfg to model-check"),
+                match &ctx.formal_proof {
+                    Some(FormalProofSpec::TlaPair { tla_path, cfg_path }) => {
+                        format!("{ID}: missing approved pair {tla_path} ({cfg_path})")
+                    }
+                    _ => format!(
+                        "{ID}: no {SPEC_DIR}/**/*.tla spec with a matching .cfg to model-check"
+                    ),
+                },
                 None,
                 0,
             ));
         }
         let env = ctx.env_for(&BTreeMap::new());
-        let toolchain = self
-            .toolchain
-            .clone()
-            .unwrap_or_else(|| FormalToolchain::detect_in_env(&env));
-        let Some((program, lead)) = toolchain.invocation() else {
+        let Some((program, lead)) = self.invocation(&env) else {
             return Ok(ctx.outcome_with_env(
                 kind,
                 CheckStatus::MissingTool,
@@ -135,12 +183,20 @@ impl FormalCheck {
             let program = program.to_string_lossy();
             let res = run_process(&program, &args, cwd, &env, &sandbox, ctx.timeout).await;
             let one = command_status(&res.exit);
-            let name = tla
-                .strip_prefix(&ctx.worktree_path)
-                .unwrap_or(tla)
-                .display()
-                .to_string();
-            lines.push(format!("{name}: {}", describe(one, &res.exit)));
+            let name =
+                if let Some(FormalProofSpec::TlaPair { tla_path, cfg_path }) = &ctx.formal_proof {
+                    format!("{tla_path} ({cfg_path})")
+                } else {
+                    tla.strip_prefix(&ctx.worktree_path)
+                        .unwrap_or(tla)
+                        .display()
+                        .to_string()
+                };
+            if one == CheckStatus::Passed && ctx.formal_proof.is_some() {
+                lines.push(format!("{name}: passed"));
+            } else {
+                lines.push(format!("{name}: {}", describe(one, &res.exit)));
+            }
             if one != CheckStatus::Passed {
                 logs.push((one, format!("== {name} ==\n{}", res.output.trim())));
             }
@@ -159,11 +215,29 @@ impl FormalCheck {
     }
 }
 
-/// Every `*.tla` under `dir` (recursively, symlinks not followed) with a sibling `*.cfg` of the
-/// same stem, sorted. A missing `dir` yields none.
-fn find_specs(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CheckError> {
+// Reject symlinks anywhere below the untrusted checkout root.
+fn regular_file(root: &Path, relative: &str) -> bool {
+    let mut path = root.to_owned();
+    for component in Path::new(relative).components() {
+        path.push(component);
+        if path.is_symlink() {
+            return false;
+        }
+    }
+    path.is_file()
+}
+
+/// Explicit configs may have a different stem. Only legacy discovery infers siblings.
+fn find_specs(ctx: &CheckContext) -> Result<Vec<(PathBuf, PathBuf)>, CheckError> {
     let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
+    let root = &ctx.worktree_path;
+    if let Some(FormalProofSpec::TlaPair { tla_path, cfg_path }) = &ctx.formal_proof {
+        if regular_file(root, tla_path) && regular_file(root, cfg_path) {
+            out.push((root.join(tla_path), root.join(cfg_path)));
+        }
+        return Ok(out);
+    }
+    let mut stack = vec![root.join(SPEC_DIR)];
     while let Some(next) = stack.pop() {
         let entries = match std::fs::read_dir(&next) {
             Ok(entries) => entries,
@@ -200,12 +274,26 @@ impl ProjectCheck for FormalCheck {
         }
     }
 
+    fn preflight<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<(), CheckError>> {
+        Box::pin(self.verify_formal_readiness(ctx))
+    }
+
     fn run<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<CheckOutcome, CheckError>> {
         Box::pin(async move {
-            let custom =
-                read_file_at_commit(&ctx.repo_path, ctx.base_sha.as_str(), CUSTOM_SCRIPT).await?;
-            if custom.is_some() {
-                return run_base_scripts(ctx, ID, &[CUSTOM_SCRIPT.to_owned()]).await;
+            let use_script = if let Some(proof) = &ctx.formal_proof {
+                proof.validate()?;
+                matches!(proof, FormalProofSpec::BaseScript { .. })
+            } else {
+                read_file_at_commit(&ctx.repo_path, ctx.base_sha.as_str(), CUSTOM_SCRIPT)
+                    .await?
+                    .is_some()
+            };
+            if use_script {
+                let mut outcome = run_base_scripts(ctx, ID, &[CUSTOM_SCRIPT.to_owned()]).await?;
+                if outcome.status == CheckStatus::Passed {
+                    outcome.summary = format!("{ID}: {CUSTOM_SCRIPT}: passed");
+                }
+                return Ok(outcome);
             }
             self.run_tlc(ctx).await
         })

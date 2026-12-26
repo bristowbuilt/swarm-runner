@@ -316,6 +316,7 @@ mod tests {
         let sha = CommitSha::parse(&"a".repeat(40))?;
         let tree = TreeOid::parse(&"b".repeat(40))?;
         let ctx = CheckContext {
+            formal_proof: None,
             repo_path: PathBuf::from("."),
             worktree_path: PathBuf::from("."),
             base_sha: sha.clone(),
