@@ -702,14 +702,17 @@ async fn reconcile_rejects_inconsistent_rigour_approval_and_formal_evidence() ->
             true,
         ),
     ] {
-        let fdir = tempfile::tempdir()?;
-        let (fm, fr, fstore, mut fsnap) =
-            setup_bound_run(fdir.path(), fpol.clone(), Some(&bound), Rigour::Formal).await?;
-        complete_formal(&mut fsnap, summary)?;
-        fstore.save_snapshot(&fsnap).await?;
-        let persisted = fstore.load_snapshot().await?.ok_or("persisted snapshot")?;
+        let temp_home = tempfile::tempdir()?;
+        let (engine, snap_req, proof_db, mut completed_snap) =
+            setup_bound_run(temp_home.path(), fpol.clone(), Some(&bound), Rigour::Formal).await?;
+        complete_formal(&mut completed_snap, summary)?;
+        proof_db.save_snapshot(&completed_snap).await?;
+        let persisted = proof_db
+            .load_snapshot()
+            .await?
+            .ok_or("persisted snapshot")?;
         assert_eq!(persisted.proofs.len(), 2 + usize::from(summary.is_some()));
-        let reply = fm.execution_snapshot_v1(&fr).await;
+        let reply = engine.execution_snapshot_v1(&snap_req).await;
         if expect_ok {
             assert_eq!(reply?.state, ExecutionState::Completed);
         } else {

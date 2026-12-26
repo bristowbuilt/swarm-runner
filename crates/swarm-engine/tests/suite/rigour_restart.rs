@@ -256,6 +256,10 @@ impl Rig {
         self.engine = Self::open_engine(&self.home, &self.tlc, Arc::clone(&self.driver)).await?;
         Ok(())
     }
+    async fn restart_registered(&mut self, mode: Mode, binding: &Binding) -> Res<bool> {
+        self.restart(mode).await?;
+        self.is_registered(binding).await
+    }
     async fn drop_inv_and_restart(&mut self, mode: Mode) -> Res<Vec<u8>> {
         let saved = fs::read(self.inv_path())?;
         fs::remove_file(self.inv_path())?;
@@ -264,6 +268,12 @@ impl Rig {
     }
     fn inv_path(&self) -> PathBuf {
         self.home.join("resources.json")
+    }
+    fn run_db(&self, id: &RunId) -> PathBuf {
+        self.home.join("runs").join(id.as_str()).join("run.db")
+    }
+    async fn snap(&self, id: &RunId) -> Res<swarm_core::scheduler::RunSnapshot> {
+        Ok(self.engine.snapshot(id).await?)
     }
 
     fn write_inv(&self, policy: &Policy, approvals: &Value, cap: u32) -> Res<Value> {
@@ -275,13 +285,12 @@ impl Rig {
         };
         #[cfg(not(unix))]
         let id = (0_u64, 0_u64);
-        let slots = json!({"provider":1,"xcode":0,"simulator":0});
-        let rec = json!({"models":["anthropic/claude-sonnet","antigravity/gemini-pro"],
-            "owned_paths":["src/**"],"max_cost_usd":10.0,"direct_principal":"dispatcher",
-            "private_inbound":"r-in","private_outbound":"r-out"});
-        let bundle = json!({"policy":policy,"paths":["."],"slots":slots,"max_cost_usd":10.0,
-            "mount":self.repo,"mount_identity":id,"large_build":false,"prerequisites":[],
-            "recovery":rec});
+        let bundle = json!({"policy":policy,"paths":["."],"max_cost_usd":10.0,"mount":self.repo,
+            "mount_identity":id,"large_build":false,"prerequisites":[],
+            "slots":{"provider":1,"xcode":0,"simulator":0},
+            "recovery":{"models":["anthropic/claude-sonnet","antigravity/gemini-pro"],
+                "owned_paths":["src/**"],"max_cost_usd":10.0,"direct_principal":"dispatcher",
+                "private_inbound":"r-in","private_outbound":"r-out"}});
         let inv = json!({"capacity":{"provider":cap,"xcode":0,"simulator":0},
             "repos":{self.repo_entry.id.as_str():bundle},"approvals":approvals});
         fs::write(self.inv_path(), inv.to_string())?;
@@ -296,13 +305,10 @@ impl Rig {
     }
 
     fn policy(min_rigour: Option<&str>, require_approval: bool) -> Res<Policy> {
-        let mut raw =
-            json!({"policy_version":"v1","max_retries":2,"actions":["retry"],"max_concurrent":1});
+        let mut raw = json!({"policy_version":"v1","max_retries":2,"actions":["retry"],
+            "max_concurrent":1,"require_approval_ref":require_approval});
         if let Some(floor) = min_rigour {
             raw["minimum_rigour"] = json!(floor);
-        }
-        if require_approval {
-            raw["require_approval_ref"] = json!(true);
         }
         Ok(serde_json::from_value(raw)?)
     }
@@ -423,20 +429,18 @@ impl Rig {
 
     async fn wait_paused_card(&self, id: &RunId) -> Res<Pending> {
         tokio::time::timeout(TIMEOUT, async {
-            loop {
+            while {
                 let s = self.engine.snapshot(id).await?;
-                if s.state == RunState::Paused && s.pending_card().is_some() {
-                    break;
-                }
+                s.state != RunState::Paused || s.pending_card().is_none()
+            } {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
             Ok::<_, EngineError>(())
         })
         .await??;
         let binding = self.binding(id).await?;
-        let context = serde_json::from_value(binding.identity.clone())?;
         let snap_req = ExecutionSnapshotRequest {
-            context,
+            context: serde_json::from_value(binding.identity.clone())?,
             run_id: id.clone(),
         };
         let pending = self
@@ -454,17 +458,17 @@ impl Rig {
 
 fn recover_req(
     req: &AdmitRunRequest,
-    id: &RunId,
-    rid: &str,
-    p: &Pending,
+    run_id: &RunId,
+    request_id: &str,
+    pending: &Pending,
 ) -> Res<RecoverRunRequest> {
     Ok(RecoverRunRequest {
         context: req.context.clone(),
-        run_id: id.clone(),
-        request_id: rid.to_owned().try_into()?,
-        decision_id: p.decision_id.clone(),
-        action: p.action,
-        revision: p.revision.clone(),
+        run_id: run_id.clone(),
+        request_id: request_id.to_owned().try_into()?,
+        decision_id: pending.decision_id.clone(),
+        action: pending.action,
+        revision: pending.revision.clone(),
     })
 }
 
@@ -504,164 +508,168 @@ async fn parked_scoped_restart_without_inventory_allows_owner_cancel_cleanup() -
 async fn check_parked_and_invalid_restarts() -> Res<()> {
     // 1. Parked Formal restart without inventory blocks resume_run, issue, and recover_run_v1.
     let mut rig = Rig::open("standard", Mode::Quota).await?;
-    let (fpol, freq, fid, fbinding, pending) = rig.admit_quota_formal().await?;
+    let (policy, admit_req, id, binding, pending) = rig.admit_quota_formal().await?;
     let saved = rig.drop_inv_and_restart(Mode::Quota).await?;
-    assert!(rig.is_registered(&fbinding).await?);
-    assert!(rig.resume(&fid).await.is_err());
-    assert!(rig.engine.issue(&fbinding, pending.clone()).await.is_err());
-    let rreq = recover_req(
-        &freq,
-        &fid,
+    assert!(rig.is_registered(&binding).await?);
+    assert!(rig.resume(&id).await.is_err());
+    assert!(rig.engine.issue(&binding, pending.clone()).await.is_err());
+    let call = recover_req(
+        &admit_req,
+        &id,
         "12345678-1234-4321-8123-123456789abc",
         &pending,
     )?;
-    assert!(rig.recover(&rreq).await.is_err());
-    assert_eq!(rig.engine.snapshot(&fid).await?.state, RunState::Paused);
+    assert!(rig.recover(&call).await.is_err());
+    assert_eq!(rig.snap(&id).await?.state, RunState::Paused);
     assert_eq!(rig.driver.count(), 0);
 
     // 2. Present-but-changed, revoked, and corrupt resources.json fail closed on restart.
-    let mut changed = fpol.clone();
+    let mut changed = policy.clone();
     changed.max_retries = 9;
     let _ = rig.write_inv(&changed, &rig.apr(true), 1)?;
-    rig.restart(Mode::Quota).await?;
-    assert!(!rig.is_registered(&fbinding).await?);
+    assert!(!rig.restart_registered(Mode::Quota, &binding).await?);
 
-    let _ = rig.write_inv(&fpol, &rig.apr(false), 1)?;
-    rig.restart(Mode::Quota).await?;
-    assert!(!rig.is_registered(&fbinding).await?);
+    let _ = rig.write_inv(&policy, &rig.apr(false), 1)?;
+    assert!(!rig.restart_registered(Mode::Quota, &binding).await?);
 
     fs::write(rig.inv_path(), b"{corrupt json")?;
-    rig.restart(Mode::Quota).await?;
-    assert!(!rig.is_registered(&fbinding).await?);
+    assert!(!rig.restart_registered(Mode::Quota, &binding).await?);
 
     // 3. Tampered snapshots fail closed on missing-inventory parked restart.
     fs::remove_file(rig.inv_path())?;
-    let store = RunStore::open(rig.home.join("runs").join(fid.as_str()).join("run.db")).await?;
-    let orig = store.load_snapshot().await?.ok_or("orig snap")?;
-    let mut bad = [orig.clone(), orig.clone(), orig.clone()];
+    let store = RunStore::open(rig.run_db(&id)).await?;
+    let baseline = store.load_snapshot().await?.ok_or("baseline snap")?;
+    let mut bad = [baseline.clone(), baseline.clone(), baseline.clone()];
     (bad[0].rigour, bad[1].approval_ref, bad[2].formal_proof) = (Rigour::Standard, None, None);
     for tampered in bad {
         store.save_snapshot(&tampered).await?;
-        rig.restart(Mode::Quota).await?;
-        assert!(!rig.is_registered(&fbinding).await?);
+        assert!(!rig.restart_registered(Mode::Quota, &binding).await?);
     }
-    store.save_snapshot(&orig).await?;
-    rig.restart(Mode::Quota).await?;
-    assert!(rig.is_registered(&fbinding).await?);
+    store.save_snapshot(&baseline).await?;
+    assert!(rig.restart_registered(Mode::Quota, &binding).await?);
     fs::write(rig.inv_path(), saved)?;
     rig.engine.shutdown().await;
     Ok(())
 }
 
-async fn check_launch_active_and_floor_blocks() -> Res<()> {
+async fn check_fresh_launch_blocks() -> Res<()> {
     // 4. Fresh scoped launches (admit_run_v1 and launch::launch) fail closed without inventory.
-    let lrig = Rig::open("standard", Mode::Block).await?;
-    let spol = Rig::policy(Some("standard"), false)?;
-    let sbundle = lrig.write_inv(&spol, &json!({}), 2)?;
-    let saved_s = fs::read(lrig.inv_path())?;
-    fs::remove_file(lrig.inv_path())?;
+    let rig = Rig::open("standard", Mode::Block).await?;
+    let policy = Rig::policy(Some("standard"), false)?;
+    let bundle = rig.write_inv(&policy, &json!({}), 2)?;
+    let saved = fs::read(rig.inv_path())?;
+    fs::remove_file(rig.inv_path())?;
     assert!(
-        lrig.admit(&lrig.req(1, false, true)?, &spol, &sbundle)
+        rig.admit(&rig.req(1, false, true)?, &policy, &bundle)
             .await
             .is_err()
     );
 
-    fs::write(lrig.inv_path(), saved_s)?;
+    fs::write(rig.inv_path(), saved)?;
     let hook = ScopedAdmission {
-        engine: &lrig.engine,
-        policy: &spol,
-        drop_inventory: Some((lrig.inv_path(), AtomicBool::new(false))),
+        engine: &rig.engine,
+        policy: &policy,
+        drop_inventory: Some((rig.inv_path(), AtomicBool::new(false))),
     };
-    let res = lrig
+    let outcome = rig
         .engine
         .admit_run_v1(
-            &lrig.scope()?,
-            &lrig.req(2, false, true)?,
-            &spol,
+            &rig.scope()?,
+            &rig.req(2, false, true)?,
+            &policy,
             "scope",
-            &sbundle,
+            &bundle,
             (&hook, &hook),
         )
         .await;
     let dropped = hook
         .drop_inventory
         .as_ref()
-        .is_some_and(|(_, f)| f.load(Ordering::SeqCst));
-    assert!(dropped && res.is_err());
-    assert_eq!(lrig.engine.list_runs(None).await?.len(), 0);
-    assert!(!lrig.engine.options().workspace_root.path().exists());
-    lrig.engine.shutdown().await;
+        .is_some_and(|(_, flag)| flag.load(Ordering::SeqCst));
+    assert!(dropped && outcome.is_err());
+    assert_eq!(rig.engine.list_runs(None).await?.len(), 0);
+    assert!(!rig.engine.options().workspace_root.path().exists());
+    rig.engine.shutdown().await;
+    Ok(())
+}
 
+async fn check_active_restart_and_hub_floor_blocks() -> Res<()> {
     // 5. Active (non-paused) restart fails closed when resources.json is absent.
-    let mut arig = Rig::open("standard", Mode::Block).await?;
-    let apol = Rig::policy(Some("standard"), false)?;
-    let abundle = arig.write_inv(&apol, &json!({}), 1)?;
-    let aid = arig
-        .admit(&arig.req(1, false, true)?, &apol, &abundle)
+    let mut rig = Rig::open("standard", Mode::Block).await?;
+    let policy = Rig::policy(Some("standard"), false)?;
+    let bundle = rig.write_inv(&policy, &json!({}), 1)?;
+    let id = rig
+        .admit(&rig.req(1, false, true)?, &policy, &bundle)
         .await?;
-    arig.driver.wait_started(1).await?;
-    let abinding = arig.binding(&aid).await?;
-    assert_eq!(arig.engine.snapshot(&aid).await?.state, RunState::Planning);
-    let _ = arig.drop_inv_and_restart(Mode::Block).await?;
-    assert!(!arig.is_registered(&abinding).await?);
-    assert_eq!(arig.driver.count(), 0);
-    arig.engine.shutdown().await;
+    rig.driver.wait_started(1).await?;
+    let binding = rig.binding(&id).await?;
+    assert_eq!(rig.snap(&id).await?.state, RunState::Planning);
+    let _ = rig.drop_inv_and_restart(Mode::Block).await?;
+    assert!(!rig.is_registered(&binding).await?);
+    assert_eq!(rig.driver.count(), 0);
+    rig.engine.shutdown().await;
 
     // 6. Tightened Hub secrets.json floor fails closed on missing-inventory parked restart.
-    let mut hrig = Rig::open("standard", Mode::Block).await?;
-    let (_, _, _, hbinding) = hrig.admit_and_pause(false).await?;
-    let sec = hrig.home.join("secrets.json");
-    let tight = json!({"enabled":true,"repo_id":hrig.repo_entry.id,
+    let mut hub_rig = Rig::open("standard", Mode::Block).await?;
+    let (_, _, _, hub_binding) = hub_rig.admit_and_pause(false).await?;
+    let secrets = hub_rig.home.join("secrets.json");
+    let tight = json!({"enabled":true,"repo_id":hub_rig.repo_entry.id,
         "policy":Rig::policy(Some("formal"),false)?});
-    fs::write(&sec, tight.to_string())?;
-    chmod(&sec, 0o600)?;
-    let _ = hrig.drop_inv_and_restart(Mode::Block).await?;
-    assert!(!hrig.is_registered(&hbinding).await?);
-    fs::remove_file(&sec)?;
-    hrig.restart(Mode::Block).await?;
-    assert!(hrig.is_registered(&hbinding).await?);
-    hrig.engine.shutdown().await;
+    fs::write(&secrets, tight.to_string())?;
+    chmod(&secrets, 0o600)?;
+    let _ = hub_rig.drop_inv_and_restart(Mode::Block).await?;
+    assert!(!hub_rig.is_registered(&hub_binding).await?);
+    fs::remove_file(&secrets)?;
+    assert!(
+        hub_rig
+            .restart_registered(Mode::Block, &hub_binding)
+            .await?
+    );
+    hub_rig.engine.shutdown().await;
+    Ok(())
+}
 
+async fn check_base_floor_blocks() -> Res<()> {
     // 7. Tightened base .swarm.toml floor fails closed even if DB/snapshot claim Standard.
-    let mut brig = Rig::open("formal", Mode::Block).await?;
-    let (_, _, bid, bbinding) = brig.admit_and_pause(true).await?;
-    let _ = brig.drop_inv_and_restart(Mode::Block).await?;
-    assert!(brig.is_registered(&bbinding).await?);
-    brig.engine.shutdown().await;
+    let mut rig = Rig::open("formal", Mode::Block).await?;
+    let (_, _, id, binding) = rig.admit_and_pause(true).await?;
+    let _ = rig.drop_inv_and_restart(Mode::Block).await?;
+    assert!(rig.is_registered(&binding).await?);
+    rig.engine.shutdown().await;
 
-    let mut down = bbinding.policy.clone();
-    down["policy"] = serde_json::to_value(Rig::policy(None, false)?)?;
-    down["rigour_binding"] = json!({"minimum_rigour":"standard","actual_rigour":"standard"});
-    let conn = rusqlite::Connection::open(brig.home.join("hub.db"))?;
+    let mut downgraded = binding.policy.clone();
+    downgraded["policy"] = serde_json::to_value(Rig::policy(None, false)?)?;
+    downgraded["rigour_binding"] = json!({"minimum_rigour":"standard","actual_rigour":"standard"});
+    let conn = rusqlite::Connection::open(rig.home.join("hub.db"))?;
     conn.execute(
         "UPDATE runs SET rigour = 'standard' WHERE id = ?1",
-        [bid.as_str()],
+        [id.as_str()],
     )?;
     conn.execute(
         "UPDATE execution_claims SET policy_json = ?1 WHERE run_id = ?2",
-        [down.to_string(), bid.to_string()],
+        [downgraded.to_string(), id.to_string()],
     )?;
     drop(conn);
-    let bstore = RunStore::open(brig.home.join("runs").join(bid.as_str()).join("run.db")).await?;
-    let mut bsnap = bstore.load_snapshot().await?.ok_or("base snap")?;
-    (bsnap.rigour, bsnap.minimum_rigour) = (Rigour::Standard, Some(Rigour::Standard));
-    (bsnap.approval_ref, bsnap.formal_proof) = (None, None);
-    bstore.save_snapshot(&bsnap).await?;
-    brig.restart(Mode::Block).await?;
-    assert!(!brig.is_registered(&brig.binding(&bid).await?).await?);
-    brig.engine.shutdown().await;
+    let store = RunStore::open(rig.run_db(&id)).await?;
+    let mut snap = store.load_snapshot().await?.ok_or("base snap")?;
+    (snap.rigour, snap.minimum_rigour) = (Rigour::Standard, Some(Rigour::Standard));
+    (snap.approval_ref, snap.formal_proof) = (None, None);
+    store.save_snapshot(&snap).await?;
+    rig.restart(Mode::Block).await?;
+    assert!(!rig.is_registered(&rig.binding(&id).await?).await?);
+    rig.engine.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_inventory_blocks_dispatch_launch_active_restart_and_invalid_restart() -> Res<()> {
     Box::pin(check_parked_and_invalid_restarts()).await?;
-    Box::pin(check_launch_active_and_floor_blocks()).await
+    Box::pin(check_fresh_launch_blocks()).await?;
+    Box::pin(check_active_restart_and_hub_floor_blocks()).await?;
+    Box::pin(check_base_floor_blocks()).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation() -> Res<()> {
-    // 1. Owner resume_run after restoring resources.json without another restart.
+async fn check_restored_resume() -> Res<()> {
     let mut rig = Rig::open("standard", Mode::Block).await?;
     let (policy, _, id, binding) = rig.admit_and_pause(true).await?;
     let prior = rig.owner(&id).await?.ok_or("prior lease")?;
@@ -678,7 +686,7 @@ async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation(
     rig.driver.wait_started(1).await?;
     let next = rig.owner(&id).await?.ok_or("rotated lease")?;
     crate::assert_fence_rotated(prior.fence, next.fence);
-    let snap = rig.engine.snapshot(&id).await?;
+    let snap = rig.snap(&id).await?;
     assert_eq!(
         (snap.rigour, snap.minimum_rigour),
         (Rigour::Formal, Some(Rigour::Formal))
@@ -689,34 +697,41 @@ async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation(
     );
     assert_eq!(snap.formal_proof, Some(tla("Model")));
     rig.engine.shutdown().await;
+    Ok(())
+}
 
-    // 2. Parked recovery (recover_run_v1) after restoring resources.json without another restart.
-    let mut rec = Rig::open("standard", Mode::Quota).await?;
-    let (rpol, rreq, rid, rbinding, pending) = rec.admit_quota_formal().await?;
-    let prior_rec = rec.owner(&rid).await?.ok_or("prior recovery lease")?;
-
-    let valid_rec = rec.drop_inv_and_restart(Mode::Quota).await?;
-    assert!(rec.is_registered(&rbinding).await?);
-    let recover = recover_req(
-        &rreq,
-        &rid,
+async fn check_restored_recover() -> Res<()> {
+    let mut rig = Rig::open("standard", Mode::Quota).await?;
+    let (policy, admit_req, id, binding, pending) = rig.admit_quota_formal().await?;
+    let prior = rig.owner(&id).await?.ok_or("prior recovery lease")?;
+    let valid = rig.drop_inv_and_restart(Mode::Quota).await?;
+    assert!(rig.is_registered(&binding).await?);
+    let call = recover_req(
+        &admit_req,
+        &id,
         "22345678-1234-4321-8123-123456789abc",
         &pending,
     )?;
-    assert!(rec.recover(&recover).await.is_err());
+    assert!(rig.recover(&call).await.is_err());
 
-    let _ = rec.write_inv(&rpol, &rec.apr(false), 1)?;
-    assert!(rec.recover(&recover).await.is_err());
-    assert_eq!(rec.driver.count(), 0);
+    let _ = rig.write_inv(&policy, &rig.apr(false), 1)?;
+    assert!(rig.recover(&call).await.is_err());
+    assert_eq!(rig.driver.count(), 0);
 
-    fs::write(rec.inv_path(), valid_rec)?;
-    assert_eq!(rec.recover(&recover).await?.run_id, rid);
-    rec.driver.wait_started(1).await?;
-    let next_rec = rec.owner(&rid).await?.ok_or("rotated")?;
-    crate::assert_fence_rotated(prior_rec.fence, next_rec.fence);
-    assert_eq!(rec.engine.snapshot(&rid).await?.rigour, Rigour::Formal);
-    rec.engine.shutdown().await;
+    fs::write(rig.inv_path(), valid)?;
+    assert_eq!(rig.recover(&call).await?.run_id, id);
+    rig.driver.wait_started(1).await?;
+    let next = rig.owner(&id).await?.ok_or("rotated")?;
+    crate::assert_fence_rotated(prior.fence, next.fence);
+    assert_eq!(rig.snap(&id).await?.rigour, Rigour::Formal);
+    rig.engine.shutdown().await;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_inventory_resumes_and_recovers_parked_run_with_fence_rotation() -> Res<()> {
+    Box::pin(check_restored_resume()).await?;
+    Box::pin(check_restored_recover()).await
 }
 
 async fn admit_legacy_standard(
@@ -756,29 +771,29 @@ async fn legacy_standard_parked_restart_preserves_cleanup_and_restored_recovery(
     let mut rig = Rig::open("standard", Mode::Block).await?;
     let policy = Rig::policy(None, false)?;
     let bundle = rig.write_inv(&policy, &json!({}), 1)?;
-    let (id, binding) = admit_legacy_standard(&rig, 1, &policy, &bundle).await?;
+    let (cancel_id, cancel_binding) = admit_legacy_standard(&rig, 1, &policy, &bundle).await?;
 
     let saved = rig.drop_inv_and_restart(Mode::Block).await?;
-    assert!(rig.is_registered(&binding).await?);
-    assert!(rig.resume(&id).await.is_err());
-    rig.engine.cancel_run(&id, Actor::Owner).await?;
-    rig.wait_released(&id).await?;
-    assert_eq!(rig.engine.snapshot(&id).await?.state, RunState::Cancelled);
+    assert!(rig.is_registered(&cancel_binding).await?);
+    assert!(rig.resume(&cancel_id).await.is_err());
+    rig.engine.cancel_run(&cancel_id, Actor::Owner).await?;
+    rig.wait_released(&cancel_id).await?;
+    assert_eq!(rig.snap(&cancel_id).await?.state, RunState::Cancelled);
 
     fs::write(rig.inv_path(), &saved)?;
-    let (id2, binding2) = admit_legacy_standard(&rig, 2, &policy, &bundle).await?;
-    let prior = rig.owner(&id2).await?.ok_or("legacy prior lease")?;
+    let (resume_id, resume_binding) = admit_legacy_standard(&rig, 2, &policy, &bundle).await?;
+    let prior = rig.owner(&resume_id).await?.ok_or("legacy prior lease")?;
 
     let _ = rig.drop_inv_and_restart(Mode::Block).await?;
-    assert!(rig.is_registered(&binding2).await?);
-    assert!(rig.resume(&id2).await.is_err());
+    assert!(rig.is_registered(&resume_binding).await?);
+    assert!(rig.resume(&resume_id).await.is_err());
 
     fs::write(rig.inv_path(), saved)?;
-    rig.resume(&id2).await?;
+    rig.resume(&resume_id).await?;
     rig.driver.wait_started(1).await?;
-    let next = rig.owner(&id2).await?.ok_or("legacy rotated")?;
+    let next = rig.owner(&resume_id).await?.ok_or("legacy rotated")?;
     crate::assert_fence_rotated(prior.fence, next.fence);
-    assert_eq!(rig.engine.snapshot(&id2).await?.rigour, Rigour::Standard);
+    assert_eq!(rig.snap(&resume_id).await?.rigour, Rigour::Standard);
     rig.engine.shutdown().await;
     Ok(())
 }
