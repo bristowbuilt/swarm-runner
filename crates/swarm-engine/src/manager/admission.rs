@@ -7,11 +7,13 @@ use crate::execution::{
     Admission, AdmissionPermit, AdmitRunRequest, AuthenticatedScope, ExecutionState, Policy,
     ResourceLifecycle, RunReply,
 };
+use crate::rigour_floor::{self, ScopedFloorRequest};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
 };
+#[cfg(test)]
 use swarm_core::types::Rigour;
 use swarm_store::{StoreError, execution::Binding};
 use tokio::sync::{Mutex, RwLock};
@@ -104,6 +106,7 @@ impl EngineManager {
         if !request.issue_requirements.is_empty() {
             candidate.policy["issue_requirements"] = json!(request.issue_requirements);
         }
+        self.bind_rigour(&mut candidate, request, policy).await?;
         let (binding, fresh) =
             self.shared
                 .hub
@@ -162,6 +165,71 @@ impl EngineManager {
         self.read_admission(&binding, request).await
     }
 
+    async fn bind_rigour(
+        &self,
+        candidate: &mut Binding,
+        request: &AdmitRunRequest,
+        policy: &Policy,
+    ) -> Result<(), EngineError> {
+        let key = candidate.claim_key.clone();
+        let existing = self
+            .shared
+            .hub
+            .execution_read(move |reader| reader.by_key(&key))
+            .await?;
+        let requested = request.rigour.unwrap_or_default();
+        let changed = || EngineError::Conflict("admission payload changed".into());
+        if let Some(record) = &existing
+            && (record.binding.identity != candidate.identity
+                || record.binding.policy["policy"] != candidate.policy["policy"]
+                || record.binding.rigour_binding_or_legacy()?.actual_rigour != requested)
+        {
+            return Err(changed());
+        }
+        let repo = self
+            .shared
+            .hub
+            .get_repo(&request.context.repo_id)
+            .await?
+            .ok_or_else(|| EngineError::Conflict("unregistered repository".into()))?;
+        let approval_ref = request
+            .approval_ref
+            .clone()
+            .map(TryInto::try_into)
+            .transpose()?;
+        let mut bound = rigour_floor::resolve_scoped_floor(ScopedFloorRequest {
+            hub_home: &self.shared.opts.hub_home,
+            repo_path: std::path::Path::new(&repo.path),
+            context: &request.context,
+            policy,
+            requested,
+            approval_ref: approval_ref.as_ref(),
+            design_revision: request
+                .design_revision
+                .as_ref()
+                .map(crate::execution::Identifier::as_str),
+        })
+        .await
+        .map_err(|error| match error {
+            EngineError::Preflight(_) if existing.is_some() => changed(),
+            other => other,
+        })?;
+
+        // Preserve the original claim representation for pre-metadata retries.
+        if let Some(record) = existing
+            && record.binding.policy.get("rigour_binding").is_none()
+        {
+            let legacy = record.binding.rigour_binding_or_legacy()?;
+            bound.minimum_rigour = bound.minimum_rigour.max(legacy.minimum_rigour);
+            if bound != legacy {
+                return Err(changed());
+            }
+            return Ok(());
+        }
+        candidate.set_rigour_binding(&bound)?;
+        Ok(())
+    }
+
     async fn retryable_denial(&self, binding: Binding) -> Result<(), EngineError> {
         self.shared
             .hub
@@ -201,6 +269,34 @@ impl EngineManager {
         {
             return Err(invalid());
         }
+        let predecessor = self
+            .shared
+            .hub
+            .execution_read(move |reader| reader.by_run(&id))
+            .await?
+            .ok_or_else(invalid)?
+            .binding;
+        let entry = self
+            .shared
+            .hub
+            .admission_run(&predecessor)
+            .await?
+            .ok_or_else(invalid)?;
+        if entry.repo_id != snapshot.repo_id || !entry.state.is_terminal() {
+            return Err(invalid());
+        }
+        let previous = predecessor
+            .rigour_binding_or_legacy()
+            .map_err(|_err| invalid())?;
+        rigour_floor::check_snapshot(
+            &snapshot,
+            &previous,
+            predecessor.policy.get("rigour_binding").is_none(),
+        )?;
+        binding
+            .rigour_binding_or_legacy()?
+            .check_successor(&previous, entry.rigour, snapshot.rigour)
+            .map_err(|_err| invalid())?;
         Ok(Some(launch::Replacement {
             completed_council_fix_rounds: snapshot.completed_council_fix_rounds,
             unresolved_defects: snapshot.unresolved_defects,
@@ -230,7 +326,7 @@ impl EngineManager {
                 repo_id: repo.id.clone(),
                 title: request.title.clone(),
                 goal: request.goal.clone(),
-                rigour: Rigour::Standard,
+                rigour: permit.binding.rigour_binding_or_legacy()?.actual_rigour,
                 max_cost_usd: permit.binding.policy["prerequisites"]["max_cost_usd"].as_f64(),
                 opt_in_flags: std::collections::BTreeSet::new(),
                 models: None,
@@ -262,7 +358,7 @@ impl EngineManager {
                 || entry.base_sha != request.context.base_sha
                 || entry.title != request.title
                 || entry.goal != request.goal
-                || entry.rigour != Rigour::Standard
+                || entry.rigour != binding.rigour_binding_or_legacy()?.actual_rigour
             {
                 return Err(EngineError::Conflict("accepted run mismatch".into()));
             }
