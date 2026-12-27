@@ -235,40 +235,53 @@ pub(crate) fn add_confirmed(
     }
 }
 
-/// Updates the open defects from an audited round. One leaves the list only when an auditor
-/// overturned it, or when a passed review of different code (whose judges were shown it) found
-/// nothing blocking.
+/// A duplicate points to another report. By itself it can never overturn
+/// the only confirmed blocker, even if both summaries are identical.
+fn review_clears(round: &CouncilRound, defect: &UnresolvedDefectRef, clean: bool) -> bool {
+    let mut reports = round
+        .findings
+        .iter()
+        .filter(|f| is_same_defect(defect, f))
+        .peekable();
+    if reports.peek().is_none() {
+        return clean && defect.code_tree_oid.as_ref() != Some(&round.code_tree_oid);
+    }
+    let mut dismissed = false;
+    for finding in reports {
+        match finding.audit_verdict {
+            Some(AuditVerdict::FalsePositive) => dismissed = true,
+            Some(AuditVerdict::Duplicate) => {}
+            Some(AuditVerdict::Confirmed | AuditVerdict::OutOfScope) | None => return false,
+        }
+    }
+    dismissed
+}
+
+fn independently_reviewed(round: &CouncilRound, file: &str) -> bool {
+    round.scope_disposition != Some(CouncilScopeDisposition::Scoped)
+        && !round.expected_judges.is_empty()
+        && round.expected_judges.iter().all(|(id, _)| {
+            round
+                .judge_coverage
+                .get(id)
+                .is_some_and(|c| c.reviewed_files.iter().any(|reviewed| reviewed == file))
+        })
+}
+
+/// Require a passed review of different code or an explicit re-audit. A
+/// replacement additionally needs full independent coverage of the old file.
 fn record_defects(round: &CouncilRound, run_id: &RunId, defects: &mut Vec<UnresolvedDefectRef>) {
     add_confirmed(round, run_id, defects);
-    defects.retain(|d| {
-        let mut verdicts = round
-            .findings
-            .iter()
-            .filter(|f| is_same_defect(d, f))
-            .map(|f| f.audit_verdict)
-            .peekable();
-        verdicts.peek().is_none()
-            || verdicts.any(|v| v.is_none_or(|v| v == AuditVerdict::Confirmed))
-    });
-    if round.status == CouncilStatus::Passed
+    let clean = round.status == CouncilStatus::Passed
         && !round.is_reduced()
         && !round.degraded_single_family
-        && round.confirmed_blocking().next().is_none()
-    {
-        defects.retain(|d| {
-            // A clean replacement cannot close an earlier run's defect just by
-            // reporting an unrelated change. Demand an independent look at its file.
-            d.code_tree_oid.as_ref() == Some(&round.code_tree_oid)
-                || (d.origin_run_id != *run_id
-                    && (round.scope_disposition == Some(CouncilScopeDisposition::Scoped)
-                        || round.expected_judges.iter().any(|(id, _)| {
-                            !round
-                                .judge_coverage
-                                .get(id)
-                                .is_some_and(|c| c.reviewed_files.contains(&d.file_path))
-                        })))
-        });
-    }
+        && round.confirmed_blocking().next().is_none();
+    defects.retain(|d| {
+        if d.origin_run_id != *run_id && (!clean || !independently_reviewed(round, &d.file_path)) {
+            return true;
+        }
+        !review_clears(round, d, clean)
+    });
 }
 
 /// `findings` as the next round receives them: open again until its auditor rules on them.

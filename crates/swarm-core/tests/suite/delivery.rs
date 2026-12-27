@@ -109,6 +109,11 @@ fn new_judges_on_unchanged_code_clear_a_defect_only_through_a_second_audit() -> 
     );
     assert_eq!(upheld.unresolved_defects[0].round_id, "council-1");
 
+    let mut duplicate = snap.clone();
+    audit(&mut duplicate, 1, "auditor-2", AuditVerdict::Duplicate)?;
+    assert_eq!(duplicate.delivery_status().state, DeliveryState::Blocked);
+    assert_eq!(blockers(&duplicate), ["src/a.rs"]);
+
     audit(&mut snap, 1, "auditor-2", AuditVerdict::FalsePositive)?;
     assert_eq!(snap.state, RunState::Completed);
     assert_eq!(snap.delivery_status().state, DeliveryState::Ready);
@@ -156,6 +161,33 @@ fn an_inherited_blocker_requires_review_of_its_file_in_the_replacement() -> R {
             expected,
             "{file} scoped={scoped}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_or_out_of_scope_does_not_dismiss_an_existing_confirmed_finding() -> R {
+    for verdict in [AuditVerdict::Duplicate, AuditVerdict::OutOfScope] {
+        let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+        land(&mut s, '3', &[1])?;
+        judge(&mut s, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+        judge(&mut s, 1, vec![])?;
+        audit(&mut s, 1, "auditor-1", verdict)?;
+        assert_eq!(s.delivery_status().state, DeliveryState::Blocked);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_matching_report_does_not_bypass_review_of_an_inherited_defect() -> R {
+    for verdict in [AuditVerdict::FalsePositive, AuditVerdict::Duplicate] {
+        let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+        land(&mut s, '3', &[1])?;
+        s.unresolved_defects[0].origin_run_id = swarm_core::ids::RunId::parse("predecessor")?;
+        judge(&mut s, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+        judge(&mut s, 1, vec![])?;
+        audit(&mut s, 1, "auditor-1", verdict)?;
+        assert_eq!(s.delivery_status().state, DeliveryState::Blocked);
     }
     Ok(())
 }

@@ -387,6 +387,16 @@ pub(crate) fn judge(
     idx: usize,
     findings: Vec<JudgeFindingInput>,
 ) -> R<Actions> {
+    judge_reviewed(snap, idx, findings, &[])
+}
+
+pub(crate) fn judge_reviewed(
+    snap: &mut RunSnapshot,
+    idx: usize,
+    findings: Vec<JudgeFindingInput>,
+    paths: &[&str],
+) -> R<Actions> {
+    let files: Vec<_> = paths.iter().map(|p| (*p).to_owned()).collect();
     let round = snap.council.as_ref().ok_or("no council")?;
     let (name, family) = round.expected_judges.get(idx).cloned().ok_or("no judge")?;
     let round_id = round.id.clone();
@@ -397,7 +407,11 @@ pub(crate) fn judge(
             judge: name,
             judge_family: family,
             findings,
-            coverage: Some(swarm_core::council::ReviewCoverage::default()),
+            coverage: Some(swarm_core::council::ReviewCoverage::from_submission(
+                files.clone(),
+                vec![],
+                &files,
+            )),
         },
     )?)
 }
