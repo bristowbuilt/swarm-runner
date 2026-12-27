@@ -341,8 +341,7 @@ CREATE TABLE IF NOT EXISTS approved_design (
 );
 ";
 
-/// Applies `spec` to `conn`; refuses databases written by a newer build, and for `Exact`
-/// schemas refuses unsupported pre-release databases with instructions to delete the run directory.
+/// Applies `spec` to `conn`. Refuses newer databases and preserves unsupported older runs.
 pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), StoreError> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match spec {
@@ -376,8 +375,9 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
             }
             if current > 0 && current < target {
                 return Err(StoreError::MigrationFailed(format!(
-                    "run database schema version {current} is older than {target}; pre-release \
-                     run databases are not upgraded — delete that run's directory to continue"
+                    "run database schema version {current} is older than {target}. \
+                     Automatic upgrade is unsupported. Please preserve the run directory \
+                     and inspect a private copy with a compatible build."
                 )));
             }
             Err(StoreError::MigrationFailed(format!(

@@ -402,7 +402,7 @@ executed in the worktree are audited by the Blind Council.
 | Path | Contents |
 | --- | --- |
 | `crates/swarm-core` | Pure domain model: rigour, roles, tickets, specs, gates, `WorkflowScheduler`, blind council state machine, config merge. |
-| `crates/swarm-store` | SQLite WAL persistence: `hub.db` (repos, runs, decision cards, PR babysitters) and `runs/<id>/run.db` (the run's truth). Pre-release run databases are not upgraded across schema versions; delete an older run's directory if `RunStore::open` reports a schema mismatch. |
+| `crates/swarm-store` | SQLite WAL persistence: `hub.db` (repos, runs, decision cards, PR babysitters) and `runs/<id>/run.db` (the run's truth). Supported run upgrades start at schema v15. Preserve earlier run directories and inspect an isolated database backup with a compatible build. |
 | `crates/swarm-sandbox` | Seatbelt and Bubblewrap sandboxing and process management. |
 | `crates/swarm-git` | Run-root and ticket worktrees, the speculative merge train, blind exports, tree-OID hashing and landing. |
 | `crates/swarm-drivers` | Sandboxed agent drivers (Claude CLI, Codex CLI, Pi RPC, ACP), warm worker pools, session cost deduplication and turn limits. |

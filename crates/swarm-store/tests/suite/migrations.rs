@@ -26,19 +26,29 @@ async fn fresh_databases_are_at_latest_version_in_wal_mode_and_reopen_cleanly() 
 }
 
 #[tokio::test]
-async fn older_run_db_is_rejected_with_delete_instruction() -> TestResult {
+async fn unsupported_run_schema_preserves_the_run_and_explains_safe_inspection() -> TestResult {
     let (_dir, path) = temp_db("old-run.db")?;
     std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
-    raw(&path)?.pragma_update(None, "user_version", 1)?;
+    raw(&path)?.execute_batch(
+        "CREATE TABLE evidence(marker TEXT);
+         INSERT INTO evidence VALUES('keep');
+         PRAGMA user_version = 1;",
+    )?;
     let err = RunStore::open(&path)
         .await
         .err()
         .ok_or("expected MigrationFailed")?;
     assert!(
-        matches!(&err, StoreError::MigrationFailed(msg) if msg.contains("delete that run's directory")),
+        matches!(&err, StoreError::MigrationFailed(msg)
+            if msg.contains("preserve the run directory")
+                && msg.contains("copy")
+                && msg.contains("compatible build")
+                && !msg.contains("delete")),
         "{err:?}"
     );
     assert_eq!(user_version(&path)?, 1, "must not touch older run db");
+    let marker: String = raw(&path)?.query_row("SELECT marker FROM evidence", [], |r| r.get(0))?;
+    assert_eq!(marker, "keep");
     Ok(())
 }
 
