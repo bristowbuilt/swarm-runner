@@ -195,6 +195,7 @@ impl ExecutionSnapshotReply {
                         Some(&q.design_revision) == request.design_revision.as_ref()
                             && q.policy_version == request.context.policy_version
                             && q.design_revision == request.context.brief_revision
+                            && q.expected.contains_key(&request.context.issue_uuid)
                             && q.expected.len() == request.issue_requirements.len()
                             && q.expected.iter().all(|(issue, ids)| {
                                 request

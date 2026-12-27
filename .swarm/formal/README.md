@@ -105,12 +105,14 @@ FAULTS
 TLC
 ```
 
-## Provisional `formal.binding` map
+## Verified `formal.binding` map
 
 The Q03 and Q02 Rust behavior tests are implemented in
 `crates/swarm-app/tests/suite/rigour_floor.rs` and `approved_design.rs` beside it.
-The Q05 tests are **future targets, not yet implemented**. Companion tests
-exercise related behavior and do not establish the full model guarantees.
+The Q05 tests in `crates/swarm-engine/src/final_checks/receipt/tests_quality.rs`
+exercise independent votes, complete issue coverage, and fresh sign-off after
+a same-tree or changed-tree commit. The model checks its finite states.
+The Rust tests exercise the listed implementation paths.
 Q03 belongs to TRI-336, Q02 to TRI-335 and Q05 to TRI-339.
 
 | ID | Group | Rust target | Companion test |
@@ -180,7 +182,12 @@ the repository limits and fixture checks.
 ...                 "replacement_requires_matching_terminal_checkpoint", None,
 ...                 "diamond_dag_diff_review_context_and_handoff_survives_reopen", None,
 ...                 "batch_delivery_requires_all_merged_requirements", "exact_head_delivery"]
-...     for row, companion in zip(rows, expected):
+...     suite = Path("crates/swarm-app/tests/suite")
+...     bindings = [suite / "rigour_floor.rs"] * 2 + [suite / "approved_design.rs"] * 2
+...     bindings.extend([engine / "src/final_checks/receipt/tests_quality.rs"] * 3)
+...     for row, companion, path in zip(rows, expected, bindings):
+...         target = row[3].strip().strip("`")
+...         assert re.search(r"#\[(?:tokio::)?test[^\]]*\]\s*(?:async )?fn " + re.escape(target) + r"\(", path.read_text()), target
 ...         assert re.fullmatch(r"`\w+`", row[3].strip())
 ...         assert row[4].strip() == (f"`{companion}`" if companion else "—")
 ...         assert companion is None or companion in companions

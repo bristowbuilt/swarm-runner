@@ -4,7 +4,7 @@ use serde_json::json;
 use swarm_core::{
     baseline::BaselineState,
     council::{CouncilRound, CouncilScopeDisposition, ReviewCoverage},
-    delivery::{DeliveryScope, EQUIVALENCE, Review, Verdict, Verification},
+    delivery::{Assessments, DeliveryScope, EQUIVALENCE, Review, Verdict, Verification},
     gates::ProofRecord,
     ids::{MemberName, RepoId, RunId, TicketId, TreeOid},
     types::{BudgetConfig, ModelFamily, Rigour},
@@ -266,6 +266,116 @@ fn dropped_tests_unreviewed_edits_and_duplicate_infrastructure_fail_closed() -> 
             "status fault {fault}"
         );
         assert!(!t.delivered(true)?, "fault {fault}");
+    }
+    Ok(())
+}
+
+/// Q05-R1. Require every independent reviewer to pass every axis, even
+/// when a later follow-up on the same diff looks clean.
+#[test]
+fn delivery_requires_each_independent_verdict() -> Res {
+    for member in ["one", "two"] {
+        for missing in ["all", "maintainability", "reuse", "regression"] {
+            let mut trial = Trial::new()?;
+            assert!(trial.delivered(true)?);
+            let round = trial.snap.council.as_mut().ok_or("round")?;
+            let vote = &mut round
+                .judge_coverage
+                .get_mut(&MemberName::parse(member)?)
+                .ok_or("member")?
+                .assessments;
+            let mut review = Review {
+                maintainability: Verdict::Approved,
+                reuse: Verdict::Approved,
+                regression: Verdict::Approved,
+            };
+            if missing == "all" {
+                *vote = Assessments::default();
+            } else {
+                let clean = review;
+                match missing {
+                    "maintainability" => review.maintainability = Verdict::Blocked,
+                    "reuse" => review.reuse = Verdict::Blocked,
+                    _ => review.regression = Verdict::Blocked,
+                }
+                vote.record(Some(review));
+                vote.record(Some(clean));
+            }
+            assert!(
+                trial.snap.delivery_blocker().is_some(),
+                "{member} {missing}"
+            );
+            assert!(!trial.delivered(true)?, "{member} {missing}");
+        }
+    }
+    Ok(())
+}
+
+/// Q05-R2. A plausible receipt from a different set of original issues
+/// cannot authorize this request, even when the total coverage is equal.
+#[test]
+fn delivery_requires_exact_issue_requirement_evidence() -> Res {
+    let trial = Trial::new()?;
+    let good = trial.view(true)?;
+    let head = trial.snap.run_root_head.as_ref().ok_or("head")?;
+    let run = &trial.snap.run_id;
+    assert!(good.verified_for(&trial.request, run, head));
+    for fault in 0..6 {
+        let mut request = Trial::new()?.request;
+        let a = request.context.issue_uuid.clone();
+        match fault {
+            0 => request.issue_requirements.clear(),
+            1 => request.issue_requirements.retain(|k, _| k == &a),
+            2 => {
+                request.issue_requirements.insert(a, vec![]);
+            }
+            3 => {
+                request
+                    .issue_requirements
+                    .insert(a, vec!["JSON".into(), "JSON".into()]);
+            }
+            4 => {
+                request.issue_requirements =
+                    serde_json::from_value(json!({(A):["CSV"],(B):["JSON"]}))?;
+            }
+            _ => {
+                request.context.issue_uuid = "33333333-3333-4333-8333-333333333333"
+                    .to_owned()
+                    .try_into()?;
+            }
+        }
+        assert!(!good.verified_for(&request, run, head), "fault {fault}");
+    }
+    Ok(())
+}
+
+/// Q05-R3. A follow-up commit invalidates sign-off even with an identical
+/// tree. Repeating the checks alone must not resuscitate old votes.
+#[test]
+fn head_change_invalidates_all_delivery_approvals() -> Res {
+    for same_tree in [true, false] {
+        let mut trial = Trial::new()?;
+        let old = trial.view(true)?;
+        let head = CommitSha::parse(&"f".repeat(40))?;
+        let tree = TreeOid::parse(&if same_tree { "c" } else { "e" }.repeat(40))?;
+        trial.snap.run_root_head = Some(head.clone());
+        trial.snap.code_tree_oid = Some(tree.clone());
+        assert!(!old.verified_for(&trial.request, &trial.snap.run_id, &head));
+        assert!(!trial.delivered(true)?);
+        for index in 4..trial.snap.proofs.len() {
+            let mut proof = trial.snap.proofs[index].clone();
+            proof.commit_sha = head.clone();
+            proof.code_tree_oid = tree.clone();
+            trial.snap.proofs.push(proof);
+        }
+        assert!(trial.snap.delivery_blocker().is_some());
+        assert!(!trial.delivered(true)?);
+        let mut next = accepted_round(head, tree)?;
+        next.id = "round-2".into();
+        trial.snap.council = Some(next);
+        assert_eq!(trial.snap.delivery_blocker(), None);
+        assert!(!trial.delivered(false)?);
+        assert!(trial.delivered(true)?);
     }
     Ok(())
 }
