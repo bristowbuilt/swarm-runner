@@ -320,6 +320,7 @@ async fn judge_turn(
                     wiring_audit,
                     disposition,
                 );
+                brief.push_str("\nUse a single exact repository-relative file_path per finding. Put line numbers in summary. No globs, anchors or line suffixes.\n");
                 if quality {
                     brief.push_str(DELIVERY_REVIEW);
                 }

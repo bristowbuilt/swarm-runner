@@ -47,6 +47,25 @@ pub struct JudgeFindingInput {
     pub summary: String,
 }
 
+impl JudgeFindingInput {
+    /// Reject ambiguous identities when receiving new reports. Old saved reports must
+    /// remain readable, including ones with a line number in the path.
+    pub fn validate_path(&self) -> Result<(), CoreError> {
+        let path = self.file_path.as_str();
+        if !crate::paths::is_concrete_path(path)
+            || path.contains(':')
+            || path
+                .rsplit_once("#L")
+                .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return Err(CoreError::InvalidConfig(
+                "file_path must be a single normalized repository path. Put line numbers in the summary.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A single defect or observation recorded during a blind council round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilFinding {
@@ -59,6 +78,20 @@ pub struct CouncilFinding {
     pub auditor: Option<MemberName>,
     pub audit_verdict: Option<AuditVerdict>,
     pub audit_note: Option<String>,
+}
+
+impl CouncilFinding {
+    /// Reserved provenance for a predecessor's report. It never supplies a judge vote,
+    /// family quorum or file coverage for the current round.
+    pub fn is_inherited_check(&self) -> bool {
+        self.judge_member.as_str() == "inherited-report"
+    }
+
+    pub fn needs_audit_note(&self, verdict: AuditVerdict, note: Option<&str>) -> bool {
+        self.is_inherited_check()
+            && verdict == AuditVerdict::FalsePositive
+            && note.is_none_or(|reason| reason.trim().is_empty())
+    }
 }
 
 /// Judge topology derived from currently healthy provider model families.
@@ -346,6 +379,9 @@ impl CouncilRound {
                 attempted: format!("{judge_family:?}"),
             });
         }
+        for finding in &findings {
+            finding.validate_path()?;
+        }
         if !self.submitted_judges.insert(judge.clone()) {
             return Err(CoreError::invalid_transition(
                 format!("{:?}", self.status),
@@ -418,6 +454,11 @@ impl CouncilRound {
                 format!("{:?}", self.status),
                 "record_audit_verdict",
                 format!("finding {finding_id} already has an audit verdict"),
+            ));
+        }
+        if finding.needs_audit_note(verdict, note.as_deref()) {
+            return Err(CoreError::InvalidConfig(
+                "explain why the inherited defect no longer applies to this tree".into(),
             ));
         }
         finding.auditor = Some(auditor.clone());

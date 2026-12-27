@@ -270,6 +270,13 @@ receipt retains its evidence with `landed: false` and `landing_hold: "base_moved
 Review a new base or reconcile the actual merge. An applied result remains readable
 after cleanup of the run branch while its tested commit is still in the target history.
 
+A replacement inherits all unresolved P0/P1 findings. Judges report exact relative
+file paths and put line numbers in the summary. If an inherited file is absent from
+the full replacement diff, an independent trace auditor must explain why the old
+finding no longer applies. The saved `inherited-report` identifies a prior report
+and contributes no vote or coverage. Absence alone, a reduced council, a duplicate
+or an out-of-scope verdict cannot clear a blocker.
+
 The Hub preserves rejected repair commits under
 `refs/swarm/rejected/<run>/<round>/<commit>`. Preserve those refs with the repository.
 They are diagnostic history and never grant permission to reapply a repair. A locked test

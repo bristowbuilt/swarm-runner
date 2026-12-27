@@ -11,6 +11,7 @@ use crate::review_input::{MAX_REVIEW_BATCH_BYTES, ReviewPacket};
 use crate::supervisor::TurnSpec;
 use crate::time::scoped_name;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use swarm_core::council::{AuditVerdict, CouncilFinding};
 use swarm_core::ids::MemberName;
@@ -166,6 +167,13 @@ fn audit_prompt_findings(
     items: &BTreeMap<u64, AuditItem>,
 ) -> String {
     let mut text = describe(pending);
+    for f in pending.iter().filter(|f| f.is_inherited_check()) {
+        let _ = write!(
+            text,
+            "\nFinding {} comes from a predecessor. Inspect the current tree, including the original path and its callers. Absence from the diff alone proves nothing. Only dismiss as false_positive with a note explaining why the defect is absent on this exact tree.\n",
+            f.id
+        );
+    }
     let candidates: Vec<_> = round
         .iter()
         .filter(|f| {
@@ -209,7 +217,10 @@ where
             return Ok(None);
         };
         for item in reply.verdicts {
-            if ids.contains(&item.finding_id) && validate_audit_item(&item).is_ok() {
+            if findings.iter().any(|f| {
+                f.id == item.finding_id && !f.needs_audit_note(item.verdict, item.note.as_deref())
+            }) && validate_audit_item(&item).is_ok()
+            {
                 items.entry(item.finding_id).or_insert(item);
             }
         }
@@ -432,6 +443,55 @@ async fn omissions_retry_then_halt_without_partial_results()
     assert_eq!(attempts, 3);
     assert!(
         matches!(result, Err(EngineError::InvalidInput(msg)) if msg.contains("unresolved") && msg.contains("[2]"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_dismissal_requires_a_reason_before_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::{council::FindingSeverity, types::ModelFamily};
+    let prior = CouncilFinding {
+        id: 7,
+        judge_member: MemberName::parse("inherited-report")?,
+        judge_family: ModelFamily::Other("historical".into()),
+        severity: FindingSeverity::P1,
+        file_path: "src/a.rs:17".into(),
+        summary: "lost update".into(),
+        auditor: None,
+        audit_verdict: None,
+        audit_note: None,
+    };
+    let mut attempts = 0;
+    let result = collect_audit(
+        &[7],
+        &[prior],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        1,
+        |_, text| {
+            attempts += 1;
+            assert!(text.contains("predecessor") && text.contains("src/a.rs:17"));
+            let mut item = test_item(7, AuditVerdict::FalsePositive, None);
+            item.note = Some(
+                if attempts == 1 {
+                    " "
+                } else {
+                    "Current tree uses atomic updates"
+                }
+                .to_owned(),
+            );
+            std::future::ready(Ok(Some(AuditReply {
+                verdicts: vec![item],
+            })))
+        },
+    )
+    .await?
+    .ok_or("no answer")?;
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        result[0].2.as_deref(),
+        Some("Current tree uses atomic updates")
     );
     Ok(())
 }

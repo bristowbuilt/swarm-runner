@@ -256,9 +256,20 @@ pub(crate) struct DiffReviewReply {
 pub(crate) struct JudgeReply {
     #[serde(default)]
     pub quality: Option<swarm_core::delivery::Review>,
+    #[serde(deserialize_with = "judge_findings")]
     pub findings: Vec<JudgeFindingInput>,
     #[serde(default)]
     pub reviewed_files: Vec<String>,
+}
+
+fn judge_findings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<JudgeFindingInput>, D::Error> {
+    let findings = Vec::<JudgeFindingInput>::deserialize(d)?;
+    for finding in &findings {
+        finding.validate_path().map_err(serde::de::Error::custom)?;
+    }
+    Ok(findings)
 }
 
 /// One `submit_audit_verdicts` entry.

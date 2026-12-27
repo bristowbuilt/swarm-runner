@@ -12,7 +12,7 @@ use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::CoreError;
-use crate::paths::normalize_repo_path;
+use crate::paths::is_concrete_path;
 use crate::rigour_contract::{ApprovalRef, valid_identifier};
 use crate::scenario_trace::{ScenarioTestRef, normalize_text};
 use crate::scheduler_types::{RunSnapshot, RunState};
@@ -182,11 +182,6 @@ fn is_canonical_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => b == b'-',
             _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
         })
-}
-
-fn is_concrete_path(path: &str) -> bool {
-    normalize_repo_path(path).as_deref() == Some(path)
-        && !path.chars().any(|c| "*?[]\\".contains(c) || c.is_control())
 }
 
 impl ApprovedSource {

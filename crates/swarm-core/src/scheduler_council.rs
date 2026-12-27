@@ -1,3 +1,5 @@
+mod inherited;
+
 use crate::controls::DecisionChoice;
 use crate::council::{
     AuditVerdict, CouncilFinding, CouncilOutcome, CouncilPlan, CouncilRound,
@@ -179,6 +181,7 @@ pub(crate) fn handle_council_judge(
     let round = active_round_mut(snapshot, round_id)?;
     let prev_status = round.status;
     let outcome = round.record_judge_submission(judge, judge_family, findings, coverage)?;
+    let outcome = inherited::queue(snapshot, outcome)?;
     apply_council_outcome(snapshot, prev_status, outcome)
 }
 
@@ -269,7 +272,8 @@ fn independently_reviewed(round: &CouncilRound, file: &str) -> bool {
 }
 
 /// Require a passed review of different code or an explicit re-audit. A
-/// replacement additionally needs full independent coverage of the old file.
+/// replacement additionally needs full independent coverage of the old file,
+/// or a reasoned, independent dismissal outside the full replacement diff.
 fn record_defects(round: &CouncilRound, run_id: &RunId, defects: &mut Vec<UnresolvedDefectRef>) {
     add_confirmed(round, run_id, defects);
     let clean = round.status == CouncilStatus::Passed
@@ -277,7 +281,10 @@ fn record_defects(round: &CouncilRound, run_id: &RunId, defects: &mut Vec<Unreso
         && !round.degraded_single_family
         && round.confirmed_blocking().next().is_none();
     defects.retain(|d| {
-        if d.origin_run_id != *run_id && (!clean || !independently_reviewed(round, &d.file_path)) {
+        if d.origin_run_id != *run_id
+            && (!clean
+                || (!independently_reviewed(round, &d.file_path) && !inherited::retired(round, d)))
+        {
             return true;
         }
         !review_clears(round, d, clean)

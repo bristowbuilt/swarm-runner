@@ -125,7 +125,7 @@ fn an_inherited_blocker_requires_review_of_its_file_in_the_replacement() -> R {
     use swarm_core::council::{CouncilScopeDisposition, ReviewCoverage};
     for (file, scoped, expected) in [
         ("src/a.rs", false, DeliveryState::Ready),
-        ("src/b.rs", false, DeliveryState::Blocked),
+        ("src/b.rs", false, DeliveryState::Pending),
         ("src/a.rs", true, DeliveryState::Blocked),
     ] {
         let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
@@ -251,5 +251,127 @@ fn raw_reports_an_audit_rejects_never_block() -> R {
             .iter()
             .any(|a| a.failure == RepairFailure::Defect)
     );
+    Ok(())
+}
+
+#[test]
+fn an_inherited_path_absent_from_the_entire_diff_gets_a_real_audit() -> R {
+    use crate::support::{judge_reviewed, member};
+    use swarm_core::council::CouncilScopeDisposition;
+    use swarm_core::scheduler::SchedulerAction;
+    let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+    land(&mut s, '3', &[1])?;
+    s.unresolved_defects[0].origin_run_id = swarm_core::ids::RunId::parse("predecessor")?;
+    s.council.as_mut().ok_or("round")?.scope_disposition =
+        Some(CouncilScopeDisposition::InitialFull);
+    judge_reviewed(&mut s, 0, vec![], &["src/b.rs"])?;
+    let actions = judge_reviewed(&mut s, 1, vec![], &["src/b.rs"])?;
+    assert!(
+        matches!(actions.as_slice(),[SchedulerAction::StartTraceAudit {finding_ids,..}] if finding_ids==&[1])
+    );
+    let mut s: RunSnapshot = serde_json::from_value(serde_json::to_value(s)?)?;
+    let round = s.council.as_ref().ok_or("round")?;
+    assert_eq!(round.status, CouncilStatus::Auditing);
+    assert_eq!(round.findings[0].file_path, "src/a.rs");
+    assert_eq!(round.submitted_judges.len(), 2);
+    assert!(
+        round
+            .judge_coverage
+            .values()
+            .all(|c| c.reviewed_files == ["src/b.rs"])
+    );
+    let round_id = round.id.clone();
+    let ruling =
+        |auditor: &str, verdict: AuditVerdict, note: Option<String>| -> R<SchedulerEvent> {
+            Ok(SchedulerEvent::CouncilAuditSubmitted {
+                round_id: round_id.clone(),
+                finding_id: 1,
+                auditor: member(auditor)?,
+                verdict,
+                note,
+            })
+        };
+    let fp = AuditVerdict::FalsePositive;
+    assert!(
+        adv(
+            &mut s,
+            ruling("judge-2-1", fp, Some("my own claim".into()))?
+        )
+        .is_err()
+    );
+    assert!(adv(&mut s, ruling("auditor", fp, None)?).is_err());
+    for verdict in [
+        AuditVerdict::OutOfScope,
+        AuditVerdict::Duplicate,
+        AuditVerdict::Confirmed,
+    ] {
+        let mut copy = s.clone();
+        adv(
+            &mut copy,
+            ruling("auditor", verdict, Some("not dismissed".into()))?,
+        )?;
+        assert_eq!(blockers(&copy), ["src/a.rs"]);
+    }
+    adv(
+        &mut s,
+        ruling(
+            "auditor",
+            fp,
+            Some("The replacement uses the original file with no unsupported write.".into()),
+        )?,
+    )?;
+    assert_eq!(s.delivery_status().state, DeliveryState::Ready);
+    assert_eq!(blockers(&s), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_judge_cannot_submit_location_text_or_escaping_paths_as_files() -> R {
+    let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+    land(&mut s, '3', &[1])?;
+    for invalid in [
+        "",
+        "src/a.rs:12",
+        "src/a.rs:12:3",
+        "src/a.rs#L7",
+        "./src/a.rs",
+        "../outside",
+        "/absolute",
+        "src/**",
+    ] {
+        let prior = s.council.clone();
+        assert!(
+            judge(&mut s, 0, vec![finding(FindingSeverity::P1, invalid)]).is_err(),
+            "{invalid}"
+        );
+        assert_eq!(s.council, prior);
+    }
+    judge(&mut s, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    Ok(())
+}
+
+#[test]
+fn only_matching_full_manifests_can_place_an_inherited_finding_into_audit() -> R {
+    use crate::support::judge_reviewed;
+    use swarm_core::council::CouncilScopeDisposition;
+    for scope in [
+        None,
+        Some(CouncilScopeDisposition::Scoped),
+        Some(CouncilScopeDisposition::InitialFull),
+    ] {
+        let mut s = fixing(FindingSeverity::P0, &["src/a.rs"])?;
+        land(&mut s, '3', &[1])?;
+        s.unresolved_defects[0].origin_run_id = swarm_core::ids::RunId::parse("predecessor")?;
+        s.council.as_mut().ok_or("round")?.scope_disposition = scope;
+        judge_reviewed(&mut s, 0, vec![], &["src/b.rs"])?;
+        let other = if scope == Some(CouncilScopeDisposition::InitialFull) {
+            "src/c.rs"
+        } else {
+            "src/b.rs"
+        };
+        judge_reviewed(&mut s, 1, vec![], &[other])?;
+        assert_eq!(blockers(&s), ["src/a.rs"]);
+        assert_eq!(s.delivery_status().state, DeliveryState::Blocked);
+    }
     Ok(())
 }
