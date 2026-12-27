@@ -151,10 +151,13 @@ pub fn select_trusted_approval<'a>(
         if key != &record.approval_ref {
             return Err(invalid("approval key mismatch"));
         }
-        if ordinary {
+        // A reference selects evidence. Omitting it (or choosing a weaker
+        // record) cannot lower the floor for this repository and workspace.
+        if ordinary
+            || record.workspace_id.is_none()
+            || record.workspace_id.as_deref() == query.workspace_id
+        {
             floor = floor.max(Some(record.design_floor));
-        }
-        if ordinary || record.workspace_id.as_deref() == query.workspace_id {
             required |= record.require_approval_ref;
         }
     }
@@ -341,8 +344,26 @@ mod tests {
             Rigour::effective_floor(Rigour::Fast, Some(Standard), floor),
             Formal
         );
+        let optional = ApprovalQuery {
+            workspace_id: Some("ws"),
+            ..q
+        };
+        assert_eq!(
+            select_trusted_approval(&approvals, &optional)?,
+            (None, Some(Formal))
+        );
+        let other = ApprovalQuery {
+            workspace_id: Some("other"),
+            ..optional
+        };
+        assert_eq!(select_trusted_approval(&approvals, &other)?, (None, None));
         let mut global = record.clone();
         global.workspace_id = None;
+        approvals.insert(key.clone(), global.clone());
+        assert_eq!(
+            select_trusted_approval(&approvals, &other)?,
+            (None, Some(Formal))
+        );
         global.require_approval_ref = true;
         approvals.insert(key.clone(), global.clone());
         assert!(select_trusted_approval(&approvals, &q).is_err());

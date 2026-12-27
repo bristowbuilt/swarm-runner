@@ -18,10 +18,10 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 19;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 20;
 
 /// Additive `run.db` upgrades, as (the version it leads to, its SQL), oldest first.
-const RUN_UPGRADES: [(usize, &str); 4] = [
+const RUN_UPGRADES: [(usize, &str); 5] = [
     (
         16,
         "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
@@ -42,6 +42,10 @@ const RUN_UPGRADES: [(usize, &str); 4] = [
         "ALTER TABLE run_meta ADD COLUMN spec_exceptions_json TEXT NOT NULL DEFAULT '[]';
          ALTER TABLE run_meta ADD COLUMN repair_attempts_json TEXT NOT NULL DEFAULT '[]';
          ALTER TABLE run_meta ADD COLUMN carried_findings_json TEXT NOT NULL DEFAULT '[]';",
+    ),
+    (
+        20,
+        "ALTER TABLE run_meta ADD COLUMN rigour_upgrade_pending INTEGER NOT NULL DEFAULT 0;",
     ),
 ];
 
@@ -136,6 +140,7 @@ CREATE TABLE run_meta (
     repo_id TEXT NOT NULL,
     rigour TEXT NOT NULL,
     minimum_rigour TEXT,
+    rigour_upgrade_pending INTEGER NOT NULL DEFAULT 0,
     approval_ref TEXT,
     formal_proof_json TEXT,
     delivery_scope_json TEXT,
@@ -400,6 +405,11 @@ fn upgrade_run(conn: &mut Connection, from: usize, version: usize) -> Result<(),
         if (to > from || (repair_preview && to == 17)) && !(repair_preview && to == 19) {
             changes.push_str(sql);
         }
+    }
+    // Mark only layouts which provably predate persisted rigour. A missing
+    // field in an already bound run must never make it eligible for recovery.
+    if from < 17 || repair_preview {
+        changes.push_str("UPDATE run_meta SET rigour_upgrade_pending=1;");
     }
     apply_step(conn, version, &changes)
 }

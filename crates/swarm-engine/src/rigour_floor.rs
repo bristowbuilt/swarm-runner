@@ -182,6 +182,12 @@ async fn resolve(
         ));
     }
     let minimum_rigour = Rigour::effective_floor(repo_floor, minimum, design);
+    if scope.is_some() && design.is_some_and(|d| req.requested < d) {
+        // Fail before claiming a new attempt, including inferred replacements.
+        return Err(conflict(
+            "requested rigour conflicts with the active design",
+        ));
+    }
     if req.requested < minimum_rigour {
         return Err(EngineError::Preflight(format!(
             "this repository requires rigour '{}' or higher (asked for '{}')",

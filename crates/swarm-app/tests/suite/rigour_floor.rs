@@ -2,6 +2,7 @@
 //! - Q03-R1: `admission_enforces_floor_and_preserves_replay_binding`
 //! - Q03-R2: `retry_recovery_and_replacement_never_lower_rigour`
 
+mod admission_edges;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -577,6 +578,7 @@ async fn q03_r1_formal_fail_closed_prerequisites() -> Res<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_enforces_floor_and_preserves_replay_binding() -> Res<()> {
+    admission_edges::optional_ref_does_not_erase_a_design_floor().await?;
     q03_r1_formal_engineer_and_replay().await?;
     q03_r1_standard_coach_and_owner_controls().await?;
     q03_r1_formal_fail_closed_prerequisites().await?;
@@ -619,23 +621,16 @@ async fn q03_r2_capacity_denial_and_lost_ack() -> Res<()> {
     lost.cfg(ENG, &p, &json!({}), 1)?;
     let req = lost.req(ENG, "lost", FM, None);
     let key = serde_json::from_value::<AdmitRunRequest>(req.clone())?.claim_key()?;
-    let reserved = {
-        let mut fut = Box::pin(lost.scoped(ENG, "admit_run_v1", req.clone()));
-        loop {
-            let k = key.clone();
-            tokio::select! {
-                res = &mut fut => break RunId::parse(res?["run_id"].as_str().ok_or("id")?)?,
-                rec = lost.svc.engine().hub().execution_read(move |r| r.by_key(&k)) => if let Some(r) = rec? { break r.binding.run_id; },
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while lost.svc.engine().hub().get_run(&reserved).await?.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok::<_, swarm_store::StoreError>(())
-    })
-    .await??;
+    admission_edges::drop_mcp_reply(&lost, &req).await?;
+    let hub = lost.svc.engine().hub();
+    let reserved = hub
+        .execution_read(move |r| r.by_key(&key))
+        .await?
+        .ok_or("missing committed admission after lost reply")?
+        .binding
+        .run_id;
+    assert!(hub.get_run(&reserved).await?.is_some());
+    assert_eq!(lost.runs().await?, 1);
     lost.restart().await?;
     let rep = lost.scoped(ENG, "admit_run_v1", req).await?;
     assert_eq!(
@@ -644,6 +639,7 @@ async fn q03_r2_capacity_denial_and_lost_ack() -> Res<()> {
     );
     lost.deny(ENG, lost.req(ENG, "lost", ST, None)).await?;
     lost.check_snap(&reserved, S, F, None).await?;
+    assert_eq!(lost.runs().await?, 1);
     lost.svc.shutdown().await;
     Ok(())
 }

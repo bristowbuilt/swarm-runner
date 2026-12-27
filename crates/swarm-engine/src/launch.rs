@@ -589,7 +589,7 @@ pub(crate) async fn resume(
         return Err(EngineError::NotFound(format!("run.db of '{}'", entry.id)));
     }
     let store = RunStore::open(&db).await?;
-    let snapshot = store
+    let mut snapshot = store
         .load_snapshot()
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{}'", entry.id)))?;
@@ -621,6 +621,18 @@ pub(crate) async fn resume(
     )
     .await?;
     let legacy = binding.is_some_and(|b| b.policy.get("rigour_binding").is_none());
+    let upgrade = binding.is_none()
+        && snapshot.minimum_rigour.is_none()
+        && store.pending_rigour_upgrade().await?;
+    if upgrade {
+        // Only backfill absent pre-upgrade metadata after resolving the
+        // original mode against the pinned base and today's trusted floors.
+        // Never adopt new approval or delivery authority on an existing run.
+        snapshot.minimum_rigour = Some(bound.minimum_rigour);
+        if snapshot.rigour == Rigour::Formal && snapshot.formal_proof.is_none() {
+            snapshot.formal_proof.clone_from(&bound.formal_proof);
+        }
+    }
     rigour_floor::check_snapshot(&snapshot, &bound, legacy)?;
     let repo_path = Path::new(&repo.path);
     let verify_override = snapshot
@@ -659,6 +671,9 @@ pub(crate) async fn resume(
         base_sha: entry.base_sha.clone(),
         opt_in_flags: BTreeSet::new(),
     };
+    if upgrade {
+        store.save_snapshot(&snapshot).await?;
+    }
     let parts = RunParts::new(shared, &entry.id, prepared, workspaces, store, snapshot).await?;
     Ok(Some(start_run(shared, id, parts, Msg::Recover)))
 }

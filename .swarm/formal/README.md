@@ -21,7 +21,10 @@ without assuming fairness or guaranteeing eventual progress.
   lost-ack replay, scoped recovery or terminal replacement can follow.
   The prior reservation cannot decrease. Replay considers the original and
   four single-field changes. Only replacement may change claim ID (1 to 2).
-  All five success phases stutter.
+  For a paused ordinary run with a missing minimum, the model distinguishes
+  a marked legacy row from a damaged modern row. Only the marked row can
+  restore its commitment. Both cases preserve the pause. The Rust tests
+  also cover policy tightening during recovery.
 * **ApprovedRequirements (Q02)** admits one v1 design with one ticket per
   issue, a → {R1, R2} and b → {R3}. Approval review considers v1 and v2.
   Brief, plan, builder, resume and fix reviews each consider five candidates
@@ -59,7 +62,7 @@ for name in ApprovedRequirements DeliveryReceipt RigourFloor; do
   tlc -workers auto -metadir "$tmp/$name" -config "$name.cfg" "$name.tla"
 done
 tlc -workers auto -metadir "$tmp/dump" -dump "$tmp/states" -config RigourFloor.cfg RigourFloor.tla
-for phase in Launched Replayed Retried Recovered Replaced; do
+for phase in Launched Replayed Retried Recovered Replaced Restored Held; do
   grep -m1 "phase = \"$phase\"" "$tmp"/states*
 done
 trace() {
@@ -87,7 +90,8 @@ done
 while read -r name invariant faults; do
   for fault in $faults; do trace "$name" "$invariant" "$fault"; done
 done <<'FAULTS'
-RigourFloor FloorRespected AdmitStandard
+RigourFloor FloorRespected AdmitStandard OmitDesign
+RigourFloor SafeRestart AssumeLegacy WakePaused
 RigourFloor BindingStable ReplayChanged
 RigourFloor NoDowngrade RetryLower RecoverWeaker ReplaceStandard
 ApprovedRequirements ApprovalImmutable RewriteApproval
@@ -120,7 +124,7 @@ to TRI-339.
 
 ## Verification evidence
 
-Local run on 2026-12-25 with TLC2 Version 2.19 of 08 August 2024
+Local run on 2026-12-26 with TLC2 Version 2.19 of 08 August 2024
 (rev: 5a47802), auto workers, default deadlock checking. All three
 discovered pairs exited successfully with zero invariant violations,
 zero deadlocks and empty queues. Elapsed values use the whole-second
@@ -130,14 +134,14 @@ TLC `Finished in` output.
 | --- | ---: | ---: | ---: | --- |
 | ApprovedRequirements.tla + ApprovedRequirements.cfg | 73 | 51 | 00s | Fixed with approval, brief, plan and handoff equal to admission |
 | DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | 00s | landed at h1/t1, h2/t2 and h2/t1 |
-| RigourFloor.tla + RigourFloor.cfg | 1002 | 652 | 00s | Launched, Replayed, Retried, Recovered and Replaced in the state dump |
+| RigourFloor.tla + RigourFloor.cfg | 1182 | 772 | 00s | Launched, Replayed, Retried, Recovered, Replaced, Restored and Held in the state dump |
 
-All four success probes above failed as intended. All **27 fault runs**
+All four success probes above failed as intended. All **30 fault runs**
 exited nonzero with the invariant named in the `FAULTS` table and a trace
 from TLC. RecoverWeaker first violated NoDowngrade.
 RewriteApproval failed at PreparingBrief, the three plan faults at Accepted and
 the handoff faults at Resumed and Fixed respectively. All 16 receipt faults
-failed at authorized, before landing. All 31 counterexamples included
+failed at authorized, before landing. All 34 counterexamples included
 `State 2:`. There were zero unexpected passes and zero deadlocks.
 
 ### Repeatable documentation checks
@@ -184,9 +188,9 @@ the repository limits and fixture checks.
 ...     script = doc.split("```sh\n", 1)[1].split("```", 1)[0]
 ...     output = subprocess.check_output(["sh"], input=script, text=True)
 ...     assert output.count("No error has been found") == 4
-...     for generated, count in ((73, 51), (210, 159), (1002, 652)):
+...     for generated, count in ((73, 51), (210, 159), (1182, 772)):
 ...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
-...     assert output.count("State 2:") == 31
+...     assert output.count("State 2:") == 34
 >>> test_tlc_evidence()
 >>> def test_repository_checks():
 ...     import json

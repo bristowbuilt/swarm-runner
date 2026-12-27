@@ -1,6 +1,6 @@
 //! Parked missing-inventory restart cleanup, fail-closed boundaries, and
 //! restored-inventory recovery with lease fence rotation.
-
+mod ordinary;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
