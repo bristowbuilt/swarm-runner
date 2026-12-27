@@ -51,6 +51,7 @@ pub struct LaunchSpec {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Replacement {
+    pub repair_attempts: Vec<swarm_core::council::RepairAttempt>,
     pub completed_council_fix_rounds: u32,
     pub unresolved_defects: Vec<swarm_core::council::UnresolvedDefectRef>,
     pub prev_council_head: Option<CommitSha>,
@@ -59,6 +60,7 @@ pub(crate) struct Replacement {
 impl Replacement {
     fn seed(self, snapshot: &mut RunSnapshot) {
         snapshot.completed_council_fix_rounds = self.completed_council_fix_rounds;
+        snapshot.repair_attempts = self.repair_attempts;
         snapshot.unresolved_defects = self.unresolved_defects;
         snapshot.prev_council_head = self.prev_council_head;
     }

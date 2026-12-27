@@ -250,8 +250,24 @@ fn record_defects(round: &CouncilRound, run_id: &RunId, defects: &mut Vec<Unreso
         verdicts.peek().is_none()
             || verdicts.any(|v| v.is_none_or(|v| v == AuditVerdict::Confirmed))
     });
-    if round.status == CouncilStatus::Passed && round.confirmed_blocking().next().is_none() {
-        defects.retain(|d| d.code_tree_oid.as_ref() == Some(&round.code_tree_oid));
+    if round.status == CouncilStatus::Passed
+        && !round.is_reduced()
+        && !round.degraded_single_family
+        && round.confirmed_blocking().next().is_none()
+    {
+        defects.retain(|d| {
+            // A clean replacement cannot close an earlier run's defect just by
+            // reporting an unrelated change. Demand an independent look at its file.
+            d.code_tree_oid.as_ref() == Some(&round.code_tree_oid)
+                || (d.origin_run_id != *run_id
+                    && (round.scope_disposition == Some(CouncilScopeDisposition::Scoped)
+                        || round.expected_judges.iter().any(|(id, _)| {
+                            !round
+                                .judge_coverage
+                                .get(id)
+                                .is_some_and(|c| c.reviewed_files.contains(&d.file_path))
+                        })))
+        });
     }
 }
 

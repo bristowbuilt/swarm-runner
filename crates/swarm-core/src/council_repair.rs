@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::council::{CouncilFinding, CouncilRound, CouncilStatus};
 use crate::error::CoreError;
-use crate::ids::CommitSha;
+use crate::ids::{CommitSha, RunId};
 use crate::ports::tail;
 use crate::scheduler_types::RunSnapshot;
 
@@ -38,8 +38,12 @@ pub enum RepairFailure {
 /// One rejected repair, saved before its worktree is removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairAttempt {
+    /// Historical evidence from this predecessor is never executable in a new
+    /// run, even if both have a generation called council-1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<RunId>,
     pub round_id: String,
-    /// 1-based over the whole run.
+    /// 1-based in the original run.
     pub attempt: u32,
     /// Fix rounds already used when it was rejected.
     pub fix_round: u32,
@@ -173,10 +177,17 @@ pub(crate) fn handle_repair_rejected(
         && round_failures(snapshot, round_id)
             .any(|a| a.finding_ids == finding_ids && failure_signature(&a.reason) == signature);
     let attempt = RepairAttempt {
+        predecessor: None,
         round_id: round_id.to_owned(),
-        attempt: u32::try_from(snapshot.repair_attempts.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(1),
+        attempt: u32::try_from(
+            snapshot
+                .repair_attempts
+                .iter()
+                .filter(|a| a.predecessor.is_none())
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+        .saturating_add(1),
         fix_round: round.fix_round,
         finding_ids,
         file_paths,
@@ -198,10 +209,11 @@ fn round_failures<'a>(
     snapshot: &'a RunSnapshot,
     round_id: &'a str,
 ) -> impl DoubleEndedIterator<Item = &'a RepairAttempt> {
-    snapshot
-        .repair_attempts
-        .iter()
-        .filter(move |a| a.round_id == round_id && a.failure != RepairFailure::Infrastructure)
+    snapshot.repair_attempts.iter().filter(move |a| {
+        a.predecessor.is_none()
+            && a.round_id == round_id
+            && a.failure != RepairFailure::Infrastructure
+    })
 }
 
 /// Whether the current repair pass of the active round already saved why it failed.
@@ -215,7 +227,7 @@ impl RunSnapshot {
     /// The finished repair of `round_id` that infrastructure stopped from landing, unless a
     /// later repair was judged: its commit can be used as is.
     pub fn interrupted_repair(&self, round_id: &str) -> Option<&RepairAttempt> {
-        let finished = |a: &&RepairAttempt| !a.finding_ids.is_empty();
+        let finished = |a: &&RepairAttempt| a.predecessor.is_none() && !a.finding_ids.is_empty();
         self.repair_attempts
             .iter()
             .rev()
@@ -252,7 +264,8 @@ impl RunSnapshot {
         finding_ids: &[u64],
     ) -> Option<&RepairAttempt> {
         self.repair_attempts.iter().rev().find(|a| {
-            a.round_id == round_id
+            a.predecessor.is_none()
+                && a.round_id == round_id
                 && a.failure != RepairFailure::Infrastructure
                 && a.finding_ids.iter().any(|id| finding_ids.contains(id))
         })
@@ -278,7 +291,7 @@ pub(crate) fn repair_attempts_note(snapshot: &RunSnapshot, round_id: &str) -> St
     for a in snapshot
         .repair_attempts
         .iter()
-        .filter(|a| a.round_id == round_id)
+        .filter(|a| a.predecessor.is_none() && a.round_id == round_id)
     {
         let kind = match a.failure {
             RepairFailure::Infrastructure => "infrastructure",

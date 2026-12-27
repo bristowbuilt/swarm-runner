@@ -262,11 +262,11 @@ impl<'a> Fixer<'a> {
         let saved = |sha: &CommitSha| {
             sha == known
                 || *sha == self.round.head_sha
-                || ctx
-                    .snap()
-                    .repair_attempts
-                    .iter()
-                    .any(|a| a.head.as_ref() == Some(sha) && a.recovery_ref.is_some())
+                || ctx.snap().repair_attempts.iter().any(|a| {
+                    a.predecessor.is_none()
+                        && a.head.as_ref() == Some(sha)
+                        && a.recovery_ref.is_some()
+                })
         };
         if saved(&head) {
             return Ok(None);

@@ -116,6 +116,51 @@ fn new_judges_on_unchanged_code_clear_a_defect_only_through_a_second_audit() -> 
 }
 
 #[test]
+fn an_inherited_blocker_requires_review_of_its_file_in_the_replacement() -> R {
+    use swarm_core::council::{CouncilScopeDisposition, ReviewCoverage};
+    for (file, scoped, expected) in [
+        ("src/a.rs", false, DeliveryState::Ready),
+        ("src/b.rs", false, DeliveryState::Blocked),
+        ("src/a.rs", true, DeliveryState::Blocked),
+    ] {
+        let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+        land(&mut s, '3', &[1])?;
+        s.unresolved_defects[0].origin_run_id = swarm_core::ids::RunId::parse("predecessor")?;
+        let r = s.council.as_mut().ok_or("missing round")?;
+        r.scope_disposition = Some(if scoped {
+            CouncilScopeDisposition::Scoped
+        } else {
+            CouncilScopeDisposition::InitialFull
+        });
+        let round_id = r.id.clone();
+        for (judge, judge_family) in r.expected_judges.clone() {
+            let manifest = vec![file.to_owned()];
+            let coverage = Some(ReviewCoverage::from_submission(
+                manifest.clone(),
+                vec![],
+                &manifest,
+            ));
+            adv(
+                &mut s,
+                SchedulerEvent::CouncilJudgeSubmitted {
+                    round_id: round_id.clone(),
+                    judge,
+                    judge_family,
+                    findings: vec![],
+                    coverage,
+                },
+            )?;
+        }
+        assert_eq!(
+            s.delivery_status().state,
+            expected,
+            "{file} scoped={scoped}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_dropped_judges_confirmed_finding_keeps_blocking() -> R {
     let mut snap = fixing(FindingSeverity::P1, &["src/a.rs", "src/b.rs"])?;
     // Only one of the two was repaired; the reviewed tree still has the other.

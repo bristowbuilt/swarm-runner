@@ -327,6 +327,7 @@ export interface RunSnapshot {
 
 /** A council repair that did not land; `recovery_ref` is the local git ref keeping its commit. */
 export interface RepairAttempt {
+  predecessor?: string;
   round_id: string;
   attempt: number;
   fix_round: number;

@@ -297,9 +297,17 @@ impl EngineManager {
             .rigour_binding_or_legacy()?
             .check_successor(&previous, entry.rigour, snapshot.rigour)
             .map_err(|_err| invalid())?;
+        // Older cancelled checkpoints may only carry the most recent confirmed
+        // findings on the council. Preserve their distinct origin identities.
+        let unresolved_defects = snapshot.delivery_status().blockers;
+        let mut repair_attempts = snapshot.repair_attempts;
+        for a in &mut repair_attempts {
+            a.predecessor.get_or_insert_with(|| snapshot.run_id.clone());
+        }
         Ok(Some(launch::Replacement {
+            repair_attempts,
             completed_council_fix_rounds: snapshot.completed_council_fix_rounds,
-            unresolved_defects: snapshot.unresolved_defects,
+            unresolved_defects,
             prev_council_head: snapshot.prev_council_head,
         }))
     }

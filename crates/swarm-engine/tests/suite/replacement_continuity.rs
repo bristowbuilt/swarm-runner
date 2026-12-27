@@ -208,6 +208,17 @@ async fn replacement(explicit: bool) -> Res<()> {
     assert_eq!(seed.completed_council_fix_rounds, 2);
     assert_eq!(seed.unresolved_defects, prior.unresolved_defects);
     assert_eq!(seed.prev_council_head, prior.prev_council_head);
+    assert_eq!(prior.repair_attempts.len(), 1, "the first attempt bounced");
+    let mut history = prior.repair_attempts.clone();
+    for entry in &mut history {
+        entry.predecessor = Some(prior.run_id.clone());
+        assert!(
+            seed.last_repair_failure(&entry.round_id, &entry.finding_ids)
+                .is_none()
+        );
+        assert!(seed.interrupted_repair(&entry.round_id).is_none());
+    }
+    assert_eq!(seed.repair_attempts, history);
     assert_eq!(
         e.wait_for_run(&next, WAIT).await?,
         RunState::Completed,
@@ -234,6 +245,8 @@ async fn replacement(explicit: bool) -> Res<()> {
     assert_eq!(restored.completed_council_fix_rounds, 3);
     assert_eq!(restored.unresolved_defects, done.unresolved_defects);
     assert_eq!(restored.prev_council_head, done.prev_council_head);
+    assert!(restored.repair_attempts.starts_with(&history));
+    assert_eq!(restored.repair_attempts, done.repair_attempts);
     reopened.shutdown().await;
     Ok(())
 }

@@ -93,7 +93,11 @@ async fn review_scope(ctx: &RunCtx, round_id: &str) -> Result<Option<ReviewScope
     let scope_lock = ctx.member_lock(&MemberName::parse("council-scope")?);
     let _guard = scope_lock.lock().await;
     let snap = ctx.snap();
-    let require_full = snap.delivery_scope.is_some();
+    let require_full = snap.delivery_scope.is_some()
+        || snap
+            .unresolved_defects
+            .iter()
+            .any(|d| d.origin_run_id != snap.run_id);
     let Some(mut round) = snap.council.filter(|r| r.id == round_id) else {
         return Ok(None);
     };

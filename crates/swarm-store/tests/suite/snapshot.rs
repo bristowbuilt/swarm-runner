@@ -590,6 +590,7 @@ async fn approvals_and_rejected_repairs_survive_a_v16_upgrade_and_reopen() -> Te
         })
         .into();
     snap.repair_attempts = vec![RepairAttempt {
+        predecessor: None,
         round_id: round.id.clone(),
         attempt: 1,
         fix_round: 0,

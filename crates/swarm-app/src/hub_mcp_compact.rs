@@ -85,6 +85,7 @@ pub(crate) fn compact_snapshot(resp: &RunSnapshotResponse) -> Value {
 fn compact_repair(a: &RepairAttempt) -> Value {
     json!({
         "attempt": a.attempt,
+        "predecessor": a.predecessor,
         "round_id": a.round_id,
         "finding_ids": a.finding_ids,
         "failure": a.failure,
