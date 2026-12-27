@@ -375,3 +375,43 @@ fn only_matching_full_manifests_can_place_an_inherited_finding_into_audit() -> R
     }
     Ok(())
 }
+
+#[test]
+fn bracketed_judge_paths_need_exact_manifest_membership() -> R {
+    use crate::support::judge_reviewed;
+    for path in [
+        "app/[id].tsx",
+        "app/[...slug]/index.ts",
+        "app/[[...slug]].tsx",
+    ] {
+        let mut s = fixing(FindingSeverity::P1, &["src/a.rs"])?;
+        land(&mut s, '3', &[1])?;
+        let report = || vec![finding(FindingSeverity::P1, path)];
+        let prior = s.council.clone();
+        assert!(judge(&mut s, 0, report()).is_err());
+        assert!(judge_reviewed(&mut s, 0, report(), &["app/i.tsx", "app/d.tsx"]).is_err());
+        for pattern in [
+            "app/[a-z].tsx",
+            "app/*.tsx",
+            "app/?.tsx",
+            "app/[id].tsx:12",
+            "app/[id].tsx#L9",
+        ] {
+            assert!(
+                judge_reviewed(
+                    &mut s,
+                    0,
+                    vec![finding(FindingSeverity::P1, pattern)],
+                    &[path]
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(s.council, prior);
+        judge_reviewed(&mut s, 0, report(), &[path])?;
+        let round = s.council.as_ref().ok_or("round")?;
+        assert_eq!(round.findings[0].file_path, path);
+        assert_eq!(round.findings[0].severity, FindingSeverity::P1);
+    }
+    Ok(())
+}

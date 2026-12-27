@@ -487,3 +487,29 @@ fn canonical_reply_contract_is_unique() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn bracketed_literal_findings_parse_but_suffixes_and_globs_do_not() -> R {
+    use crate::review_batches::ReviewReply as _;
+    let reply = |file: &str| {
+        json!({
+            "findings":[{"severity":"P1","file_path":file,"summary":"missing item"}],
+            "reviewed_files":["app/[id].tsx"]
+        })
+    };
+    for path in ["src/a.rs:12", "app/[id].tsx#L1", "src/*.rs", "src/?.rs"] {
+        assert!(parse_reply::<JudgeReply>(Some(&reply(path)), "").is_err());
+    }
+    let value = reply("app/[id].tsx");
+    let from_tool = parse_reply::<JudgeReply>(Some(&value), "")?;
+    let from_text = parse_reply::<JudgeReply>(None, &value.to_string())?;
+    assert_eq!(from_tool.findings, from_text.findings);
+    assert_eq!(from_tool.findings[0].file_path, "app/[id].tsx");
+    assert!(
+        from_tool
+            .check_manifest(&["app/d.tsx".into()], &[])
+            .is_err()
+    );
+    from_tool.check_manifest(&["app/[id].tsx".into()], &[])?;
+    Ok(())
+}

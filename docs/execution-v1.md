@@ -206,7 +206,9 @@ The approved record applies throughout the run.
   `<ID>: <invariant>`. Later changes, including owner edits, that break this are refused.
 * **Evidence.** The scenario for each ID in `formal.binding` must map to that test symbol.
 * **Files.** A ticket or council fix does not land if the run's whole change from `base` would
-  include a file outside `scope`.
+  include a file outside `scope`. Brackets in a file name such as `app/[id].tsx` are literal.
+  A judge can cite a bracketed file only if the diff manifest names that exact path.
+  Put line numbers in the summary. Wildcards and line suffixes are invalid.
 * **Prompts.** Every turn receives the approved record from the run's own store, after any
   shortened text. Authors and builders get their ticket's part and what its dependencies must
   provide. Blind judges get the obligations without IDs, issues or owners.

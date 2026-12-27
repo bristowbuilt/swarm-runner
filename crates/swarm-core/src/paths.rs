@@ -5,7 +5,10 @@ use crate::error::CoreError;
 
 pub(crate) fn is_concrete_path(path: &str) -> bool {
     normalize_repo_path(path).as_deref() == Some(path)
-        && !path.chars().any(|c| "*?[]\\".contains(c) || c.is_control())
+        // Brackets are literal in the ownership matcher and approved file sets.
+        && !path.chars().any(|c| "*?:\\".contains(c) || c.is_control())
+        && !path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+        && !path.split("#L").skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Normalizes a repo-relative path (`/` separators, collapsing `.` and `//`),

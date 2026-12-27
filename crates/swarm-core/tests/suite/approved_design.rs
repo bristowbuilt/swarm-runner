@@ -562,3 +562,16 @@ fn changed_files_match_whole_approved_paths() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn bracketed_design_paths_never_expand_to_siblings() -> R {
+    let literal = "app/[id].tsx";
+    let edit = |v: Value| serde_json::from_str(&v.to_string().replace("src/a.rs", literal));
+    let d = bind(edit(source())?, edit(design())?)?;
+    assert_eq!(d.check_changed_paths(&[literal.into()]), Ok(()));
+    for other in ["app/d.tsx", "app/i.tsx", "app/[slug].tsx"] {
+        assert!(d.check_changed_paths(&[other.into()]).is_err());
+        assert!(!swarm_core::paths::matches_owned_path(other, literal));
+    }
+    Ok(())
+}

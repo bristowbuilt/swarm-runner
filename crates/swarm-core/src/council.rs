@@ -52,14 +52,28 @@ impl JudgeFindingInput {
     /// remain readable, including ones with a line number in the path.
     pub fn validate_path(&self) -> Result<(), CoreError> {
         let path = self.file_path.as_str();
-        if !crate::paths::is_concrete_path(path)
-            || path.contains(':')
-            || path
-                .rsplit_once("#L")
-                .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
-        {
+        if !crate::paths::is_concrete_path(path) {
             return Err(CoreError::InvalidConfig(
                 "file_path must be a single normalized repository path. Put line numbers in the summary.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only the trusted diff manifest can distinguish a literal bracketed
+    /// filename from a character-class pattern. Never use a judge's claims.
+    pub fn validate_in_manifest(
+        &self,
+        files: &[String],
+        generated: &[String],
+    ) -> Result<(), CoreError> {
+        self.validate_path()?;
+        if self.file_path.contains(['[', ']'])
+            && !files.contains(&self.file_path)
+            && !generated.contains(&self.file_path)
+        {
+            return Err(CoreError::InvalidConfig(
+                "Use the exact bracketed file_path from the review manifest.".into(),
             ));
         }
         Ok(())
@@ -379,8 +393,11 @@ impl CouncilRound {
                 attempted: format!("{judge_family:?}"),
             });
         }
+        let (files, generated) = coverage.as_ref().map_or((&[][..], &[][..]), |c| {
+            (c.files_to_review.as_slice(), c.generated_files.as_slice())
+        });
         for finding in &findings {
-            finding.validate_path()?;
+            finding.validate_in_manifest(files, generated)?;
         }
         if !self.submitted_judges.insert(judge.clone()) {
             return Err(CoreError::invalid_transition(
