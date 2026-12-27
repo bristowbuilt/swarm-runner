@@ -15,6 +15,19 @@ fn changed() -> EngineError {
     EngineError::Conflict("approved revision or evidence changed".into())
 }
 
+/// A read of an unlanded receipt and every owner delivery action require
+/// the same live grant. History remains readable after a completed landing.
+pub(crate) async fn check_current_scope(
+    home: &Path,
+    path: &Path,
+    binding: &swarm_store::execution::Binding,
+) -> Result<(), EngineError> {
+    let context = crate::actions::resources::context(binding)?;
+    let policy = serde_json::from_value(binding.policy["policy"].clone())?;
+    crate::rigour_floor::revalidate_binding(home, path, binding, &context, &policy, None).await?;
+    Ok(())
+}
+
 impl EngineManager {
     /// Only owner actions consume this method. Reading evidence never grants
     /// publication permission. Unscoped historical runs keep their old rules.
@@ -43,18 +56,7 @@ impl EngineManager {
             .ok_or_else(changed)?;
         let path = Path::new(&repo.path);
         if let Some(record) = &record {
-            let binding = &record.binding;
-            let context = crate::actions::resources::context(binding)?;
-            let policy = serde_json::from_value(binding.policy["policy"].clone())?;
-            crate::rigour_floor::revalidate_binding(
-                &self.options().hub_home,
-                path,
-                binding,
-                &context,
-                &policy,
-                None,
-            )
-            .await?;
+            check_current_scope(&self.options().hub_home, path, &record.binding).await?;
         } else {
             let bound = crate::rigour_floor::resolve_ordinary_floor(
                 crate::rigour_floor::OrdinaryFloorRequest {

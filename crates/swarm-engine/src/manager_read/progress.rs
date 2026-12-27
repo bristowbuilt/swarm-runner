@@ -46,7 +46,7 @@ impl EngineManager {
             return empty(self.hub(), run).await;
         }
         match self.run_store(run).await {
-            Ok(store) => reconcile(self.hub(), &store, record).await,
+            Ok(store) => reconcile(&self.options().hub_home, self.hub(), &store, record).await,
             Err(EngineError::NotFound(_))
                 if self.hub().get_run(run).await?.is_none()
                     && record.state.projection.is_null() =>
@@ -99,12 +99,13 @@ impl EngineManager {
 }
 
 pub(crate) async fn publish(
+    home: &Path,
     hub: &HubStore,
     store: &RunStore,
     run: &RunId,
 ) -> Result<(), EngineError> {
     if let Some(record) = lookup(hub, run).await? {
-        reconcile(hub, store, record).await?;
+        reconcile(home, hub, store, record).await?;
     }
     Ok(())
 }
@@ -126,7 +127,13 @@ async fn empty(hub: &HubStore, run: &RunId) -> Result<ExecutionSnapshotReply, En
     })
 }
 
-async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineError> {
+async fn landed(
+    home: &Path,
+    hub: &HubStore,
+    s: &RunSnapshot,
+    c: &C,
+    record: &ExecutionRecord,
+) -> Result<bool, EngineError> {
     let Some(entry) = hub.get_run(&s.run_id).await? else {
         return Ok(false);
     };
@@ -138,6 +145,23 @@ async fn landed(hub: &HubStore, s: &RunSnapshot, c: &C) -> Result<bool, EngineEr
         && s.state == swarm_core::scheduler::RunState::Completed
     {
         crate::approved_result::verify_repository(hub, s, &entry).await?;
+        if entry.applied_at_utc.is_none() {
+            let repo = hub.get_repo(&s.repo_id).await?.ok_or_else(conflict)?;
+            let path = Path::new(&repo.path);
+            // This terminal-only check must not enlarge every scheduler future.
+            Box::pin(crate::approved_result::check_current_scope(
+                home,
+                path,
+                &record.binding,
+            ))
+            .await?;
+            if swarm_git::tree::rev_parse(path, &format!("refs/heads/{}", entry.base_branch))
+                .await?
+                != entry.base_sha
+            {
+                return Err(conflict());
+            }
+        }
     }
     if entry.applied_at_utc.is_none() {
         return Ok(false);
@@ -269,6 +293,7 @@ fn validate_formal_evidence(s: &RunSnapshot) -> Result<(), EngineError> {
 }
 
 async fn reconcile(
+    home: &Path,
     hub: &HubStore,
     store: &RunStore,
     mut record: ExecutionRecord,
@@ -315,7 +340,7 @@ async fn reconcile(
         let mut view = empty(hub, &run).await?;
         view.state = serde_json::from_value(to_value(s.state)?)?;
         view.decisions = pending(&s, &record);
-        let landed = landed(hub, &s, &c).await?;
+        let landed = landed(home, hub, &s, &c, &record).await?;
         view.receipt = if legacy {
             // A resumed legacy snapshot may have an explicit Standard floor.
             s.minimum_rigour = None;

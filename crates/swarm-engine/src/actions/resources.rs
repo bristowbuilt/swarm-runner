@@ -161,6 +161,15 @@ pub(crate) fn context(binding: &Binding) -> Result<C, EngineError> {
     Ok(serde_json::from_value(value.clone())?)
 }
 
+pub(crate) fn check_grant(bytes: &[u8], binding: &Binding) -> Result<(), EngineError> {
+    let repo = context(binding)?.repo_id;
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    if raw["repos"][repo.as_str()] != binding.policy["prerequisites"] {
+        return Err(held("approved resources changed"));
+    }
+    Ok(())
+}
+
 async fn guard(
     hub: &HubStore,
     home: &Path,
@@ -180,10 +189,8 @@ async fn guard(
     let bytes = std::fs::read(home.join("resources.json"))?;
     let mut inventory: Inventory = serde_json::from_slice(&bytes)?;
     if binding.policy["resource"] == "scope" {
-        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if raw["repos"][c.repo_id.as_str()] != binding.policy["prerequisites"]
-            || swarm_git::tree::rev_parse_head(&root).await? != c.base_sha
-        {
+        check_grant(&bytes, binding)?;
+        if swarm_git::tree::rev_parse_head(&root).await? != c.base_sha {
             return Err(held("approved resources or head changed"));
         }
     }

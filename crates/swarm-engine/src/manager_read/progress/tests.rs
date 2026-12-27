@@ -150,7 +150,7 @@ async fn pending_resolution_and_verification() -> Result {
             "now",
         )
         .await?;
-    publish(m.hub(), &store, &r.run_id).await?;
+    publish(&m.options().hub_home, m.hub(), &store, &r.run_id).await?;
     let snap = m.execution_snapshot_v1(&r).await?;
     assert_eq!(snap.leases, ["build"]);
     assert_eq!(

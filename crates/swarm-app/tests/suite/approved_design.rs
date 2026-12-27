@@ -439,7 +439,24 @@ async fn handoffs_and_council_fixes_preserve_approved_assignments() -> Res<()> {
         entry["design"]["stop"] = json!(["Never."]);
     }))?;
     assert!(e.svc.engine().reviewed_result(&id).await.is_err());
+    let mut query = e.context(ISSUE_A);
+    query["run_id"] = json!(id);
+    let changed_design = e.call("execution_snapshot_v1", query.clone()).await?;
+    let mut changed_owner = e.with_design(&e.entry())?;
+    let repo = e.source()["repo"].as_str().ok_or("repo")?.to_owned();
+    changed_owner["repos"][&repo]["recovery"]["owned_paths"] = json!(["src/a.txt"]);
+    e.save_inventory(&changed_owner)?;
+    let refused = e.svc.engine().reviewed_result(&id).await.is_err();
+    let changed_ownership = e.call("execution_snapshot_v1", query.clone()).await?;
+    assert!(refused, "delivery after a reduction in approved ownership");
+    for view in [changed_design, changed_ownership] {
+        assert_ne!(view["receipt"]["approved"], true, "stale ready claim");
+    }
     e.provision(&e.entry())?;
+    assert_eq!(
+        e.call("execution_snapshot_v1", query).await?["receipt"]["approved"],
+        true
+    );
     assert_eq!(
         e.svc.engine().reviewed_result(&id).await?,
         done.run_root_head

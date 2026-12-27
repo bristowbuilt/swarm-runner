@@ -69,8 +69,23 @@ struct Settings {
 }
 
 pub(crate) fn resources(home: &Path) -> Result<Resources, EngineError> {
+    resources_for(home, None)
+}
+
+fn resources_for(home: &Path, binding: Option<&Binding>) -> Result<Resources, EngineError> {
     match std::fs::read(home.join("resources.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let inventory = serde_json::from_slice(&bytes)?;
+            if let Some(binding) = binding
+                && binding.policy["resource"] == "scope"
+                && binding.policy.get("approved_design").is_some()
+            {
+                // The grant includes the owner, file scope, prerequisites and
+                // recovery limits. Compare the same bytes used for approvals.
+                crate::actions::resources::check_grant(&bytes, binding)?;
+            }
+            Ok(inventory)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Resources::default()),
         Err(e) => Err(e.into()),
     }
@@ -241,7 +256,7 @@ async fn scoped_current(
     req: ScopedFloorRequest<'_>,
     binding: Option<&Binding>,
 ) -> Result<BoundRigourMetadata, EngineError> {
-    let data = resources(req.hub_home)?;
+    let data = resources_for(req.hub_home, binding)?;
     let policy = data
         .repos
         .get(req.context.repo_id.as_str())

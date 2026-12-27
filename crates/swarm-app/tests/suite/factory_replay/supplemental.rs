@@ -144,7 +144,7 @@ async fn run(job: Job, expected: &str) -> Res<()> {
     }
     engine.apply_run(&run).await?;
     assert_eq!(lane.tip()?, head);
-    let landed = rpc(&lane, "execution_snapshot_v1", context).await?;
+    let landed = rpc(&lane, "execution_snapshot_v1", context.clone()).await?;
     assert_eq!(landed["receipt"]["landed"], true);
     assert_eq!(landed["receipt"]["quality"], r["quality"]);
     assert_eq!(
@@ -153,6 +153,16 @@ async fn run(job: Job, expected: &str) -> Res<()> {
             .ok_or("issues")?
             .len(),
         job.ids().len()
+    );
+    // Revocation prevents *new* delivery. It cannot unland an exact commit
+    // already on the branch or erase that receipt from read-only history.
+    let file = lane.hub.join("resources.json");
+    let mut inventory: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    inventory["approvals"]["approved-1"]["active"] = json!(false);
+    std::fs::write(file, inventory.to_string())?;
+    assert_eq!(
+        rpc(&lane, "execution_snapshot_v1", context).await?["receipt"],
+        landed["receipt"]
     );
     lane.close().await;
     Ok(())
