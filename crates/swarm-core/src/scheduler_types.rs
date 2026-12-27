@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::approved_design::ApprovedDesign;
 use crate::baseline::{BaselineFailure, BaselineState};
 use crate::config::ResolvedRunModels;
 use crate::controls::{ModelReassignment, ReducedCouncilRecord};
@@ -182,6 +183,10 @@ pub struct RunSnapshot {
     /// Structured planning brief submitted by `@coordinator` prior to ticket decomposition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_brief: Option<RunSpecBrief>,
+    /// Owner-approved design this run is bound to. Set once at launch; `WorkflowScheduler`
+    /// refuses any event that would leave the brief or tickets different from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_design: Option<Box<ApprovedDesign>>,
     /// Run-root head reviewed by the immediately preceding blind council round before a
     /// council fix landed (`None` on `council-1` or after `TicketsAppended`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +275,7 @@ impl RunSnapshot {
             peak_member_turns: 0,
             unreported_cost_turns: 0,
             spec_brief: None,
+            approved_design: None,
             prev_council_head: None,
             prev_council_findings: Vec::new(),
             unresolved_defects: Vec::new(),

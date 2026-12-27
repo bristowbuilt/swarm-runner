@@ -1,6 +1,7 @@
 //! Integration tests for `swarm-store`.
 
 mod admission;
+mod approved_design;
 mod common;
 mod concurrency;
 mod corrupt;

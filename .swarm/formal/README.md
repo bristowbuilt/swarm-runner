@@ -107,12 +107,13 @@ TLC
 
 ## Provisional `formal.binding` map
 
-The Q03, Q02 and Q05 Rust behavior tests are **future targets, not yet implemented**.
-Existing companion tests exercise related behavior and do not establish
-the full model guarantees. Q03 belongs to TRI-336, Q02 to TRI-335 and Q05
-to TRI-339.
+The Q03 and Q02 Rust behavior tests are implemented in
+`crates/swarm-app/tests/suite/rigour_floor.rs` and `approved_design.rs` beside it.
+The Q05 tests are **future targets, not yet implemented**. Companion tests
+exercise related behavior and do not establish the full model guarantees.
+Q03 belongs to TRI-336, Q02 to TRI-335 and Q05 to TRI-339.
 
-| ID | Group | Future Rust target | Existing companion test |
+| ID | Group | Rust target | Companion test |
 | --- | --- | --- | --- |
 | Q03-R1 | admission/replay | `admission_enforces_floor_and_preserves_replay_binding` | `inferred_batch_retries_without_rebinding` |
 | Q03-R2 | retry/recovery/replacement | `retry_recovery_and_replacement_never_lower_rigour` | `replacement_requires_matching_terminal_checkpoint` |

@@ -130,6 +130,9 @@ pub(crate) async fn validate_plan_brief_and_paths(
     let Some(brief) = snap.spec_brief.as_ref() else {
         return Ok(());
     };
+    if let Some(design) = &snap.approved_design {
+        design.check_plan(dag.tickets())?;
+    }
     validate_plan_against_brief(
         brief,
         dag.tickets(),

@@ -73,6 +73,7 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
             successor
                 .check_successor(&previous, hub_rigour, hub_rigour)
                 .map_err(|_err| conflict())?;
+            candidate.check_design_successor(&predecessor)?;
             Ok(predecessor.run_id)
         },
     )?;

@@ -4,6 +4,7 @@
 //! This crate intentionally contains zero I/O, networking, process spawning,
 //! or async runtime dependencies.
 
+pub mod approved_design;
 pub mod baseline;
 pub mod config;
 mod config_env;

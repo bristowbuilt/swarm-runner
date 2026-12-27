@@ -44,11 +44,13 @@ type Catalog = BTreeMap<ApprovalRef, TrustedApprovalRecord>;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Resources {
+pub(crate) struct Resources {
     #[serde(default)]
     repos: BTreeMap<String, RepoPolicy>,
+    #[serde(default, deserialize_with = "swarm_core::approved_design::unique_map")]
+    pub(crate) approvals: Catalog,
     #[serde(default)]
-    approvals: Catalog,
+    pub(crate) approved_designs: Option<crate::approved_design::Designs>,
     #[serde(rename = "capacity")]
     _capacity: Option<serde::de::IgnoredAny>,
 }
@@ -66,7 +68,7 @@ struct Settings {
     policy: Policy,
 }
 
-fn resources(home: &Path) -> Result<Resources, EngineError> {
+pub(crate) fn resources(home: &Path) -> Result<Resources, EngineError> {
     match std::fs::read(home.join("resources.json")) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Resources::default()),

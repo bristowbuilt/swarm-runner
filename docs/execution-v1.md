@@ -84,6 +84,136 @@ revision. Automatic and requested retries share `max_retries`. Refusal consumes 
 decision while leaving the scheduler paused. Silence leaves it pending.
 For a lost reply reuse the complete original request, including its ID.
 
+## Approved designs
+
+An approved design holds a run to the exact requirements, paths and tests the owner reviewed.
+Add it to `resources.json` under `approved_designs`, using the approval's own key. The entry
+holds the original `source` and the reviewed `astra-design/v1` proposal separately, so a
+proposal that misquotes its source is refused.
+
+```json
+{
+  "approvals": {
+    "apr-7": {
+      "approval_ref": "apr-7", "repo_id": "consumer", "workspace_id": "workspace-1",
+      "policy_version": "v1", "active": true, "require_approval_ref": true,
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "design_revision": "design-4", "design_floor": "formal",
+      "formal_proof": {
+        "kind": "tla_pair", "tla_path": ".swarm/formal/Rows.tla", "cfg_path": ".swarm/formal/Rows.cfg"
+      }
+    }
+  },
+  "approved_designs": {
+    "apr-7": {
+      "source": {
+        "batch": "offline-rows", "repo": "consumer",
+        "base": "0123456789abcdef0123456789abcdef01234567",
+        "spec_revision": "spec-2", "policy_revision": "v1", "minimum_mode": "formal",
+        "allowed_paths": ["src/rows.rs", "tests/rows.rs"],
+        "issues": {
+          "71a29442-b59a-4508-99cf-0865702f6301": {
+            "key": "EX-1",
+            "requirements": {"EX-1-R1": "Keep a pending row until the server acknowledges it."}
+          }
+        }
+      },
+      "design": {
+        "schema": "astra-design/v1",
+        "source": {
+          "batch": "offline-rows", "repo": "consumer",
+          "base": "0123456789abcdef0123456789abcdef01234567",
+          "spec_revision": "spec-2", "policy_revision": "v1", "minimum_mode": "formal",
+          "allowed_paths": ["src/rows.rs", "tests/rows.rs"],
+          "issues": {
+            "71a29442-b59a-4508-99cf-0865702f6301": {
+              "key": "EX-1",
+              "requirements": {"EX-1-R1": "Keep a pending row until the server acknowledges it."}
+            }
+          }
+        },
+        "mode": "formal",
+        "rationale": "A lost row cannot be recovered.",
+        "scope": ["src/rows.rs", "tests/rows.rs"],
+        "reuse": ["src/rows.rs already owns the pending list."],
+        "complexity": "One owner of row state.",
+        "infrastructure": [],
+        "non_goals": ["No new storage."],
+        "steps": [
+          {"owner": "rows", "paths": ["src/rows.rs", "tests/rows.rs"], "requires": ["EX-1-R1"], "change": "Hold the row until acknowledgement."},
+          {"owner": "integration reviewer", "paths": ["src/rows.rs"], "requires": ["EX-1-R1"], "change": "Review only. Look for a second copy of the row."}
+        ],
+        "proofs": {
+          "EX-1-R1": {
+            "invariant": "A failed send never removes the row.",
+            "before": "Record the failing test on the base commit.",
+            "check": "cargo test rows",
+            "expected": "The row is still pending after a failed send.",
+            "recovery": "Retry the same row."
+          }
+        },
+        "review": "Compare every write with the row owner.",
+        "stop": ["Another file needs to own row state."],
+        "rollback": "Revert the merge.",
+        "formal": {
+          "proof": "TLC checks .swarm/formal/Rows.{tla,cfg}.",
+          "red_test": "Lock the failing test first.",
+          "counterexample": "Remove the row before acknowledgement.",
+          "route": "Claim, retry and resume.",
+          "binding": {"EX-1-R1": "failed_send_keeps_the_row"}
+        }
+      }
+    }
+  }
+}
+```
+
+The request needs no new field. Send `rigour`, `approval_ref`, `design_revision` and a
+`brief_revision` equal to `design_revision`. `issue_uuid` must be one of the design's issues.
+`issue_requirements` is optional. When sent, it must name every issue and requirement ID in the
+design. No request field can carry design content.
+
+What the entry must satisfy:
+
+* It is at most 65,536 bytes. Unknown or repeated JSON keys are refused at every level.
+* `repo` is the Hub repository ID. `base` and `policy_revision` match the approval and the
+  request. The run's minimum rigour is at least `mode`, so set the approval's `design_floor` to it.
+* `scope` lists exact files. A directory or glob approves nothing beneath it.
+* A step whose `change` starts with `Review only` assigns no work. Every requirement and scope
+  path needs another step that does.
+* For Formal, `formal.proof` names the approval's `formal_proof` files. Standard sets `formal`
+  to `null`.
+
+What the run is then held to:
+
+* **Brief.** Requirements, invariants and non-goals must equal the approved text. The run stores
+  the approved text itself.
+* **Plan.** A ticket owns only scope files approved for the requirements it covers. The tickets
+  together cover each step's requirements on each of its paths. For each requirement a ticket
+  covers, it carries the acceptance scenario `<ID>: <expected>` and the must-have
+  `<ID>: <invariant>`. Later changes, including owner edits, that break this are refused.
+* **Evidence.** The scenario for each ID in `formal.binding` must map to that test symbol.
+* **Files.** A ticket or council fix does not land if the run's whole change from `base` would
+  include a file outside `scope`.
+* **Prompts.** Every turn receives the approved record from the run's own store, after any
+  shortened text. Authors and builders get their ticket's part and what its dependencies must
+  provide. Blind judges get the obligations without IDs, issues or owners.
+* **Restart and replacement.** A stored run that differs from its claim does not resume. A
+  replacement keeps the same design or uses a new approval whose `supersedes_approval_ref` names
+  the old one.
+
+Editing, removing or adding the entry of an approval in use holds its run. Restore the entry to
+continue, or start a new attempt under a new approval.
+
+Once `approved_designs` exists, a claim that selects an approval needs that approval's entry.
+A claim without an approval is refused only if an active design in its repository lists its
+issue. Agents cannot use an ordinary launch in a repository with an active design. An owner
+still can, unless the repository's default approval has a design. Without `approved_designs`,
+every launch behaves as before. A Hub build from before this field refuses the whole file, so
+upgrade first.
+
+The dispatcher only sees `execution denied`. The Hub log gives the reason an admission was refused.
+
 ## Disposable integration verification
 
 The execution-lifecycle worktree for run `70575e192cc1` contained the merged

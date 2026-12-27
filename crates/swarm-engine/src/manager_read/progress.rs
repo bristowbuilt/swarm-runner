@@ -301,6 +301,16 @@ async fn reconcile(
             return Err(conflict());
         }
         crate::rigour_floor::check_snapshot(&s, &bound, legacy).map_err(|_err| conflict())?;
+        if crate::approved_design::check_snapshot(&s, Some(&record.binding)).is_err() {
+            // Preserve visibility into a parked, untrusted checkpoint, but do
+            // not expose a decision, projection or receipt that could act on it.
+            if s.state == swarm_core::scheduler::RunState::Paused {
+                let mut held = empty(hub, &run).await?;
+                held.state = serde_json::from_value(to_value(s.state)?)?;
+                return Ok(held);
+            }
+            return Err(conflict());
+        }
         validate_formal_evidence(&s)?;
         let mut view = empty(hub, &run).await?;
         view.state = serde_json::from_value(to_value(s.state)?)?;

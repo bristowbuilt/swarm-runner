@@ -27,8 +27,10 @@ fn held(reason: &str) -> EngineError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "swarm_core::approved_design::unique_map")]
     approvals: BTreeMap<String, TrustedApprovalRecord>,
+    #[serde(default)]
+    approved_designs: Option<crate::approved_design::Designs>,
     capacity: Slots,
     repos: BTreeMap<String, Bundle>,
 }
@@ -216,6 +218,7 @@ async fn guard(
     } else {
         binding.rigour_binding_or_legacy()?
     };
+    crate::approved_design::revalidate(inventory.approved_designs.as_ref(), binding)?;
     if let Some(run) = hub.get_run(&binding.run_id).await? {
         let cost = run.total_cost_usd.unwrap_or_default();
         if run.rigour != bound.actual_rigour
@@ -329,6 +332,7 @@ pub(crate) async fn renew(
         &b.rigour_binding_or_legacy()?,
         b.policy.get("rigour_binding").is_none(),
     )?;
+    crate::approved_design::check_snapshot(&ctx.snap(), Some(b))?;
     Ok(guard(
         &ctx.shared.hub,
         &ctx.shared.opts.hub_home,
@@ -367,6 +371,7 @@ pub(super) async fn dispatch(
     loop {
         let snap = ctx.snap();
         crate::rigour_floor::check_snapshot(&snap, &bound, legacy)?;
+        crate::approved_design::check_snapshot(&snap, Some(&binding))?;
         let cost = snap.usage.cost_usd.unwrap_or_default();
         if snap.peak_member_turns >= snap.budget.max_turns_per_worker
             || !cost.is_finite()

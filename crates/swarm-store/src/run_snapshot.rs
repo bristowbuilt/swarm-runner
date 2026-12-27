@@ -35,6 +35,8 @@ const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, pas
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
     options_json, status, resolution_choice, resolution_note, reruns_json";
 
+const APPROVED_DESIGN_SQL: &str = "SELECT record_json FROM approved_design WHERE singleton_id = 1";
+
 pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), StoreError> {
     let now = chrono::Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -50,6 +52,7 @@ pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), Stor
             snap.run_id
         )));
     }
+    save_approved_design(&tx, snap)?;
     // The scheduler only ever pushes proofs, so the stored rows are a prefix of
     // `snap.proofs`; rewriting them (with up to 8 KB of output each) on every
     // transition would cost O(proofs) per save. Counted before any other write:
@@ -87,6 +90,9 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
     let Some((mut snap, active_council)) = query_opt(&tx, &sql, [], meta_from_row)? else {
         return Ok(None);
     };
+    snap.approved_design = query_opt(&tx, APPROVED_DESIGN_SQL, [], |row| {
+        Cols::new(row, "approved_design").json("record_json")
+    })?;
     let sql = format!("SELECT {TICKET_COLS} FROM tickets ORDER BY ord");
     snap.tickets = query_all(&tx, &sql, [], ticket_from_row)?;
     let sql = format!("SELECT {SPEC_COLS} FROM specs ORDER BY ord");
@@ -116,6 +122,29 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
         })?),
     };
     Ok(Some(snap))
+}
+
+/// The design is fixed by the run's first save. A later save may neither add, drop nor edit it.
+fn save_approved_design(tx: &Transaction<'_>, snap: &RunSnapshot) -> Result<(), StoreError> {
+    let bound = snap.approved_design.as_ref().map(json).transpose()?;
+    let first: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM run_meta)", [], |r| {
+        r.get(0)
+    })?;
+    if first && let Some(record) = &bound {
+        tx.execute(
+            "INSERT INTO approved_design (singleton_id, record_json) VALUES (1, ?1)",
+            [record],
+        )?;
+    }
+    let stored = query_opt(tx, APPROVED_DESIGN_SQL, [], |row| {
+        Cols::new(row, "approved_design").text("record_json")
+    })?;
+    if stored != bound {
+        return Err(StoreError::ConstraintViolation(
+            "a run's approved design cannot change".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Proofs with their row ids, all or the one `only`; outputs only `with_output`.
@@ -334,6 +363,7 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         peak_member_turns: c.uint("peak_member_turns")?,
         unreported_cost_turns: c.uint("unreported_cost_turns")?,
         spec_brief: c.opt_json("spec_brief_json")?,
+        approved_design: None,
         prev_council_head: c.opt_id("prev_council_head")?,
         prev_council_findings: c.json("prev_council_findings_json")?,
         unresolved_defects: c.json("unresolved_defects_json")?,

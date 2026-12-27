@@ -54,8 +54,23 @@ pub struct WorkflowScheduler;
 
 impl WorkflowScheduler {
     /// Applies `event` in the run's stage (paused or not) and returns the work to do now;
-    /// see `settle` for what a pause holds back.
+    /// see `settle` for what a pause holds back. A run bound to an approved design keeps its
+    /// previous state when the event would take its brief or tickets outside that design.
     pub fn advance(
+        snapshot: &mut RunSnapshot,
+        event: SchedulerEvent,
+    ) -> Result<Vec<SchedulerAction>, CoreError> {
+        let Some(design) = snapshot.approved_design.clone() else {
+            return Self::apply(snapshot, event);
+        };
+        let mut next = snapshot.clone();
+        let actions = Self::apply(&mut next, event)?;
+        design.check_snapshot(&next)?;
+        *snapshot = next;
+        Ok(actions)
+    }
+
+    fn apply(
         snapshot: &mut RunSnapshot,
         event: SchedulerEvent,
     ) -> Result<Vec<SchedulerAction>, CoreError> {

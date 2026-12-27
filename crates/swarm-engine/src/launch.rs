@@ -22,6 +22,7 @@ use swarm_git::RunWorkspaces;
 use swarm_git::tree::{compute_code_tree_oid, list_files_at_commit};
 use swarm_store::{HubRepoEntry, HubRunEntry, RunStore};
 
+use crate::approved_design;
 use crate::context::{Msg, Prepared, RunIdentity, RunParts, Shared, start_run};
 use crate::error::EngineError;
 use crate::gitx;
@@ -301,7 +302,11 @@ async fn trusted_floor(
         let bound = if allow_missing_inventory && !home.join("resources.json").try_exists()? {
             rigour_floor::revalidate_parked(home, path, binding, &c, &policy).await?
         } else {
-            rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?
+            let bound =
+                rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?;
+            let designs = rigour_floor::resources(home)?.approved_designs;
+            approved_design::revalidate(designs.as_ref(), binding)?;
+            bound
         };
         if c.repo_id != repo.id || &c.base_sha != base_sha || bound.actual_rigour != requested {
             return Err(EngineError::Conflict("scoped launch mismatch".into()));
@@ -407,14 +412,7 @@ async fn launch_floor(
     .await
 }
 
-/// Every preflight, then the run root, both stores, and `RunLaunched`. A failure after the
-/// run root exists removes it again (workspaces, branch and `run.db`).
-pub(crate) async fn launch(
-    shared: &Arc<Shared>,
-    mut req: LaunchRequest,
-    reserved: Option<(&AdmissionPermit, &dyn Admission)>,
-) -> Result<RunRuntime, EngineError> {
-    gitx::require_git().await?;
+fn validate_request(req: &LaunchRequest) -> Result<Option<f64>, EngineError> {
     let max_cost_usd = validate_cost_cap(req.spec.max_cost_usd)?;
     if req.spec.goal.trim().is_empty() {
         return Err(EngineError::InvalidInput(
@@ -424,11 +422,24 @@ pub(crate) async fn launch(
     if let Some(models) = req.spec.models.as_ref() {
         validate_launch_models(models, req.actor)?;
     }
+    Ok(max_cost_usd)
+}
+
+/// Every preflight, then the run root, both stores, and `RunLaunched`. A failure after the
+/// run root exists removes it again (workspaces, branch and `run.db`).
+pub(crate) async fn launch(
+    shared: &Arc<Shared>,
+    mut req: LaunchRequest,
+    reserved: Option<(&AdmissionPermit, &dyn Admission)>,
+) -> Result<RunRuntime, EngineError> {
+    gitx::require_git().await?;
+    let max_cost_usd = validate_request(&req)?;
     let replacement = req.replacement.take();
     let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
     let bound = launch_floor(shared, &req, &base_sha, reserved.map(|(p, _)| p)).await?;
+    let approved = approved_design::for_launch(shared, &req, &bound, reserved.map(|(p, _)| p))?;
     let verify_override = shared.opts.verify_sandbox_override;
     let (prepared, resolved_models, families) =
         prepare_launch(shared, repo, &base_sha, &req.spec, verify_override).await?;
@@ -447,7 +458,7 @@ pub(crate) async fn launch(
         base_sha.as_str(),
     )
     .await?;
-    let launched = async {
+    let launched = Box::pin(async {
         let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
         let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha).await?;
         let budget = resolve_launch_budget(&prepared.config.budget, max_cost_usd, req.actor)?;
@@ -465,6 +476,7 @@ pub(crate) async fn launch(
         snapshot.approval_ref = bound.approval_ref;
         snapshot.delivery_scope = bound.delivery_scope;
         snapshot.formal_proof = bound.formal_proof;
+        snapshot.approved_design = approved;
         snapshot
             .cli_override_reason
             .clone_from(&req.cli_override_reason);
@@ -485,7 +497,7 @@ pub(crate) async fn launch(
         let parts = RunParts::new(shared, &run_id, prepared, workspaces, store, snapshot).await?;
         record_run(shared, &req, &parts.workspaces, &parts.snapshot, reserved).await?;
         Ok::<_, EngineError>((parts, pre_split))
-    }
+    })
     .await;
     let (parts, pre_split) = match launched {
         Ok(done) => done,
@@ -634,6 +646,7 @@ pub(crate) async fn resume(
         }
     }
     rigour_floor::check_snapshot(&snapshot, &bound, legacy)?;
+    approved_design::check_snapshot(&snapshot, binding)?;
     let repo_path = Path::new(&repo.path);
     let verify_override = snapshot
         .verify_sandbox_override
@@ -661,6 +674,13 @@ pub(crate) async fn resume(
         entry.base_sha.clone(),
     )
     .await?;
+    if let Some(head) = &snapshot.run_root_head {
+        let outside =
+            approved_design::files_outside(&snapshot, repo_path, &entry.base_sha, head).await?;
+        if !outside.is_empty() {
+            return Err(EngineError::Conflict(outside.join("; ")));
+        }
+    }
     if let Err(err) = workspaces.cleanup_check_worktrees().await {
         tracing::warn!(run = %entry.id, %err, "cannot clean up stale check worktrees on resume");
     }

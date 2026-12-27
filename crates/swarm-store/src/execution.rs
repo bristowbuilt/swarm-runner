@@ -15,6 +15,7 @@ use swarm_core::{
     types::Rigour,
 };
 
+mod design;
 mod leases;
 pub use leases::Reservation;
 

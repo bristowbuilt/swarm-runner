@@ -112,7 +112,7 @@ pub fn verify_scenario_mapping(
     }
 }
 
-fn normalize_text(value: &str) -> String {
+pub(crate) fn normalize_text(value: &str) -> String {
     value
         .split_whitespace()
         .map(str::to_ascii_lowercase)

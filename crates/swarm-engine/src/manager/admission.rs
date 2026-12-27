@@ -3,6 +3,7 @@
 use super::{
     Actor, EngineError, EngineManager, LaunchRequest, LaunchSpec, RunId, RunState, launch, lock,
 };
+use crate::approved_design;
 use crate::execution::{
     Admission, AdmissionPermit, AdmitRunRequest, AuthenticatedScope, ExecutionState, Policy,
     ResourceLifecycle, RunReply,
@@ -216,7 +217,7 @@ impl EngineManager {
         })?;
 
         // Preserve the original claim representation for pre-metadata retries.
-        if let Some(record) = existing
+        if let Some(record) = &existing
             && record.binding.policy.get("rigour_binding").is_none()
         {
             let legacy = record.binding.rigour_binding_or_legacy()?;
@@ -227,7 +228,8 @@ impl EngineManager {
             return Ok(());
         }
         candidate.set_rigour_binding(&bound)?;
-        Ok(())
+        let existing = existing.as_ref().map(|record| &record.binding);
+        approved_design::bind(&self.shared.opts.hub_home, candidate, existing)
     }
 
     async fn retryable_denial(&self, binding: Binding) -> Result<(), EngineError> {
@@ -297,6 +299,8 @@ impl EngineManager {
             .rigour_binding_or_legacy()?
             .check_successor(&previous, entry.rigour, snapshot.rigour)
             .map_err(|_err| invalid())?;
+        approved_design::check_snapshot(&snapshot, Some(&predecessor))?;
+        binding.check_design_successor(&predecessor)?;
         // Older cancelled checkpoints may only carry the most recent confirmed
         // findings on the council. Preserve their distinct origin identities.
         let unresolved_defects = snapshot.delivery_status().blockers;

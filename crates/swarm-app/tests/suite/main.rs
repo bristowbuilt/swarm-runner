@@ -1,5 +1,6 @@
 //! `swarm-app` integration tests: HTTP contract, `hub-mcp`, launchd service and desktop logic.
 
+mod approved_design;
 #[cfg(unix)]
 mod baseline_checks;
 mod budget_authority_drills;

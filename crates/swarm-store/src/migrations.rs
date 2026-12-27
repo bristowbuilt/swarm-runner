@@ -18,10 +18,10 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 20;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 21;
 
 /// Additive `run.db` upgrades, as (the version it leads to, its SQL), oldest first.
-const RUN_UPGRADES: [(usize, &str); 5] = [
+const RUN_UPGRADES: [(usize, &str); 6] = [
     (
         16,
         "ALTER TABLE run_meta ADD COLUMN unresolved_defects_json TEXT NOT NULL DEFAULT '[]';
@@ -47,6 +47,7 @@ const RUN_UPGRADES: [(usize, &str); 5] = [
         20,
         "ALTER TABLE run_meta ADD COLUMN rigour_upgrade_pending INTEGER NOT NULL DEFAULT 0;",
     ),
+    (21, RUN_APPROVED_DESIGN),
 ];
 
 /// Single folded schema spec for `run.db`.
@@ -331,6 +332,15 @@ CREATE TABLE events (
 );
 ";
 
+/// The v17 design preview may have provisioned this table. Keep it intact,
+/// otherwise create it atomically with the rest of the upgrades.
+const RUN_APPROVED_DESIGN: &str = "
+CREATE TABLE IF NOT EXISTS approved_design (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    record_json TEXT NOT NULL
+);
+";
+
 /// Applies `spec` to `conn`; refuses databases written by a newer build, and for `Exact`
 /// schemas refuses unsupported pre-release databases with instructions to delete the run directory.
 pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), StoreError> {
@@ -357,7 +367,7 @@ pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), Sto
                 return Ok(());
             }
             if current == 0 {
-                return apply_step(conn, version, sql);
+                return apply_step(conn, version, &format!("{sql}{RUN_APPROVED_DESIGN}"));
             }
             let from = usize::try_from(current).unwrap_or(0);
             if from < version && from + RUN_UPGRADES.len() >= version {

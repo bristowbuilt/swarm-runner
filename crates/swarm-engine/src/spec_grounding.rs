@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use swarm_core::approved_design::ApprovedDesign;
 use swarm_core::ids::{CommitSha, MemberName};
 use swarm_core::paths::normalize_repo_path;
 use swarm_core::scheduler::SchedulerAction;
@@ -139,6 +140,7 @@ async fn ground_spec_brief_with<F, Fut>(
     base_sha: &CommitSha,
     goal: &str,
     guidance: &str,
+    design: Option<&ApprovedDesign>,
     max_attempts: usize,
     mut run_attempt: F,
 ) -> Result<Option<RunSpecBrief>, EngineError>
@@ -153,7 +155,14 @@ where
         let Some(reply) = run_attempt(prompt_brief).await? else {
             return Ok(None);
         };
-        let validated = match parse_reply::<RunSpecBrief>(reply.submission.as_ref(), &reply.text) {
+        let parsed =
+            parse_reply::<RunSpecBrief>(reply.submission.as_ref(), &reply.text).and_then(|brief| {
+                match design {
+                    Some(design) => Ok(design.accept_brief(brief)?),
+                    None => Ok(brief),
+                }
+            });
+        let validated = match parsed {
             Ok(brief) => verify_spec_brief_on_base(run_root, base_sha, brief).await,
             Err(err) => Err(err),
         };
@@ -201,6 +210,7 @@ pub(crate) async fn ground_spec_brief(
         &base_sha,
         &ctx.goal,
         &guidance,
+        ctx.snap().approved_design.as_deref(),
         SPEC_BRIEF_ATTEMPTS,
         |brief| {
             let mut turn = spec.clone();
@@ -346,6 +356,7 @@ mod tests {
             &base_sha,
             "Build feature",
             "",
+            None,
             SPEC_BRIEF_ATTEMPTS,
             move |prompt| {
                 let seen = Arc::clone(&seen);
@@ -399,6 +410,7 @@ mod tests {
             &base_sha,
             "Goal",
             "",
+            None,
             SPEC_BRIEF_ATTEMPTS,
             move |_| {
                 let counter = Arc::clone(&counter);
@@ -426,6 +438,7 @@ mod tests {
             &base_sha,
             "Goal",
             "",
+            None,
             SPEC_BRIEF_ATTEMPTS,
             |_| async { Ok(None) },
         )
