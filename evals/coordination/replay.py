@@ -109,6 +109,17 @@ def parse(log, fixture):
                     result["decisions"] == fixture["expected"]["ownerDecisions"], "Unexpected effects")
             require(trace[1]["requests"] == trace[2]["requests"] == trace[3]["requests"] and
                     all(t["hold"] == "Request paused" for t in trace[2:4]), "Pause was not durable")
+            rotations = result["rotation"]
+            require([r["state"] for r in rotations] == ["paused", "reconciled"] and
+                    rotations[0]["producer"] is None and
+                    rotations[1]["producer"] == result["admissions"][0]["id"] and
+                    result["status_replies"] == 2 and result["stale_wake_suppressed"],
+                    "Missing restart or private context proof")
+            profile = "vorta-engineer" if owner == "engineer" else "vorta-ai"
+            require(all(r["owner"] == profile and r["noise"] == 25 and r["fresh"] and
+                        r["corrected"] and r["duplicateSuppressed"] and
+                        r["system"] > 0 and r["prefix"] > 0 for r in rotations),
+                    "Fresh session lost an owner or a correction")
             receipts(result, fixture)
             result["cleanup"] = True  # emitted by Rust only after temp.close() succeeds
         result["checkpoints"] = trace
@@ -132,7 +143,7 @@ def main():
     fixture = json.loads((host / FIXTURE).read_text())
     config = {"node": read(host, "node", "--version"), "rust": read(ROOT, "rustc", "--version"),
               "fixture": FROZEN, "workers": "scripted", "network": "loopback Hub, synthetic Linear and Photon",
-              "routes": list(OWNERS), "host_lock": digest(host / "package-lock.json"),
+              "routes": list(OWNERS), "rotations": ["paused", "reconciled"], "host_lock": digest(host / "package-lock.json"),
               "runner_lock": digest(ROOT / "Cargo.lock")}
     require(int(config["node"].lstrip("v").split(".")[0]) >= 24, "Use Node 24 or newer")
     before = {"runner": revision(ROOT), "host": revision(host)}
@@ -151,7 +162,7 @@ def main():
     require(executable, "No test binary identity")
     binary = (ROOT / executable[1]).resolve()
     report = {
-        "schema": 1, "completed_utc": datetime.now(timezone.utc).isoformat(),
+        "schema": 2, "completed_utc": datetime.now(timezone.utc).isoformat(),
         "sources": before, "config": config,
         "config_sha256": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
         "test_binary_sha256": digest(binary), "trials": parse(result.stdout, fixture),
@@ -159,6 +170,7 @@ def main():
             "The Hub application runs locally. Workers, external verifier, Linear and private transport are synthetic.",
             "Elapsed time covers first request through final readback, excluding setup and the separate stopped branch.",
             "Scripted turns cannot measure provider productivity or live cost. No human waiting interval was injected.",
+            "The two requested status probes are counted separately from unsolicited notices and decision requests.",
             "Local disposable landing does not authorize any real repository, release or live profile."
         ],
     }

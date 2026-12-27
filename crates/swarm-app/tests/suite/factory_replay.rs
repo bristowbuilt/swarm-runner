@@ -498,10 +498,14 @@ async fn replay(src: &Path, initiator: &str) -> Res<()> {
     }
     for phase in ["stop", "after-stop"] {
         let stopped = invoke(src, &home, initiator, phase, &coach, &engineer).await?;
+        if phase == "after-stop" {
+            assert_eq!(stopped["stoppedWake"], true);
+        }
         assert_eq!(stopped["posts"], end["posts"]);
         assert_eq!(stopped["messages"], end["messages"]);
     }
     let evidence = json!({"initiator":initiator,"fixture":config["fixtureHash"],"elapsed_ms":elapsed_ms,
+        "rotation":end["rotation"],"status_replies":2,"stale_wake_suppressed":true,
         "admissions":claims,"receipts":end["receipts"],"messages":{"decision":1,"completion":1},"write_count":6,
         "repairs":2,"ticket_retries":1,"council_fixes":1,"decisions":1,"findings":verdict,"unresolved":0,"reviewer_outages":1,"authorized_replacements":1,
         "simulated_turns":coach.audit.turns.load(Ordering::SeqCst)+engineer.audit.turns.load(Ordering::SeqCst),

@@ -14,10 +14,12 @@ The command runs one opt-in test in `swarm-app`. It checks the frozen scenario h
 
 1. Coach owns the format and Engineer owns the two converters. Each owner gets an isolated repository and a loopback Hub running the application service. Each host checkpoint starts a fresh Node process.
 2. Repeating the proposal and losing the first admission response must result in one producer run. A reviewer is unavailable. One explicitly approved replacement starts a fresh independent review. With reassignment disabled, a separate trial must hold after one notice. It must retain a request-specific stop after restart.
-3. Pause suspends host dispatch. An authorized resume reconciles the existing work. The consumer remains blocked while the producer is verified but unlanded.
+3. Pause suspends host dispatch. The real initiating profile rotates after 25 background messages and a corrected decision. A duplicate status input produces one private answer. The fresh prompt must preserve the goal, owners, correction, uncertainty and scoped pause. After resume, a second rotation must recover the actual producer run and the unlanded result. The consumer still waits.
 4. A fixture operator applies the exact reviewed result in the temporary repository. The consumer obtains the committed prerequisite and a newly approved revision. Readback recovers a lost Linear response without a duplicate comment.
 5. Independent tests reject incorrect quoting. Blind review finds a separate carriage-return regression. A confirmed P1 prevents delivery. One private approval allows one more repair round. Wrong routes, stale decisions, duplicate replies and a lost mutation response must yield one effective decision.
 6. Both final commits must match their receipts and local branch heads. Three issues get six comments in total, one agreement and one result per issue. Only one final message goes to the initiating conversation. Restarting a stopped trial cannot issue another request.
+
+The schema 2 report separates the two requested status replies from the one necessary decision and one completion. It includes counts of static prompt and fresh context characters, without retaining conversation text. A fresh process attempts a late background wake after stop. Any new turn fails the replay.
 
 ## Evidence boundaries
 
