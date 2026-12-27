@@ -178,6 +178,44 @@ fn an_unbound_claim_is_refused_only_for_work_a_design_covers() -> R {
 }
 
 #[test]
+fn missing_design_catalog_does_not_release_the_approved_issue() -> R {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("resources.json");
+    let mut grant = record("apr-1", "repo-1", true);
+    grant["delivery_scope"] = json!({"base_sha":"0".repeat(40), "policy_version":"v1",
+        "design_revision":"rev-1", "issues":{ISSUE:["R1"]}, "verification":{"kind":"feature"}});
+    let mut batch = claim(OTHER, None)?;
+    batch.policy["issue_requirements"] = json!({ISSUE:["R1"],OTHER:["R2"]});
+    let mut selected = bound(Some("apr-1"))?;
+    selected.delivery_scope = Some(serde_json::from_value(grant["delivery_scope"].clone())?);
+    let repo = RepoId::parse("repo-1")?;
+    let mut all = json!({"approvals":{"apr-1":grant}});
+    for with_empty_map in [false, true] {
+        if with_empty_map {
+            all["approved_designs"] = json!({});
+        }
+        std::fs::write(&path, all.to_string())?;
+        assert!(guard_unbound(root.path(), &claim(ISSUE, None)?).is_err());
+        assert!(guard_unbound(root.path(), &batch).is_err());
+        guard_unbound(root.path(), &claim(OTHER, None)?)?;
+        assert!(guard_ordinary(root.path(), &repo, Actor::Agent, &bound(None)?).is_err());
+        assert!(guard_ordinary(root.path(), &repo, Actor::Owner, &selected).is_err());
+        guard_ordinary(root.path(), &repo, Actor::Owner, &bound(None)?)?;
+        guard_ordinary(
+            root.path(),
+            &RepoId::parse("other")?,
+            Actor::Agent,
+            &bound(None)?,
+        )?;
+    }
+    all["approvals"]["apr-1"]["active"] = json!(false);
+    std::fs::write(&path, all.to_string())?;
+    guard_unbound(root.path(), &batch)?;
+    guard_ordinary(root.path(), &repo, Actor::Agent, &bound(None)?)?;
+    Ok(())
+}
+
+#[test]
 fn a_claim_is_held_once_its_trusted_entry_differs() -> R {
     let load =
         |entry: Value| -> R<Designs> { Ok(serde_json::from_value(json!({"apr-1": entry}))?) };

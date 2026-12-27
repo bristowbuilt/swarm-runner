@@ -165,7 +165,7 @@ fn bind_current(
 
 /// Refuses an unbound scoped launch for approved work. Once designs are provisioned, a selected
 /// approval needs its entry, so a mistyped key cannot quietly drop the design. A claim without
-/// an approval stays legal for any issue that no active design in its repository covers.
+/// an approval cannot take work protected by an active design or its delivery scope.
 fn guard_unbound(home: &Path, binding: &Binding) -> Result<(), EngineError> {
     let data = rigour_floor::resources(home)?;
     check_catalog(&data.approvals, data.approved_designs.as_ref(), binding)
@@ -186,21 +186,35 @@ pub(crate) fn check_catalog<K>(
     if bound.delivery_scope.is_some() {
         return Err(conflict("delivery approval requires its original design"));
     }
-    let Some(designs) = designs else {
-        return Ok(());
-    };
-    if bound.approval_ref.is_some() {
+    if designs.is_some() && bound.approval_ref.is_some() {
         return Err(conflict("the selected approval has no design entry"));
     }
+    if designs.is_none()
+        && !approvals
+            .values()
+            .any(|r| r.active && r.delivery_scope.is_some())
+    {
+        return Ok(());
+    }
     let context = crate::actions::resources::context(binding)?;
+    let requested = |id: &String| {
+        id == context.issue_uuid.as_str() || binding.policy["issue_requirements"].get(id).is_some()
+    };
     for record in approvals.values() {
-        if record.active
-            && record.repo_id == context.repo_id
-            && let Some(design) = designs.decode(&record.approval_ref, &record.design_revision)?
-            && design.source().issues.keys().any(|id| {
-                id == context.issue_uuid.as_str()
-                    || binding.policy["issue_requirements"].get(id).is_some()
-            })
+        if !record.active || record.repo_id != context.repo_id {
+            continue;
+        }
+        // The grant is an independent record of protected membership. A
+        // missing or replaced design must never release its original issues.
+        let design = designs
+            .map(|catalog| catalog.decode(&record.approval_ref, &record.design_revision))
+            .transpose()?
+            .flatten();
+        if record
+            .delivery_scope
+            .as_ref()
+            .is_some_and(|s| s.issues.keys().any(requested))
+            || design.is_some_and(|d| d.source().issues.keys().any(requested))
         {
             return Err(conflict(
                 "this issue needs its approval_ref and design_revision",
@@ -219,18 +233,20 @@ fn guard_ordinary(
     bound: &BoundRigourMetadata,
 ) -> Result<(), EngineError> {
     let data = rigour_floor::resources(home)?;
-    let Some(Designs(designs)) = &data.approved_designs else {
-        return Ok(());
+    let selected = |key: &ApprovalRef| {
+        data.approved_designs
+            .as_ref()
+            .is_some_and(|d| d.0.contains_key(key))
     };
-    let selected = |key: &ApprovalRef| designs.contains_key(key);
     let active = |r: &swarm_core::rigour_contract::TrustedApprovalRecord| {
-        r.active && &r.repo_id == repo && selected(&r.approval_ref)
+        r.active && &r.repo_id == repo && (r.delivery_scope.is_some() || selected(&r.approval_ref))
     };
-    if bound.approval_ref.as_ref().is_some_and(selected)
+    if bound.delivery_scope.is_some()
+        || bound.approval_ref.as_ref().is_some_and(selected)
         || !actor.is_owner() && data.approvals.values().any(active)
     {
         return Err(conflict(
-            "this repository has an active one; launch its issues through admit_run_v1",
+            "this repository has protected work. Launch its issues through admit_run_v1",
         ));
     }
     Ok(())
@@ -266,7 +282,9 @@ pub(crate) fn check_snapshot(
     binding: Option<&Binding>,
 ) -> Result<(), EngineError> {
     let bound = binding.map(Binding::approved_design).transpose()?.flatten();
-    if snapshot.approved_design.as_deref() != bound.as_ref() {
+    if snapshot.approved_design.as_deref() != bound.as_ref()
+        || snapshot.delivery_scope.is_some() != bound.is_some()
+    {
         return Err(conflict("the run and its claim disagree"));
     }
     if let Some(design) = &bound {

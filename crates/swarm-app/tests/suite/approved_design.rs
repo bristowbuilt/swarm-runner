@@ -96,6 +96,30 @@ const BAD_REQUESTS: [(&str, Edit); 8] = [
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn design_and_independent_delivery_must_agree_before_claim() -> Res<()> {
     let e = Env::open().await?;
+    // Removing the design entry cannot turn a scoped approval into permission
+    // to launch the same issue without a reference, including as a secondary.
+    let mut missing = e.with_design(&e.entry())?;
+    missing
+        .as_object_mut()
+        .ok_or("inventory")?
+        .remove("approved_designs");
+    e.save_inventory(&missing)?;
+    for primary in [ISSUE_A, UNRELATED] {
+        let mut bare = e.request();
+        let args = bare.as_object_mut().ok_or("request")?;
+        args.remove("approval_ref");
+        args.remove("design_revision");
+        if primary == ISSUE_A {
+            args.remove("issue_requirements");
+        } else {
+            args.insert("issue_uuid".into(), json!(primary));
+            args.insert(
+                "issue_requirements".into(),
+                json!({UNRELATED: ["C-R1"], ISSUE_B: ["B-R1"]}),
+            );
+        }
+        assert!(e.refused(bare).await?);
+    }
     for field in [
         "delivery_scope",
         "approved_designs",
