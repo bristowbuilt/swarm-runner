@@ -179,7 +179,7 @@ The request needs no new field. Send `rigour`, `approval_ref`, `design_revision`
 `issue_requirements` is optional. When sent, it must name every issue and requirement ID in the
 design. No request field can carry design content.
 
-What the entry must satisfy:
+The Hub checks the following conditions.
 
 * It is at most 65,536 bytes. Unknown or repeated JSON keys are refused at every level.
 * `repo` is the Hub repository ID. `base` and `policy_revision` match the approval and the
@@ -190,7 +190,7 @@ What the entry must satisfy:
 * For Formal, `formal.proof` names the approval's `formal_proof` files. Standard sets `formal`
   to `null`.
 
-What the run is then held to:
+The approved record applies throughout the run.
 
 * **Brief.** Requirements, invariants and non-goals must equal the approved text. The run stores
   the approved text itself.
@@ -211,14 +211,60 @@ What the run is then held to:
 Editing, removing or adding the entry of an approval in use holds its run. Restore the entry to
 continue, or start a new attempt under a new approval.
 
-Once `approved_designs` exists, a claim that selects an approval needs that approval's entry.
-A claim without an approval is refused only if an active design in its repository lists its
-issue. Agents cannot use an ordinary launch in a repository with an active design. An owner
-still can, unless the repository's default approval has a design. Without `approved_designs`,
-every launch behaves as before. A Hub build from before this field refuses the whole file, so
-upgrade first.
+An approved design and its `delivery_scope` come as a pair. The scope must name the same
+base, policy version, design revision and exact map of issue UUIDs to requirement IDs.
+Once `approved_designs` exists, selecting any approval requires its own entry. Old approvals
+without a delivery scope can still work in an inventory that has no design catalog.
 
-The dispatcher only sees `execution denied`. The Hub log gives the reason an admission was refused.
+When either the active grant's delivery scope or its design covers **any** requested issue,
+omitting the reference cannot release it. This includes secondary issues and a missing design
+entry. The maximum applicable repository, policy and active design floor still applies to
+unrelated issues. Ordinary agent launches cannot cover a repository with active design work.
+An owner can launch separate work where policy allows it and the selected default is unbound.
+
+An older Hub refuses inventories containing the new fields. Rehearse the database upgrade on
+copies, preserve the original stores and run bindings together, and upgrade the Hub before
+installing reviewed entries. The dispatcher sees `execution denied` on refusal. Consult
+the local Hub log for the specific cause.
+
+## Delivery evidence and recovery
+
+Set `delivery_scope.verification` according to the work. These are trusted owner inputs.
+
+| Scope | Required evidence | Receipt method |
+| --- | --- | --- |
+| `{"kind":"feature"}` | An independent author demonstrates a failure, an independent reviewer locks the tests and the implementation turns them green. This also applies to Standard features. | `independent_red` |
+| `{"kind":"extraction","tests":{"tests/rows.rs":"<Git blob ID>"}}` | Standard only. Pin independently supplied tests outside writable scope. Keep the blobs unchanged. Require the same nonempty characterization result on the baseline and candidate. | `equivalent` |
+| `{"kind":"coach","council":{"a":"review-1","b":"review-2","c":"review-3"}}` | Keep separate evidence from at least three independent providers. The owner checks their provenance. Formal still requires independent failing tests. | `coach_review` on Standard, `independent_red` on Formal |
+
+For an approved batch, confirm all of the following before reporting delivery.
+
+1. Match the run, policy, approval, design, minimum and actual rigour, base, tested head and
+   code tree. The tested head must differ from the base. Match the receipt's issue evidence
+   to the **entire** expected issue map. Check that all required tests and any named Formal
+   target passed at that revision.
+2. Require full independent review of the actual diff, including integration and fixes.
+   The final verdicts cover blind review, maintainability, reuse and regression. Missing
+   evidence, an overridden gate, a degraded review or an unresolved confirmed P0/P1 blocks
+   delivery. Confirmed blockers also protect completed older runs that have yet to land.
+3. Treat `wait`'s `delivery` field as the saved execution assessment. Its state is
+   `pending`, `cancelled`, `blocked` or `ready`. Inspect `blockers` and `evidence_gap`.
+   An eligible result still needs current authorization and an explicit landing action.
+   A scoped reader must observe both `approved` and `landed` on the matching receipt.
+   A revoked grant cannot authorize an unlanded result. Historical landed evidence remains
+   available to authorized readers.
+
+The Hub preserves rejected repair commits under
+`refs/swarm/rejected/<run>/<round>/<commit>`. Preserve those refs with the repository.
+They are diagnostic history and never grant permission to reapply a repair. A locked test
+exception binds the run, card, spec, path, original approved head, code tree and exact blob
+or absence. An older approval without pins must be reviewed again. Later drift invalidates
+the exception and the original observed test minimum remains in effect for retained tests.
+A repeatable failure or an infrastructure interruption can park a run. Inspect the saved
+attempt, failure class and evidence before approving a replacement.
+
+See the [isolated coordination replay](../evals/coordination/README.md) to exercise admission,
+reviewer replacement, one private decision, landing and lost-response recovery.
 
 ## Disposable integration verification
 
