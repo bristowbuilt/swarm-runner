@@ -67,8 +67,13 @@ impl Driver {
     }
     async fn wait_started(&self, min: usize) -> Res<()> {
         tokio::time::timeout(TIMEOUT, async {
-            while self.count() < min {
-                self.notify.notified().await;
+            loop {
+                // Subscribe before checking so a concurrent notify_waiters cannot be lost.
+                let started = self.notify.notified();
+                if self.count() >= min {
+                    break;
+                }
+                started.await;
             }
         })
         .await?;
