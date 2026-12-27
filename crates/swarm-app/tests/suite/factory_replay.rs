@@ -1,7 +1,9 @@
 //! Opt-in, disposable two-repository proof. See docs/factory-replay.md.
 //! The real loopback Hub is exercised by separate not-Hermes processes.
 //! No live driver, external token, publication or shared service is used.
+mod supplemental;
 mod workers;
+use workers::Job;
 
 use crate::common::{Res, base_engine_opts, executable, git, init_git_repo, write};
 use serde_json::{Value, json};
@@ -29,6 +31,7 @@ max_council_fix_rounds=0
 const PROFILE: &str = include_str!("../../../../models.example.toml");
 
 struct Lane {
+    job: Job,
     who: &'static str,
     repo: PathBuf,
     hub: PathBuf,
@@ -40,7 +43,8 @@ struct Lane {
 }
 
 impl Lane {
-    async fn open(who: &'static str, root: &Path, cases: &Value) -> Res<Self> {
+    async fn open(job: Job, root: &Path, cases: &Value) -> Res<Self> {
+        let who = job.owner();
         let repo = root.join(who);
         let hub = root.join(format!("{who}-hub"));
         init_git_repo(&repo, None)?;
@@ -56,13 +60,16 @@ impl Lane {
         if who == "coach" {
             write(&repo, "contract.json", r#"{"malformed":"ignore"}"#)?;
         }
+        if job == Job::Extraction {
+            workers::seed_extraction(&repo)?;
+        }
         git(&repo, &["add", "-A"])?;
         git(&repo, &["commit", "-qm", "before"])?;
         let profile = PROFILE.replace("# auto_failover = true", "auto_failover = true");
         write(&hub, "owner-config.toml", &format!("{CONFIG}{profile}"))?;
         let audit = Arc::new(workers::Audit::default());
         let (service, server, port) =
-            Self::serve(&hub, 0, workers::driver(who == "coach", Arc::clone(&audit))).await?;
+            Self::serve(&hub, 0, workers::driver(job, Arc::clone(&audit))).await?;
         let repo_id = service
             .engine()
             .register_repo(&repo, None)
@@ -70,6 +77,7 @@ impl Lane {
             .id
             .to_string();
         Ok(Self {
+            job,
             who,
             repo,
             hub,
@@ -126,7 +134,7 @@ impl Lane {
         (self.service, self.server, self.port) = Self::serve(
             &self.hub,
             self.port,
-            workers::driver(self.who == "coach", Arc::clone(&self.audit)),
+            workers::driver(self.job, Arc::clone(&self.audit)),
         )
         .await?;
         Ok(())
@@ -183,7 +191,10 @@ impl Lane {
                 )
             })
             .collect::<serde_json::Map<_, _>>();
-        let tests = if who == "coach" {
+        let tests = if self.job == Job::Extraction {
+            let hash = git(&self.repo, &["rev-parse", "HEAD:tests/t2.sh"])?;
+            json!({"kind":"extraction","tests":{"tests/t2.sh":hash}})
+        } else if who == "coach" {
             json!({"kind":"coach","council":{"alpha":"review-alpha","beta":"review-beta","gamma":"review-gamma"}})
         } else {
             json!({"kind":"feature"})
@@ -417,8 +428,8 @@ async fn replay(src: &Path, initiator: &str) -> Res<()> {
     write(&home, "fixture-marker", "isolated-replay")?;
     let fixture: Value =
         serde_json::from_slice(&fs::read(src.join("test/fixtures/factory-scenario.json"))?)?;
-    let mut coach = Lane::open("coach", &root, &fixture["cases"]).await?;
-    let mut engineer = Lane::open("engineer", &root, &fixture["cases"]).await?;
+    let mut coach = Lane::open(Job::Contract, &root, &fixture["cases"]).await?;
+    let mut engineer = Lane::open(Job::Converters, &root, &fixture["cases"]).await?;
     let config = invoke(src, &home, initiator, "prepare", &coach, &engineer).await?;
     coach.authorize(&config["plan"]["batches"][0], &json!([]), true)?;
     // Time the first accepted goal through readback of the final receipt.
@@ -509,8 +520,8 @@ async fn no_fallback(src: &Path, initiator: &str) -> Res<()> {
     write(&home, "fixture-marker", "isolated-replay")?;
     let fixture: Value =
         serde_json::from_slice(&fs::read(src.join("test/fixtures/factory-scenario.json"))?)?;
-    let mut coach = Lane::open("coach", &root, &fixture["cases"]).await?;
-    let mut engineer = Lane::open("engineer", &root, &fixture["cases"]).await?;
+    let mut coach = Lane::open(Job::Contract, &root, &fixture["cases"]).await?;
+    let mut engineer = Lane::open(Job::Converters, &root, &fixture["cases"]).await?;
     let config = invoke(src, &home, initiator, "prepare", &coach, &engineer).await?;
     coach.authorize(&config["plan"]["batches"][0], &json!([]), false)?;
     let start = invoke(src, &home, initiator, "start", &coach, &engineer).await?;

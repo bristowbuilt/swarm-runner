@@ -67,7 +67,63 @@ for f in tests/*.sh; do
 done
 exit $rc"#;
 
-const GOALS: [&str; 3] = [
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Job {
+    Contract,
+    Converters,
+    CoachBatch,
+    Extraction,
+}
+
+impl Job {
+    pub(super) fn owner(self) -> &'static str {
+        match self {
+            Self::Contract | Self::CoachBatch => "coach",
+            Self::Converters | Self::Extraction => "engineer",
+        }
+    }
+
+    pub(super) fn ids(self) -> &'static [usize] {
+        match self {
+            Self::Contract => &[1],
+            Self::Converters => &[2, 3],
+            Self::CoachBatch => &[1, 2],
+            Self::Extraction => &[2],
+        }
+    }
+
+    pub(super) fn scope(self, id: usize) -> Vec<String> {
+        let mut files = vec![product(id).0.into()];
+        if self != Self::Extraction {
+            files.push(format!("tests/t{id}.sh"));
+        }
+        files
+    }
+}
+
+pub(super) fn seed_extraction(repo: &Path) -> super::Res<()> {
+    write(repo, "json.py", JSON)?;
+    write(repo, "tests/t2.sh", &script(2))
+}
+
+fn script(id: usize) -> String {
+    let (name, _, format) = product(id);
+    TESTS
+        .replace("KIND", &id.to_string())
+        .replace("FILE", name)
+        .replace("FORMAT", format)
+}
+
+const EXTRACTED: &str = r#"def fields(line):
+    number, name = line.split('|')
+    return int(number), name
+
+def convert(line):
+    number, name = fields(line)
+    return {"id":number, "name":name}
+"#;
+
+pub(super) const GOALS: [&str; 3] = [
     "Define versioned pipe grammar and reject malformed records",
     "Emit JSON and reject malformed records",
     "Escape CSV names and reject malformed records",
@@ -117,8 +173,8 @@ fn target(req: &TurnRequest) -> usize {
     }
 }
 
-fn planning(req: &TurnRequest, coach: bool) -> Value {
-    let ids: &[usize] = if coach { &[1] } else { &[2, 3] };
+fn planning(req: &TurnRequest, job: Job) -> Value {
+    let ids = job.ids();
     if req.prompt.contains("tool `submit_spec_brief`") {
         let requirements = ids
             .iter()
@@ -131,8 +187,7 @@ fn planning(req: &TurnRequest, coach: bool) -> Value {
             "existing_patterns":[],"non_goals":["No live services"]});
     }
     let tickets=ids.iter().map(|i|{
-        let name=product(*i).0;
-        json!({"id":format!("t{i}"),"title":GOALS[i-1],"goal":GOALS[i-1],"owned_paths":[name,format!("tests/t{i}.sh")],
+        json!({"id":format!("t{i}"),"title":GOALS[i-1],"goal":GOALS[i-1],"owned_paths":job.scope(*i),
             "covers_requirements":[format!("R{i}")],"must_haves":[format!("R{i}: Reject malformed records"),"Match exact fixture output"],
             "acceptance_scenarios":scenarios(*i)})
     }).collect::<Vec<_>>();
@@ -168,9 +223,9 @@ fn repaired() -> String {
         .replace(r"rstrip('\n')", r"removesuffix('\r\n')")
 }
 
-fn response(req: &TurnRequest, coach: bool, csv_attempt: &AtomicUsize) -> super::Res<Value> {
+fn response(req: &TurnRequest, job: Job, csv_attempt: &AtomicUsize) -> super::Res<Value> {
     let id = target(req);
-    let (name, source, format) = product(id);
+    let (name, source, _) = product(id);
     let test = format!("tests/t{id}.sh");
     let ws = Path::new(&req.workspace_path);
     assert!(
@@ -185,16 +240,9 @@ fn response(req: &TurnRequest, coach: bool, csv_attempt: &AtomicUsize) -> super:
         .collect::<Vec<_>>();
     let files = reviewed(req);
     Ok(match (req.role, req.lens) {
-        (RoleId::Coordinator, _) => planning(req, coach),
+        (RoleId::Coordinator, _) => planning(req, job),
         (RoleId::SpecAuthor, _) => {
-            write(
-                ws,
-                &test,
-                &TESTS
-                    .replace("KIND", &id.to_string())
-                    .replace("FILE", name)
-                    .replace("FORMAT", format),
-            )?;
+            write(ws, &test, &script(id))?;
             json!({"test_paths":[test],"scenario_tests":cases})
         }
         (RoleId::Builder, _) if req.member.as_str().starts_with("fix-") => {
@@ -205,9 +253,16 @@ fn response(req: &TurnRequest, coach: bool, csv_attempt: &AtomicUsize) -> super:
         }
         (RoleId::Builder, _) => {
             let broken = id == 3 && csv_attempt.fetch_add(1, Ordering::SeqCst) == 0;
-            write(ws, name, if broken { BAD_CSV } else { source })?;
-            if coach {
-                write(ws, &test, &TESTS.replace("KIND", "1"))?;
+            let implementation = if broken {
+                BAD_CSV
+            } else if job == Job::Extraction {
+                EXTRACTED
+            } else {
+                source
+            };
+            write(ws, name, implementation)?;
+            if job.owner() == "coach" {
+                write(ws, &test, &script(id))?;
             }
             json!({"summary":"Implemented format behavior","scenario_tests":cases})
         }
@@ -228,14 +283,17 @@ fn response(req: &TurnRequest, coach: bool, csv_attempt: &AtomicUsize) -> super:
                     (1..=3).map(product).find(|(name, _, _)| *name == file)
                 {
                     let actual = std::fs::read_to_string(ws.join(file))?;
-                    if file == "csv_converter.py" && actual == repaired() {
+                    if job == Job::Extraction {
+                        assert_eq!(actual, EXTRACTED);
+                    } else if file == "csv_converter.py" && actual == repaired() {
                         assert!(round_trips_cr(ws)?);
                     } else {
                         assert_eq!(actual, expected);
                     }
                 }
             }
-            if !coach && req.driver == DriverKind::ClaudeCli && !round_trips_cr(ws)? {
+            if job == Job::Converters && req.driver == DriverKind::ClaudeCli && !round_trips_cr(ws)?
+            {
                 json!({"findings":[
                     {"severity":"P1","file_path":"csv_converter.py","summary":"CR in a quoted name is silently stripped"},
                     {"severity":"P1","file_path":"csv_converter.py","summary":"Bare carriage return in A CR B corrupts the CSV"},
@@ -257,10 +315,10 @@ pub(super) struct Audit {
     pub replacements: AtomicUsize,
 }
 
-pub(super) fn driver(coach: bool, audit: Arc<Audit>) -> Arc<MockDriverExecutor> {
+pub(super) fn driver(job: Job, audit: Arc<Audit>) -> Arc<MockDriverExecutor> {
     Arc::new(MockDriverExecutor::with_handler(move |req| {
         audit.turns.fetch_add(1, Ordering::SeqCst);
-        if coach && req.lens == Some(VerifierLens::BlindJudge) {
+        if job == Job::Contract && req.lens == Some(VerifierLens::BlindJudge) {
             if req.driver == DriverKind::ClaudeCli {
                 audit.outages.fetch_add(1, Ordering::SeqCst);
                 let mut exhausted = MockDriverExecutor::completed(
@@ -282,7 +340,7 @@ pub(super) fn driver(coach: bool, audit: Arc<Audit>) -> Arc<MockDriverExecutor> 
             }
         }
         let reply =
-            response(req, coach, &audit.csv).map_err(|e| DriverError::Protocol(e.to_string()))?;
+            response(req, job, &audit.csv).map_err(|e| DriverError::Protocol(e.to_string()))?;
         Ok(MockDriverExecutor::completed(
             &format!("fixture-{}", req.member),
             &reply.to_string(),

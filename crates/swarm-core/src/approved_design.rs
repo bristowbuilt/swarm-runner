@@ -428,6 +428,16 @@ impl ApprovedDesign {
     #[must_use]
     pub fn matches_delivery(&self, scope: &crate::delivery::DeliveryScope) -> bool {
         let source = self.source();
+        if let crate::delivery::Verification::Extraction { tests } = &scope.verification
+            && tests.keys().any(|path| {
+                self.design
+                    .scope
+                    .iter()
+                    .any(|owned| crate::paths::paths_overlap(owned, path))
+            })
+        {
+            return false;
+        }
         source.base == scope.base_sha.as_str()
             && source.policy_revision == scope.policy_version
             && self.design_revision == scope.design_revision

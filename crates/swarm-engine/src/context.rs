@@ -126,7 +126,14 @@ pub(crate) fn start_run(
 ) -> RunRuntime {
     let (tx, rx) = mpsc::unbounded_channel();
     let state = parts.snapshot.state;
-    let prepared = parts.prepared;
+    let mut prepared = parts.prepared;
+    // Owner-supplied characterization suites are part of the harness,
+    // including on restart and during subsequent council repairs.
+    if let Some(tests) = parts.snapshot.characterization() {
+        prepared.protected_check_paths.extend(tests.keys().cloned());
+        prepared.protected_check_paths.sort();
+        prepared.protected_check_paths.dedup();
+    }
     let ctx = Arc::new(RunCtx {
         shared: Arc::clone(shared),
         run_id: id.run_id,
