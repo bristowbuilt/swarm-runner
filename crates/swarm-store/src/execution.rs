@@ -92,15 +92,31 @@ impl Binding {
                     self.policy["issue_requirements"].clone(),
                 )
                 .map_err(|_err| conflict("missing approved issue set"))?;
-            if self.identity["base_sha"] != scope.base_sha.as_str()
-                || self.identity["policy_version"] != scope.policy_version
-                || self.identity["brief_revision"] != scope.design_revision
-                || !self.identity["issue_uuid"]
-                    .as_str()
-                    .is_some_and(|id| scope.issues.contains_key(id))
-                || !scope.matches(&declared)
+            if self.identity["base_sha"] != scope.base_sha.as_str() {
+                return Err(conflict("delivery scope base differs from admission"));
+            }
+            if self.identity["policy_version"] != scope.policy_version {
+                return Err(conflict(
+                    "delivery scope policy version differs from admission",
+                ));
+            }
+            if self.identity["brief_revision"] != scope.design_revision {
+                return Err(conflict(
+                    "delivery scope brief revision differs from admission",
+                ));
+            }
+            if !self.identity["issue_uuid"]
+                .as_str()
+                .is_some_and(|id| scope.issues.contains_key(id))
             {
-                return Err(conflict("approved delivery scope does not match admission"));
+                return Err(conflict(
+                    "primary issue is not in the approved delivery scope",
+                ));
+            }
+            if !scope.matches(&declared) {
+                return Err(conflict(
+                    "delivery scope requirements differ from admission",
+                ));
             }
         }
         let decode = |key: &str| policy.get(key).cloned();

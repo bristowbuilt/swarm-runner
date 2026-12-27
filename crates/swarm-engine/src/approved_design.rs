@@ -83,6 +83,14 @@ fn approved(
         return Ok(None);
     };
     let found = designs.decode(key, revision)?;
+    if let Some(design) = &found
+        && !bound
+            .delivery_scope
+            .as_deref()
+            .is_some_and(|s| design.matches_delivery(s))
+    {
+        return Err(conflict("delivery scope differs from the approved design"));
+    }
     if let Some(formal) = found.as_ref().and_then(|d| d.design.formal.as_ref())
         && !bound
             .formal_proof
@@ -96,18 +104,31 @@ fn approved(
     Ok(found)
 }
 
-/// `design.formal.proof` is prose, so look for each target path up to its extension. That also
-/// accepts the common `Model.{tla,cfg}` spelling.
+/// Require both exact files, or a same-stem brace pair. A prefix alone
+/// could name an unrelated check or omit the approved configuration.
 fn names_target(proof: &str, target: &FormalProofSpec) -> bool {
-    let named = |path: &str, ext: &str| {
-        path.strip_suffix(ext)
-            .is_some_and(|stem| proof.contains(&format!("{stem}.")))
+    let named = |path: &str| {
+        proof.match_indices(path).any(|(index, _)| {
+            let before = proof[..index].chars().next_back();
+            let after = &proof[index + path.len()..];
+            before.is_none_or(|c| c.is_whitespace() || "([{`'\"=:,".contains(c))
+                && after
+                    .strip_prefix('.')
+                    .unwrap_or(after)
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || ")]}`'\",:;".contains(c))
+        })
     };
     match target {
         FormalProofSpec::TlaPair { tla_path, cfg_path } => {
-            named(tla_path, ".tla") && named(cfg_path, ".cfg")
+            (named(tla_path) && named(cfg_path))
+                || tla_path.strip_suffix(".tla").is_some_and(|stem| {
+                    cfg_path.strip_suffix(".cfg") == Some(stem)
+                        && named(&format!("{stem}.{{tla,cfg}}"))
+                })
         }
-        FormalProofSpec::BaseScript { script_path } => proof.contains(script_path),
+        FormalProofSpec::BaseScript { script_path } => named(script_path),
     }
 }
 
@@ -147,24 +168,39 @@ fn bind_current(
 /// an approval stays legal for any issue that no active design in its repository covers.
 fn guard_unbound(home: &Path, binding: &Binding) -> Result<(), EngineError> {
     let data = rigour_floor::resources(home)?;
-    let Some(designs) = &data.approved_designs else {
-        return Ok(());
-    };
+    check_catalog(&data.approvals, data.approved_designs.as_ref(), binding)
+}
+
+/// A previously unbound claim cannot launch or resume a newly approved
+/// issue through its old claim. Other unrelated approvals stay isolated.
+pub(crate) fn check_catalog<K>(
+    approvals: &BTreeMap<K, swarm_core::rigour_contract::TrustedApprovalRecord>,
+    designs: Option<&Designs>,
+    binding: &Binding,
+) -> Result<(), EngineError> {
+    revalidate(designs, binding)?;
     if binding.approved_design()?.is_some() {
         return Ok(());
     }
-    if binding.rigour_binding_or_legacy()?.approval_ref.is_some() {
+    let bound = binding.rigour_binding_or_legacy()?;
+    if bound.delivery_scope.is_some() {
+        return Err(conflict("delivery approval requires its original design"));
+    }
+    let Some(designs) = designs else {
+        return Ok(());
+    };
+    if bound.approval_ref.is_some() {
         return Err(conflict("the selected approval has no design entry"));
     }
     let context = crate::actions::resources::context(binding)?;
-    for record in data.approvals.values() {
+    for record in approvals.values() {
         if record.active
             && record.repo_id == context.repo_id
             && let Some(design) = designs.decode(&record.approval_ref, &record.design_revision)?
-            && design
-                .source()
-                .issues
-                .contains_key(context.issue_uuid.as_str())
+            && design.source().issues.keys().any(|id| {
+                id == context.issue_uuid.as_str()
+                    || binding.policy["issue_requirements"].get(id).is_some()
+            })
         {
             return Err(conflict(
                 "this issue needs its approval_ref and design_revision",

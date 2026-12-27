@@ -84,6 +84,13 @@ impl Binding {
                 return Err(conflict(reason));
             }
         }
+        if !rigour
+            .delivery_scope
+            .as_deref()
+            .is_some_and(|s| bound.matches_delivery(s))
+        {
+            return Err(conflict("delivery scope differs from the approved design"));
+        }
         Ok(Some(bound))
     }
 

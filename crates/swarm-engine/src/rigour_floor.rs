@@ -232,6 +232,15 @@ pub async fn resolve_ordinary_floor(
 pub async fn resolve_scoped_floor(
     req: ScopedFloorRequest<'_>,
 ) -> Result<BoundRigourMetadata, EngineError> {
+    scoped_current(req, None).await
+}
+
+/// Use one inventory snapshot for policy, design and approval. A cached
+/// binding cannot authorize its own policy after a restart or at delivery.
+async fn scoped_current(
+    req: ScopedFloorRequest<'_>,
+    binding: Option<&Binding>,
+) -> Result<BoundRigourMetadata, EngineError> {
     let data = resources(req.hub_home)?;
     let policy = data
         .repos
@@ -239,6 +248,13 @@ pub async fn resolve_scoped_floor(
         .map(|r| &r.policy);
     if policy != Some(req.policy) {
         return Err(conflict("approved resource policy changed"));
+    }
+    if let Some(binding) = binding {
+        crate::approved_design::check_catalog(
+            &data.approvals,
+            data.approved_designs.as_ref(),
+            binding,
+        )?;
     }
     scoped(req, Approvals::Live(&data.approvals)).await
 }
@@ -285,7 +301,7 @@ pub(crate) async fn revalidate_binding(
     };
     let mut current = match inventory {
         Some(catalog) => scoped(req, Approvals::Live(catalog)).await?,
-        None => resolve_scoped_floor(req).await?,
+        None => scoped_current(req, Some(binding)).await?,
     };
     if binding.policy.get("rigour_binding").is_none() {
         current.minimum_rigour = current.minimum_rigour.max(Rigour::Standard);

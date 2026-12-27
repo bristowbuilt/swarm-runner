@@ -67,7 +67,19 @@ for f in tests/*.sh; do
 done
 exit $rc"#;
 
-const SCENARIOS: [&str; 3] = ["plain record", "quoted name", "invalid record"];
+const GOALS: [&str; 3] = [
+    "Define versioned pipe grammar and reject malformed records",
+    "Emit JSON and reject malformed records",
+    "Escape CSV names and reject malformed records",
+];
+
+fn scenarios(id: usize) -> [String; 3] {
+    [
+        format!("R{id}: {}", GOALS[id - 1]),
+        "quoted name".into(),
+        "invalid record".into(),
+    ]
+}
 
 fn reviewed(req: &TurnRequest) -> Vec<String> {
     req.prompt
@@ -107,24 +119,22 @@ fn target(req: &TurnRequest) -> usize {
 
 fn planning(req: &TurnRequest, coach: bool) -> Value {
     let ids: &[usize] = if coach { &[1] } else { &[2, 3] };
-    let goals = [
-        "Define versioned pipe grammar and reject malformed records",
-        "Emit JSON and reject malformed records",
-        "Escape CSV names and reject malformed records",
-    ];
     if req.prompt.contains("tool `submit_spec_brief`") {
         let requirements = ids
             .iter()
-            .map(|i| json!({"id":format!("R{i}"),"summary":goals[i-1],"source":"goal"}))
+            .map(|i| json!({"id":format!("R{i}"),"summary":GOALS[i-1],"source":format!("F-{i}")}))
             .collect::<Vec<_>>();
-        return json!({"requirements":requirements,"invariants":[{"id":"I1","rule":"Reject malformed records","source":"goal"}],
+        let invariants = ids.iter()
+            .map(|i| json!({"id":format!("R{i}"),"rule":"Reject malformed records","source":format!("F-{i}")}))
+            .collect::<Vec<_>>();
+        return json!({"requirements":requirements,"invariants":invariants,
             "existing_patterns":[],"non_goals":["No live services"]});
     }
     let tickets=ids.iter().map(|i|{
         let name=product(*i).0;
-        json!({"id":format!("t{i}"),"title":goals[i-1],"goal":goals[i-1],"owned_paths":[name,format!("tests/t{i}.sh")],
-            "covers_requirements":[format!("R{i}")],"must_haves":["Reject malformed records","Match exact fixture output"],
-            "acceptance_scenarios":SCENARIOS})
+        json!({"id":format!("t{i}"),"title":GOALS[i-1],"goal":GOALS[i-1],"owned_paths":[name,format!("tests/t{i}.sh")],
+            "covers_requirements":[format!("R{i}")],"must_haves":[format!("R{i}: Reject malformed records"),"Match exact fixture output"],
+            "acceptance_scenarios":scenarios(*i)})
     }).collect::<Vec<_>>();
     json!({"tickets":tickets})
 }
@@ -163,7 +173,12 @@ fn response(req: &TurnRequest, coach: bool, csv_attempt: &AtomicUsize) -> super:
     let (name, source, format) = product(id);
     let test = format!("tests/t{id}.sh");
     let ws = Path::new(&req.workspace_path);
-    let cases = SCENARIOS
+    assert!(
+        req.prompt.contains("## Approved design"),
+        "missing design for {:?}",
+        req.role
+    );
+    let cases = scenarios(id)
         .iter()
         .zip(["test_plain", "test_quoted", "test_invalid"])
         .map(|(sc, t)| json!({"scenario":sc,"test":t}))

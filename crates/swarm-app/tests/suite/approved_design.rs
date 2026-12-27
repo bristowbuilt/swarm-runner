@@ -93,6 +93,45 @@ const BAD_REQUESTS: [(&str, Edit); 8] = [
     }),
 ];
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn design_and_independent_delivery_must_agree_before_claim() -> Res<()> {
+    let e = Env::open().await?;
+    for field in [
+        "delivery_scope",
+        "approved_designs",
+        "issue",
+        "text_id",
+        "proof",
+    ] {
+        let mut inventory = e.with_design(&e.entry())?;
+        let approval = &mut inventory["approvals"]["apr-1"];
+        match field {
+            "delivery_scope" => {
+                approval.as_object_mut().ok_or("approval")?.remove(field);
+            }
+            "approved_designs" => {
+                inventory.as_object_mut().ok_or("resources")?.remove(field);
+            }
+            "issue" => {
+                approval["delivery_scope"]["issues"]
+                    .as_object_mut()
+                    .ok_or("issues")?
+                    .remove(ISSUE_B);
+            }
+            "text_id" => approval["delivery_scope"]["issues"][ISSUE_A] = json!(["A-R1", "R9"]),
+            _ => {
+                inventory["approved_designs"]["apr-1"]["design"]["formal"]["proof"] =
+                    json!("TLC on .swarm/formal/Rows.txt");
+            }
+        }
+        e.save_inventory(&inventory)?;
+        assert!(e.refused(e.request()).await?, "bad {field}");
+    }
+    assert_eq!(e.driver.requests(), []);
+    e.svc.shutdown().await;
+    Ok(())
+}
+
 async fn only_the_exact_trusted_design_is_admitted() -> Res<()> {
     let e = Env::open().await?;
     for (name, edit) in BAD_ENTRIES {
@@ -116,8 +155,7 @@ async fn only_the_exact_trusted_design_is_admitted() -> Res<()> {
             "\"apr-l\":{\"design\"",
         ),
     ] {
-        let mut all = e.inventory()?;
-        all["approved_designs"] = json!({"apr-1": e.entry()});
+        let all = e.with_design(&e.entry())?;
         let text = all.to_string();
         assert!(text.contains(from), "{name}");
         std::fs::write(e.home.join("resources.json"), text.replace(from, to))?;
@@ -390,6 +428,22 @@ async fn handoffs_and_council_fixes_preserve_approved_assignments() -> Res<()> {
     assert_eq!(done.completed_council_fix_rounds, 2);
     let design = e.binding(&id).await?.approved_design()?.ok_or("unbound")?;
     assert_eq!(done.approved_design.as_deref(), Some(&design));
+
+    // Delivery rechecks the owner inventory after the final judge vote.
+    assert_eq!(done.delivery_blocker(), None);
+    assert_eq!(
+        e.svc.engine().reviewed_result(&id).await?,
+        done.run_root_head
+    );
+    e.provision(&edited(e.entry(), |entry| {
+        entry["design"]["stop"] = json!(["Never."]);
+    }))?;
+    assert!(e.svc.engine().reviewed_result(&id).await.is_err());
+    e.provision(&e.entry())?;
+    assert_eq!(
+        e.svc.engine().reviewed_result(&id).await?,
+        done.run_root_head
+    );
 
     // Only approved files landed, although the first fix added a store.
     let head = done.run_root_head.ok_or("head")?.to_string();

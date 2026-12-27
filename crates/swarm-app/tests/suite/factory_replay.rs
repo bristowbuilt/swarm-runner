@@ -197,7 +197,9 @@ impl Lane {
             "max_cost_usd":10.0,"large_build":false,"prerequisites":pins,
             "recovery":{"auto_rotate_reviewers":fallback,"private_only":["extra_fix_round"],"models":["anthropic/claude-opus-5-6","antigravity/gemini-4-neon-medium","antigravity/gemini-4-neon-high","openai/gpt-6.3-astra","deepseek/deepseek/deepseek-flash"],"owned_paths":source["allowed_paths"],
                 "max_cost_usd":10.0,"direct_principal":who,"private_inbound":format!("{who}-a"),"private_outbound":format!("{who}-b")}});
-        let resources = json!({"capacity":slots,"approvals":{(key):approval},"repos":{(self.repo_id.as_str()):bundle}});
+        let resources = json!({"capacity":slots,"approvals":{(key):approval},
+            "approved_designs":{(key):{"source":source,"design":review["design"]}},
+            "repos":{(self.repo_id.as_str()):bundle}});
         write(&self.hub, "resources.json", &resources.to_string())
     }
 

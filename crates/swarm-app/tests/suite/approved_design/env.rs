@@ -213,7 +213,14 @@ fn respond(req: &TurnRequest, faults: &Shared) -> Result<TurnOutcome, DriverErro
             let found = member == "judge-1-1" && faults.council;
             let finding =
                 json!({"severity": "P1", "file_path": "src/b.txt", "summary": "blank list"});
-            json!({"findings": if found { vec![finding] } else { vec![] }, "reviewed_files": files})
+            let mut report = json!({"findings": if found { vec![finding] } else { vec![] }, "reviewed_files": files});
+            if req.prompt.contains("Every reply must include \"quality\"") {
+                report["quality"] = json!({
+                    "maintainability":"approved", "reuse":"approved",
+                    "regression":if found {"blocked"} else {"approved"}
+                });
+            }
+            report
         }
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => {
             json!({"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "traced"}]})
@@ -412,10 +419,19 @@ impl Env {
         )?)
     }
 
-    pub(super) fn provision(&self, entry: &Value) -> Res<()> {
+    pub(super) fn with_design(&self, entry: &Value) -> Res<Value> {
         let mut all = self.inventory()?;
         all["approved_designs"] = json!({"apr-1": entry});
-        self.save_inventory(&all)
+        all["approvals"]["apr-1"]["delivery_scope"] = json!({
+            "base_sha": self.base, "policy_version": "v1", "design_revision": "rev-1",
+            "issues": {ISSUE_A: ["A-R1","A-R2"], ISSUE_B: ["B-R1"]},
+            "verification": {"kind": "feature"}
+        });
+        Ok(all)
+    }
+
+    pub(super) fn provision(&self, entry: &Value) -> Res<()> {
+        self.save_inventory(&self.with_design(entry)?)
     }
 
     pub(super) fn context(&self, issue: &str) -> Value {

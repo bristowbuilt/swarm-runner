@@ -423,6 +423,23 @@ impl ApprovedDesign {
             .collect()
     }
 
+    /// Public delivery coverage and the planning brief must describe exactly
+    /// the same approved work, even when a caller supplied only one issue ID.
+    #[must_use]
+    pub fn matches_delivery(&self, scope: &crate::delivery::DeliveryScope) -> bool {
+        let source = self.source();
+        source.base == scope.base_sha.as_str()
+            && source.policy_revision == scope.policy_version
+            && self.design_revision == scope.design_revision
+            && source.issues.len() == scope.issues.len()
+            && source.issues.iter().all(|(issue, spec)| {
+                scope.issues.get(issue).is_some_and(|ids| {
+                    let names = ids.iter().collect::<BTreeSet<_>>();
+                    names.len() == ids.len() && names == spec.requirements.keys().collect()
+                })
+            })
+    }
+
     /// The only planning brief this approval permits, before cited repository patterns.
     #[must_use]
     pub fn brief(&self) -> RunSpecBrief {

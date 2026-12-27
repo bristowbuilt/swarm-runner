@@ -99,6 +99,12 @@ proposal that misquotes its source is refused.
       "policy_version": "v1", "active": true, "require_approval_ref": true,
       "base_sha": "0123456789abcdef0123456789abcdef01234567",
       "design_revision": "design-4", "design_floor": "formal",
+      "delivery_scope": {
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "policy_version": "v1", "design_revision": "design-4",
+        "issues": {"71a29442-b59a-4508-99cf-0865702f6301": ["EX-1-R1"]},
+        "verification": {"kind": "feature"}
+      },
       "formal_proof": {
         "kind": "tla_pair", "tla_path": ".swarm/formal/Rows.tla", "cfg_path": ".swarm/formal/Rows.cfg"
       }

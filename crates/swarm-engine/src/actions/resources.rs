@@ -197,6 +197,11 @@ async fn guard(
     {
         return Err(held("policy"));
     }
+    crate::approved_design::check_catalog(
+        &inventory.approvals,
+        inventory.approved_designs.as_ref(),
+        binding,
+    )?;
     let bound = if binding.policy["resource"] == "scope"
         || binding.policy.get("rigour_binding").is_some()
         || !inventory.approvals.is_empty()
@@ -218,7 +223,6 @@ async fn guard(
     } else {
         binding.rigour_binding_or_legacy()?
     };
-    crate::approved_design::revalidate(inventory.approved_designs.as_ref(), binding)?;
     if let Some(run) = hub.get_run(&binding.run_id).await? {
         let cost = run.total_cost_usd.unwrap_or_default();
         if run.rigour != bound.actual_rigour

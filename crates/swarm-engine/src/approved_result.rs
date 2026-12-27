@@ -22,6 +22,7 @@ impl EngineManager {
         let snap = self.snapshot(run).await?;
         let id = run.clone();
         let record = self.hub().execution_read(move |r| r.by_run(&id)).await?;
+        crate::approved_design::check_snapshot(&snap, record.as_ref().map(|r| &r.binding))?;
         if let Some(record) = &record {
             let bound = record.binding.rigour_binding_or_legacy()?;
             if snap.delivery_scope != bound.delivery_scope {
@@ -105,10 +106,13 @@ pub(crate) async fn verify_repository(
     }
     // A complete coverage claim must also describe the actual diff, including
     // generated entries. Never trust just the reviewer's file count.
-    let files = changed_files_between(path, entry.base_sha.as_str(), head.as_str())
-        .await?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let files = changed_files_between(path, entry.base_sha.as_str(), head.as_str()).await?;
+    if let Some(design) = &snap.approved_design {
+        design
+            .check_changed_paths(&files)
+            .map_err(|_err| changed())?;
+    }
+    let files = files.into_iter().collect::<BTreeSet<_>>();
     let round = snap.council.as_ref().ok_or_else(changed)?;
     for review in round.judge_coverage.values() {
         if review

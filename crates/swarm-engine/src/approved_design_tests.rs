@@ -115,6 +115,10 @@ fn a_formal_proof_names_every_file_of_its_target() {
         ),
         ("TLC on .swarm/formal/Rows.{tla,cfg}", &pair, true),
         ("TLC on .swarm/formal/RowsFast.tla", &pair, false),
+        ("TLC on .swarm/formal/Rows.tla", &pair, false),
+        ("TLC on .swarm/formal/Rows.txt", &pair, false),
+        ("TLC on other/.swarm/formal/Rows.{tla,cfg}", &pair, false),
+        ("Run .swarm/formal/check-unrelated", &script, false),
         ("TLC on Rows", &pair, false),
         ("Run .swarm/formal/check", &script, true),
         ("Run the check", &script, false),
@@ -161,6 +165,9 @@ fn an_unbound_claim_is_refused_only_for_work_a_design_covers() -> R {
     ])?;
     assert!(check(&live, ISSUE, None)?.contains("needs its approval_ref"));
     assert_eq!(check(&live, OTHER, None)?, "ok");
+    let mut hidden = claim(OTHER, None)?;
+    hidden.policy["issue_requirements"] = json!({ISSUE:["R1"]});
+    assert!(guard_unbound(live.path(), &hidden).is_err());
     assert!(check(&live, OTHER, Some("apr-2"))?.contains("no design entry"));
     // An unreadable active entry might cover this issue, so it holds unbound claims as well.
     let broken = home(&[("apr-1", "repo-1", true, Some(json!({})))])?;
@@ -176,6 +183,12 @@ fn a_claim_is_held_once_its_trusted_entry_differs() -> R {
         |entry: Value| -> R<Designs> { Ok(serde_json::from_value(json!({"apr-1": entry}))?) };
     let approved = home(&[("apr-1", "repo-1", true, Some(entry(ISSUE)))])?;
     let mut bound = claim(ISSUE, Some("apr-1"))?;
+    assert!(bind(approved.path(), &mut bound.clone(), None).is_err());
+    bound.policy["issue_requirements"] = json!({ISSUE:["R1"]});
+    bound.policy["rigour_binding"]["delivery_scope"] = json!({
+        "base_sha":"0".repeat(40), "policy_version":"v1","design_revision":"rev-1",
+        "issues":{ISSUE:["R1"]}, "verification":{"kind":"feature"}
+    });
     bind(approved.path(), &mut bound, None)?;
     assert_eq!(reason(revalidate(Some(&load(entry(ISSUE))?), &bound)), "ok");
     let mut edited = entry(ISSUE);
@@ -185,6 +198,8 @@ fn a_claim_is_held_once_its_trusted_entry_differs() -> R {
     }
     // A repeated request keeps the claim it made: bound stays bound, unbound stays unbound.
     let mut again = claim(ISSUE, Some("apr-1"))?;
+    again.policy["issue_requirements"] = bound.policy["issue_requirements"].clone();
+    again.policy["rigour_binding"] = bound.policy["rigour_binding"].clone();
     bind(approved.path(), &mut again, Some(&bound))?;
     assert_eq!(again, bound);
     let withdrawn = home(&[("apr-1", "repo-1", true, None)])?;
@@ -195,7 +210,7 @@ fn a_claim_is_held_once_its_trusted_entry_differs() -> R {
     let mut again = legacy.clone();
     bind(approved.path(), &mut again, Some(&legacy))?;
     assert_eq!(again, legacy);
-    assert!(reason(revalidate(Some(&load(entry(ISSUE))?), &legacy)).contains("held"));
+    assert!(revalidate(Some(&load(entry(ISSUE))?), &legacy).is_err());
     Ok(())
 }
 
@@ -213,6 +228,7 @@ fn the_documented_sample_is_accepted() -> R {
     let mut bound = bound(Some(record.approval_ref.as_str()))?;
     bound.design_revision = Some(record.design_revision.clone());
     bound.formal_proof.clone_from(&record.formal_proof);
+    bound.delivery_scope.clone_from(&record.delivery_scope);
     let design = approved(data.approved_designs.as_ref(), &bound)?.ok_or("no design")?;
     assert_eq!(design.source().repo, record.repo_id.as_str());
     assert_eq!(design.source().base, record.base_sha.as_str());

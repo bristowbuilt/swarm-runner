@@ -67,6 +67,7 @@ pub struct DeliveryScope {
     pub base_sha: CommitSha,
     pub policy_version: String,
     pub design_revision: String,
+    #[serde(deserialize_with = "crate::approved_design::unique_map")]
     pub issues: BTreeMap<String, Vec<String>>,
     pub verification: Verification,
 }
@@ -284,9 +285,23 @@ impl RunSnapshot {
             .filter(|(_, p)| passed(p))
     }
 
+    fn preserves_design(&self) -> bool {
+        self.approved_design.as_ref().is_none_or(|design| {
+            self.delivery_scope
+                .as_deref()
+                .is_some_and(|s| design.matches_delivery(s))
+                && self.approval_ref.as_ref() == Some(&design.approval_ref)
+                && self.minimum_rigour.is_some_and(|r| r >= design.design.mode)
+                && design.check_snapshot(self).is_ok()
+        })
+    }
+
     /// Recomputed on the current snapshot for completion, application and projection.
     /// Earlier unbound runs keep their original completion rules.
     pub fn delivery_blocker(&self) -> Option<&'static str> {
+        if !self.preserves_design() {
+            return Some("delivery must preserve the approved planning and verification scope");
+        }
         let scope = self.delivery_scope.as_ref()?;
         if !scope.valid(self.rigour)
             || self.minimum_rigour.is_none_or(|min| min > self.rigour)

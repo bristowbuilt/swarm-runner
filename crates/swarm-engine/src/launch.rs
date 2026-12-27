@@ -302,11 +302,7 @@ async fn trusted_floor(
         let bound = if allow_missing_inventory && !home.join("resources.json").try_exists()? {
             rigour_floor::revalidate_parked(home, path, binding, &c, &policy).await?
         } else {
-            let bound =
-                rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?;
-            let designs = rigour_floor::resources(home)?.approved_designs;
-            approved_design::revalidate(designs.as_ref(), binding)?;
-            bound
+            rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?
         };
         if c.repo_id != repo.id || &c.base_sha != base_sha || bound.actual_rigour != requested {
             return Err(EngineError::Conflict("scoped launch mismatch".into()));

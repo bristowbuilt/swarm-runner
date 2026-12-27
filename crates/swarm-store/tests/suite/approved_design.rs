@@ -45,14 +45,14 @@ fn claim(id: &str, approval: &str, revision: &str, supersedes: Option<&str>) -> 
             "workspace_id": "ws", "repo_id": "repo-a", "issue_uuid": ISSUE,
             "base_sha": "a".repeat(40), "policy_version": "v1", "brief_revision": revision
         }),
-        policy: json!({"resource": "scope"}),
+        policy: json!({"resource": "scope", "issue_requirements": {ISSUE: ["R1"]}}),
     };
-    binding.set_rigour_binding(&formal_meta(
-        approval,
-        revision,
-        Some(tla_proof()),
-        supersedes,
-    )?)?;
+    let mut meta = formal_meta(approval, revision, Some(tla_proof()), supersedes)?;
+    meta.delivery_scope = Some(serde_json::from_value(json!({
+        "base_sha":"a".repeat(40), "policy_version":"v1", "design_revision":revision,
+        "issues": {ISSUE: ["R1"]}, "verification":{"kind":"feature"}
+    }))?);
+    binding.set_rigour_binding(&meta)?;
     Ok(binding)
 }
 
@@ -66,7 +66,13 @@ fn a_claim_carries_the_design_it_was_approved_for() -> TestResult {
     assert_eq!(binding.policy["issue_requirements"], json!({ISSUE: ["R1"]}));
 
     // Every field that ties the claim to its approval is checked again on each read.
-    let edits: [(&str, Edit); 10] = [
+    let edits: [(&str, Edit); 12] = [
+        ("delivery scope", |b| {
+            b.policy["rigour_binding"]["delivery_scope"] = Value::Null;
+        }),
+        ("delivery scope", |b| {
+            b.policy["rigour_binding"]["delivery_scope"]["issues"][ISSUE] = json!(["R2"]);
+        }),
         ("repository", |b| b.identity["repo_id"] = json!("repo-b")),
         ("base", |b| b.identity["base_sha"] = json!("b".repeat(40))),
         ("policy version", |b| {
