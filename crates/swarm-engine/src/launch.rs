@@ -15,7 +15,7 @@ use swarm_core::controls::Actor;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use swarm_core::paths::protected_check_paths;
 use swarm_core::ports::DriverKind;
-use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
+use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
 use swarm_core::ticket::Ticket;
 use swarm_core::types::{Rigour, SandboxMode};
 use swarm_git::RunWorkspaces;
@@ -285,6 +285,7 @@ async fn trusted_floor(
     base_sha: &CommitSha,
     requested: Rigour,
     binding: Option<&swarm_store::execution::Binding>,
+    allow_missing_inventory: bool,
 ) -> Result<BoundRigourMetadata, EngineError> {
     let home = &shared.opts.hub_home;
     let path = Path::new(&repo.path);
@@ -297,8 +298,11 @@ async fn trusted_floor(
                 .unwrap_or(&binding.policy)
                 .clone(),
         )?;
-        let bound =
-            rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?;
+        let bound = if allow_missing_inventory && !home.join("resources.json").try_exists()? {
+            rigour_floor::revalidate_parked(home, path, binding, &c, &policy).await?
+        } else {
+            rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?
+        };
         if c.repo_id != repo.id || &c.base_sha != base_sha || bound.actual_rigour != requested {
             return Err(EngineError::Conflict("scoped launch mismatch".into()));
         }
@@ -398,6 +402,7 @@ async fn launch_floor(
         base_sha,
         req.spec.rigour,
         permit.map(|p| &p.binding),
+        false,
     )
     .await
 }
@@ -606,7 +611,15 @@ pub(crate) async fn resume(
     let id = entry.id.clone();
     let record = shared.hub.execution_read(move |r| r.by_run(&id)).await?;
     let binding = record.as_ref().map(|r| &r.binding);
-    let bound = trusted_floor(shared, &repo, &entry.base_sha, entry.rigour, binding).await?;
+    let bound = trusted_floor(
+        shared,
+        &repo,
+        &entry.base_sha,
+        entry.rigour,
+        binding,
+        snapshot.state == RunState::Paused,
+    )
+    .await?;
     let legacy = binding.is_some_and(|b| b.policy.get("rigour_binding").is_none());
     rigour_floor::check_snapshot(&snapshot, &bound, legacy)?;
     let repo_path = Path::new(&repo.path);

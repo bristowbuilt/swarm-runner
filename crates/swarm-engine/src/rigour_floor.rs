@@ -113,11 +113,16 @@ fn agree<T: Eq>(a: Option<T>, b: Option<T>) -> Result<Option<T>, EngineError> {
     Ok(a.or(b))
 }
 
+enum Approvals<'a> {
+    Live(&'a Catalog),
+    Parked(&'a BoundRigourMetadata),
+}
+
 async fn resolve(
     req: OrdinaryFloorRequest<'_>,
     scope: Option<&ScopedFloorRequest<'_>>,
     policy: Option<&Policy>,
-    approvals: &Catalog,
+    approvals: Approvals<'_>,
 ) -> Result<BoundRigourMetadata, EngineError> {
     let repo_floor = swarm_checks::load_repo_config_at_base(req.repo_path, req.base_sha)
         .await?
@@ -142,6 +147,21 @@ async fn resolve(
         proof = agree(proof, p.formal_proof.as_ref())?;
     }
     let default = default.cloned().map(ApprovalRef::try_from).transpose()?;
+    let approvals = match approvals {
+        Approvals::Live(catalog) => catalog,
+        Approvals::Parked(bound) => {
+            // The unavailable design may have raised the pinned floor. Keep
+            // that commitment for cleanup only; renewal requires live approval.
+            if bound.minimum_rigour < Rigour::effective_floor(repo_floor, minimum, None)
+                || bound.design_revision.is_none()
+                || proof.is_some() && proof != bound.formal_proof.as_ref()
+                || req.requested == Rigour::Formal && bound.formal_proof.is_none()
+            {
+                return Err(conflict("trusted rigour or approval changed"));
+            }
+            return Ok(bound.clone());
+        }
+    };
     let query = ApprovalQuery {
         repo_id: req.repo_id,
         workspace_id: scope.map(|s| s.context.workspace_id.as_str()),
@@ -198,7 +218,7 @@ pub async fn resolve_ordinary_floor(
 ) -> Result<BoundRigourMetadata, EngineError> {
     let data = resources(req.hub_home)?;
     let policy = data.repos.get(req.repo_id.as_str()).map(|r| &r.policy);
-    resolve(req, None, policy, &data.approvals).await
+    resolve(req, None, policy, Approvals::Live(&data.approvals)).await
 }
 
 pub async fn resolve_scoped_floor(
@@ -212,12 +232,12 @@ pub async fn resolve_scoped_floor(
     if policy != Some(req.policy) {
         return Err(conflict("approved resource policy changed"));
     }
-    scoped(req, &data.approvals).await
+    scoped(req, Approvals::Live(&data.approvals)).await
 }
 
 async fn scoped(
     req: ScopedFloorRequest<'_>,
-    approvals: &Catalog,
+    approvals: Approvals<'_>,
 ) -> Result<BoundRigourMetadata, EngineError> {
     if req.context.policy_version != req.policy.policy_version {
         return Err(conflict("policy version mismatch"));
@@ -256,14 +276,7 @@ pub(crate) async fn revalidate_binding(
         design_revision: bound.design_revision.as_deref(),
     };
     let mut current = match inventory {
-        Some(catalog) => scoped(req, catalog).await?,
-        // A legacy parked run can still be cancelled without inventory. The
-        // resource guard must acquire a live lease before dispatching work.
-        None if binding.policy.get("rigour_binding").is_none()
-            && !home.join("resources.json").try_exists()? =>
-        {
-            scoped(req, &Catalog::new()).await?
-        }
+        Some(catalog) => scoped(req, Approvals::Live(catalog)).await?,
         None => resolve_scoped_floor(req).await?,
     };
     if binding.policy.get("rigour_binding").is_none() {
@@ -273,6 +286,33 @@ pub(crate) async fn revalidate_binding(
         return Err(conflict("trusted rigour or approval changed"));
     }
     Ok(bound)
+}
+
+pub(crate) async fn revalidate_parked(
+    home: &Path,
+    repo: &Path,
+    binding: &Binding,
+    context: &C,
+    policy: &Policy,
+) -> Result<BoundRigourMetadata, EngineError> {
+    let bound = binding.rigour_binding_or_legacy()?;
+    if bound.approval_ref.is_none() {
+        return revalidate_binding(home, repo, binding, context, policy, Some(&Catalog::new()))
+            .await;
+    }
+    scoped(
+        ScopedFloorRequest {
+            hub_home: home,
+            repo_path: repo,
+            context,
+            policy,
+            requested: bound.actual_rigour,
+            approval_ref: bound.approval_ref.as_ref(),
+            design_revision: bound.design_revision.as_deref(),
+        },
+        Approvals::Parked(&bound),
+    )
+    .await
 }
 
 pub(crate) fn check_snapshot(
