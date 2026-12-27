@@ -73,7 +73,131 @@ async fn reject_mutable_suite(lane: &Lane, batch: &Value, req: &Value) -> Res<()
     lane.authorize(batch, &json!([]), true)
 }
 
-async fn run(job: Job, expected: &str) -> Res<()> {
+#[derive(Copy, Clone)]
+enum Landing {
+    Apply,
+    StampLost,
+    MergeReadback,
+}
+
+async fn exercise_landing(
+    lane: &Lane,
+    run: &RunId,
+    context: &Value,
+    r: &Value,
+    mode: Landing,
+) -> Res<()> {
+    let head = r["result_sha"].as_str().ok_or("result")?;
+    let engine = lane.service.engine();
+    let entry = engine.get_run(run).await?;
+    let branch = format!("refs/heads/{}", entry.run_branch);
+    match mode {
+        Landing::Apply => {
+            engine.apply_run(run).await?;
+            assert_eq!(lane.tip()?, head);
+        }
+        Landing::StampLost => {
+            // Simulate a crash immediately after Git succeeds, before the Hub writes its stamp.
+            git(&lane.repo, &["merge", "--ff-only", head])?;
+            assert!(engine.get_run(run).await?.applied_at_utc.is_none());
+            engine.apply_run(run).await?;
+            assert_eq!(lane.tip()?, head);
+        }
+        Landing::MergeReadback => {
+            git(
+                &lane.repo,
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "independent base progress",
+                ],
+            )?;
+            let moved = lane.tip()?;
+            let stale = rpc(lane, "execution_snapshot_v1", context.clone()).await?;
+            assert_eq!(stale["receipt"]["landed"], false, "{stale}");
+            assert_eq!(stale["receipt"]["landing_hold"], "base_moved");
+            assert_eq!(stale["receipt"]["quality"], r["quality"]);
+            assert!(engine.apply_run(run).await.is_err());
+            assert!(engine.reviewed_result(run).await.is_err());
+            assert_eq!(lane.tip()?, moved);
+            assert!(engine.get_run(run).await?.applied_at_utc.is_none());
+            // Identical trees are insufficient. A squash does not include the tested commit.
+            git(&lane.repo, &["merge", "--squash", head])?;
+            git(
+                &lane.repo,
+                &["commit", "-qm", "squash without reviewed history"],
+            )?;
+            assert_eq!(
+                git(&lane.repo, &["rev-parse", "HEAD^{tree}"])?,
+                git(&lane.repo, &["rev-parse", &format!("{head}^{{tree}}")])?
+            );
+            let squash = rpc(lane, "execution_snapshot_v1", context.clone()).await?;
+            assert_eq!(squash["receipt"]["landing_hold"], "base_moved");
+            assert_eq!(squash["receipt"]["landed"], false);
+            assert!(engine.get_run(run).await?.applied_at_utc.is_none());
+            assert!(engine.apply_run(run).await.is_err());
+            // Only the actual merge contains the reviewed commit.
+            git(
+                &lane.repo,
+                &["merge", "--no-ff", "-m", "owner merged outside Hub", head],
+            )?;
+            git(&lane.repo, &["update-ref", "-d", &branch, head])?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_history(
+    lane: &Lane,
+    run: &RunId,
+    context: Value,
+    r: &Value,
+    mode: Landing,
+) -> Res<()> {
+    let head = r["result_sha"].as_str().ok_or("result")?;
+    let engine = lane.service.engine();
+    let branch = format!("refs/heads/{}", engine.get_run(run).await?.run_branch);
+    let landed = rpc(lane, "execution_snapshot_v1", context.clone()).await?;
+    assert_eq!(landed["receipt"]["landed"], true);
+    assert_eq!(landed["receipt"]["quality"], r["quality"]);
+    assert_eq!(
+        landed["receipt"]["issue_evidence"]
+            .as_array()
+            .ok_or("issues")?
+            .len(),
+        lane.job.ids().len()
+    );
+    let stamp = engine
+        .get_run(run)
+        .await?
+        .applied_at_utc
+        .ok_or("lost applied stamp")?;
+    if !matches!(mode, Landing::MergeReadback) {
+        git(&lane.repo, &["update-ref", "-d", &branch, head])?;
+    }
+    assert_eq!(
+        rpc(lane, "execution_snapshot_v1", context.clone()).await?["receipt"],
+        landed["receipt"]
+    );
+    assert_eq!(
+        engine.get_run(run).await?.applied_at_utc.as_ref(),
+        Some(&stamp)
+    );
+    // Revocation prevents *new* delivery. It cannot unland an exact commit
+    // already on the branch or erase that receipt from read-only history.
+    let file = lane.hub.join("resources.json");
+    let mut inventory: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    inventory["approvals"]["approved-1"]["active"] = json!(false);
+    std::fs::write(file, inventory.to_string())?;
+    assert_eq!(
+        rpc(lane, "execution_snapshot_v1", context).await?["receipt"],
+        landed["receipt"]
+    );
+    Ok(())
+}
+
+async fn run(job: Job, expected: &str, mode: Landing) -> Res<()> {
     let temp = tempfile::tempdir()?;
     let cases = json!([
         {"input":"1|Amy","json":{"id":1,"name":"Amy"}},
@@ -142,38 +266,28 @@ async fn run(job: Job, expected: &str) -> Res<()> {
             suite.summary
         );
     }
-    engine.apply_run(&run).await?;
-    assert_eq!(lane.tip()?, head);
-    let landed = rpc(&lane, "execution_snapshot_v1", context.clone()).await?;
-    assert_eq!(landed["receipt"]["landed"], true);
-    assert_eq!(landed["receipt"]["quality"], r["quality"]);
-    assert_eq!(
-        landed["receipt"]["issue_evidence"]
-            .as_array()
-            .ok_or("issues")?
-            .len(),
-        job.ids().len()
-    );
-    // Revocation prevents *new* delivery. It cannot unland an exact commit
-    // already on the branch or erase that receipt from read-only history.
-    let file = lane.hub.join("resources.json");
-    let mut inventory: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-    inventory["approvals"]["approved-1"]["active"] = json!(false);
-    std::fs::write(file, inventory.to_string())?;
-    assert_eq!(
-        rpc(&lane, "execution_snapshot_v1", context).await?["receipt"],
-        landed["receipt"]
-    );
+    exercise_landing(&lane, &run, &context, r, mode).await?;
+    verify_history(&lane, &run, context, r, mode).await?;
     lane.close().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coach_two_issues_share_one_restart_safe_landed_receipt() -> Res<()> {
-    run(Job::CoachBatch, "coach_review").await
+    run(Job::CoachBatch, "coach_review", Landing::Apply).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unchanged_extraction_replays_existing_checks_on_base_and_landed_head() -> Res<()> {
-    run(Job::Extraction, "equivalent").await
+    run(Job::Extraction, "equivalent", Landing::Apply).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_recovers_the_missing_stamp_without_moving_git_again() -> Res<()> {
+    run(Job::Extraction, "equivalent", Landing::StampLost).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn base_drift_preserves_evidence_and_external_merge_recovers_the_stamp() -> Res<()> {
+    run(Job::CoachBatch, "coach_review", Landing::MergeReadback).await
 }

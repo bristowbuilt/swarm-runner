@@ -275,7 +275,9 @@ impl HubStore {
         self.db
             .write(move |conn| {
                 let changed = conn.execute(
-                    "UPDATE runs SET applied_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    "UPDATE runs SET applied_at = COALESCE(applied_at, ?2),
+                        updated_at = CASE WHEN applied_at IS NULL THEN ?2 ELSE updated_at END
+                     WHERE id = ?1",
                     params![id, applied],
                 )?;
                 expect_one(changed, "run", id)

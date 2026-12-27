@@ -28,10 +28,26 @@ pub(crate) async fn check_current_scope(
     Ok(())
 }
 
+/// Only the exact approved starting point permits a new publication.
+/// Git can also prove that an earlier operation already landed the tested head.
+pub(crate) enum Target {
+    AtBase(CommitSha),
+    Contains(CommitSha),
+    Moved,
+}
+
 impl EngineManager {
     /// Only owner actions consume this method. Reading evidence never grants
     /// publication permission. Unscoped historical runs keep their old rules.
     pub async fn reviewed_result(&self, run: &RunId) -> Result<Option<CommitSha>, EngineError> {
+        match self.reviewed_target(run).await? {
+            None => Ok(None),
+            Some(Target::AtBase(head)) => Ok(Some(head)),
+            Some(Target::Contains(_) | Target::Moved) => Err(changed()),
+        }
+    }
+
+    pub(crate) async fn reviewed_target(&self, run: &RunId) -> Result<Option<Target>, EngineError> {
         let snap = self.snapshot(run).await?;
         let id = run.clone();
         let record = self.hub().execution_read(move |r| r.by_run(&id)).await?;
@@ -70,15 +86,10 @@ impl EngineManager {
             .await?;
             crate::rigour_floor::check_snapshot(&snap, &bound, false)?;
         }
-        if snap.delivery_blocker().is_some()
-            || entry.base_sha != scope.base_sha
-            || rev_parse(path, &format!("refs/heads/{}", entry.base_branch)).await?
-                != entry.base_sha
-        {
+        if snap.delivery_blocker().is_some() || entry.base_sha != scope.base_sha {
             return Err(changed());
         }
-        verify_repository(self.hub(), &snap, &entry).await?;
-        Ok(snap.run_root_head)
+        verify_repository(self.hub(), &snap, &entry).await.map(Some)
     }
 }
 
@@ -86,10 +97,8 @@ pub(crate) async fn verify_repository(
     hub: &HubStore,
     snap: &RunSnapshot,
     entry: &HubRunEntry,
-) -> Result<(), EngineError> {
-    let Some(scope) = &snap.delivery_scope else {
-        return Ok(());
-    };
+) -> Result<Target, EngineError> {
+    let scope = snap.delivery_scope.as_ref().ok_or_else(changed)?;
     let repo = hub.get_repo(&snap.repo_id).await?.ok_or_else(changed)?;
     let path = Path::new(&repo.path);
     let head = snap.run_root_head.as_ref().ok_or_else(changed)?;
@@ -100,7 +109,7 @@ pub(crate) async fn verify_repository(
         || snap.repo_id != entry.repo_id
         || entry.rigour != snap.rigour
         || entry.base_sha != scope.base_sha
-        || rev_parse(path, &format!("refs/heads/{}", entry.run_branch)).await? != *head
+        || entry.base_sha == *head
         || compute_code_tree_oid(path, head.as_str()).await? != *tree
         || !crate::gitx::is_ancestor(path, &entry.base_sha, head).await?
     {
@@ -153,5 +162,19 @@ pub(crate) async fn verify_repository(
     }) {
         return Err(changed());
     }
-    Ok(())
+    // A branch name is mutable. Require it before a new action but rely on
+    // the tested object and target ancestry for historical proof, even after
+    // an external PR merge has removed the ephemeral source branch.
+    let tip = rev_parse(path, &format!("refs/heads/{}", entry.base_branch)).await?;
+    if crate::gitx::is_ancestor(path, head, &tip).await? {
+        return Ok(Target::Contains(tip));
+    }
+    if rev_parse(path, &format!("refs/heads/{}", entry.run_branch)).await? != *head {
+        return Err(changed());
+    }
+    if tip == entry.base_sha {
+        Ok(Target::AtBase(head.clone()))
+    } else {
+        Ok(Target::Moved)
+    }
 }

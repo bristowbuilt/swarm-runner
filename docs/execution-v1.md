@@ -261,6 +261,15 @@ For an approved batch, confirm all of the following before reporting delivery.
    A revoked grant cannot authorize an unlanded result. Historical landed evidence remains
    available to authorized readers.
 
+A read can recover a missing landing stamp after an interrupted fast-forward or a PR
+merge. The locally registered target branch must contain the exact tested commit. The
+Hub validates the original diff, proofs, current grant and issue coverage before
+recovering a stamp. No read changes Git. A squash or a different commit with the same
+tree does not meet this check. When the base advances without the tested commit, the
+receipt retains its evidence with `landed: false` and `landing_hold: "base_moved"`.
+Review a new base or reconcile the actual merge. An applied result remains readable
+after cleanup of the run branch while its tested commit is still in the target history.
+
 The Hub preserves rejected repair commits under
 `refs/swarm/rejected/<run>/<round>/<commit>`. Preserve those refs with the repository.
 They are diagnostic history and never grant permission to reapply a repair. A locked test

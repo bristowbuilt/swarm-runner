@@ -22,6 +22,7 @@ use swarm_git::{
 use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, PrBabysitterState};
 use tokio::sync::{Mutex, broadcast};
 
+use crate::approved_result::Target;
 use crate::context::{Msg, RunCtx, Shared, lock};
 use crate::error::EngineError;
 use crate::gitx;
@@ -299,7 +300,24 @@ impl EngineManager {
             return Err(EngineError::Conflict(refusal));
         }
         let repo = self.repo(&entry.repo_id).await?;
-        let tested = self.reviewed_result(run_id).await?;
+        let tested = match self.reviewed_target(run_id).await? {
+            None => None,
+            Some(Target::AtBase(head)) => Some(head),
+            Some(Target::Moved) => {
+                return Err(EngineError::Conflict(
+                    "base moved since verification".into(),
+                ));
+            }
+            Some(Target::Contains(tip)) => {
+                // An interrupted fast-forward or external merge needs only
+                // its durable receipt. Never perform a second checkout operation.
+                self.shared.hub.mark_run_applied(run_id, &now_utc()).await?;
+                return Ok(ApplyOutcome::FastForwarded {
+                    target_branch: entry.base_branch,
+                    head_sha: tip,
+                });
+            }
+        };
         let outcome = apply_pinned_run(
             Path::new(&repo.path),
             &entry.run_branch,

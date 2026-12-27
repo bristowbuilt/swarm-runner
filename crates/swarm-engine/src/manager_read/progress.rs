@@ -127,15 +127,22 @@ async fn empty(hub: &HubStore, run: &RunId) -> Result<ExecutionSnapshotReply, En
     })
 }
 
-async fn landed(
+enum Landing {
+    Pending,
+    BaseMoved,
+    Stamped,
+    Recovered,
+}
+
+async fn landing(
     home: &Path,
     hub: &HubStore,
     s: &RunSnapshot,
     c: &C,
     record: &ExecutionRecord,
-) -> Result<bool, EngineError> {
+) -> Result<Landing, EngineError> {
     let Some(entry) = hub.get_run(&s.run_id).await? else {
-        return Ok(false);
+        return Ok(Landing::Pending);
     };
     if entry.rigour != s.rigour || entry.base_sha != c.base_sha || entry.repo_id != c.repo_id {
         return Err(conflict());
@@ -144,8 +151,9 @@ async fn landed(
         && s.delivery_blocker().is_none()
         && s.state == swarm_core::scheduler::RunState::Completed
     {
-        crate::approved_result::verify_repository(hub, s, &entry).await?;
-        if entry.applied_at_utc.is_none() {
+        use crate::approved_result::Target;
+        let target = crate::approved_result::verify_repository(hub, s, &entry).await?;
+        if entry.applied_at_utc.is_none() || !matches!(target, Target::Contains(_)) {
             let repo = hub.get_repo(&s.repo_id).await?.ok_or_else(conflict)?;
             let path = Path::new(&repo.path);
             // This terminal-only check must not enlarge every scheduler future.
@@ -155,31 +163,36 @@ async fn landed(
                 &record.binding,
             ))
             .await?;
-            if swarm_git::tree::rev_parse(path, &format!("refs/heads/{}", entry.base_branch))
-                .await?
-                != entry.base_sha
-            {
-                return Err(conflict());
-            }
         }
+        return Ok(match target {
+            Target::AtBase(_) => Landing::Pending,
+            Target::Moved => Landing::BaseMoved,
+            Target::Contains(_) if entry.applied_at_utc.is_some() => Landing::Stamped,
+            Target::Contains(_) => Landing::Recovered,
+        });
     }
     if entry.applied_at_utc.is_none() {
-        return Ok(false);
+        return Ok(Landing::Pending);
     }
     let Some(head) = &s.run_root_head else {
-        return Ok(false);
+        return Ok(Landing::Pending);
     };
     let Some(repo) = hub.get_repo(&s.repo_id).await? else {
-        return Ok(false);
+        return Ok(Landing::Pending);
     };
     let path = Path::new(&repo.path);
     let Ok(tip) =
         swarm_git::tree::rev_parse(path, &format!("refs/heads/{}", entry.base_branch)).await
     else {
-        return Ok(false);
+        return Ok(Landing::Pending);
     };
-    Ok(crate::gitx::is_ancestor(path, &c.base_sha, head).await?
-        && crate::gitx::is_ancestor(path, head, &tip).await?)
+    if crate::gitx::is_ancestor(path, &c.base_sha, head).await?
+        && crate::gitx::is_ancestor(path, head, &tip).await?
+    {
+        Ok(Landing::Stamped)
+    } else {
+        Ok(Landing::Pending)
+    }
 }
 
 pub(crate) fn repairable(card: &swarm_core::gates::DecisionCard) -> bool {
@@ -340,7 +353,8 @@ async fn reconcile(
         let mut view = empty(hub, &run).await?;
         view.state = serde_json::from_value(to_value(s.state)?)?;
         view.decisions = pending(&s, &record);
-        let landed = landed(home, hub, &s, &c, &record).await?;
+        let target = landing(home, hub, &s, &c, &record).await?;
+        let landed = matches!(target, Landing::Stamped | Landing::Recovered);
         view.receipt = if legacy {
             // A resumed legacy snapshot may have an explicit Standard floor.
             s.minimum_rigour = None;
@@ -354,6 +368,20 @@ async fn reconcile(
                 Some(&bound),
             )
         };
+        if matches!(target, Landing::BaseMoved)
+            && let Some(receipt) = &mut view.receipt
+        {
+            receipt.landing_hold = Some(crate::execution::LandingHold::BaseMoved);
+        }
+        if matches!(target, Landing::Recovered) {
+            // No Git mutation on read. Only reconcile an already-contained
+            // commit with complete current evidence for this exact claim.
+            let head = s.run_root_head.as_ref().ok_or_else(conflict)?;
+            if !view.verified_delivery(&c.base_sha, head) {
+                return Err(conflict());
+            }
+            hub.mark_run_applied(&run, &crate::time::now_utc()).await?;
+        }
         let batch = journal::Batch::new(&record, view, rows, offset, high)?;
         let binding = record.binding.clone();
         if let Some(result) = hub

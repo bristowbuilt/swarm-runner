@@ -22,6 +22,7 @@ impl ExecutionSnapshotReply {
                     && r.result_sha == *head
                     && base != head
                     && r.landed
+                    && r.landing_hold.is_none()
                     && r.approved
                     && r.unresolved_blockers.is_empty()
                     && r.quality
@@ -127,6 +128,7 @@ pub(crate) fn build_with_binding(
         &quality::VERDICTS[..1]
     };
     Some(Receipt {
+        landing_hold: None,
         quality: quality.map(Box::new),
         minimum_rigour,
         actual_rigour: minimum_rigour.map(|_| s.rigour),
