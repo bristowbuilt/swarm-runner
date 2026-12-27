@@ -22,6 +22,18 @@ use tokio::sync::{Mutex, RwLock};
 #[cfg(test)]
 mod tests;
 
+// Only promote known resource failures to a retry signal after the no-launch
+// marker commits. Invalid requests and uncertain launches stay fenced.
+fn recorded_denial(error: EngineError) -> EngineError {
+    let reason = match error {
+        EngineError::Store(StoreError::ResourceBusy) => "resource capacity or path in use",
+        EngineError::ResourceWait(reason) => reason,
+        other => return other,
+    };
+    tracing::warn!(reason, "admission deferred before dispatch");
+    EngineError::AdmissionDeferred
+}
+
 enum DispatchStage {
     Reserved,
     Preparing,
@@ -122,7 +134,7 @@ impl EngineManager {
                 Ok(permit) => permit,
                 Err(error) => {
                     self.retryable_denial(binding).await?;
-                    return Err(error);
+                    return Err(recorded_denial(error));
                 }
             };
             let mut stage = DispatchStage::Reserved;
@@ -145,7 +157,7 @@ impl EngineManager {
                     .await
             }
             .await;
-            if let Err(err) = result {
+            if let Err(mut err) = result {
                 // Do not release a possibly accepted run's resources.
                 if self.shared.hub.admission_run(&binding).await?.is_none() {
                     if permit.binding == binding && permit.reservation.run_id == binding.run_id {
@@ -153,6 +165,7 @@ impl EngineManager {
                         // first so a replacement never looks like an abandoned launch.
                         if !matches!(stage, DispatchStage::Launching) {
                             self.retryable_denial(binding).await?;
+                            err = recorded_denial(err);
                         }
                         if !matches!(stage, DispatchStage::Reserved) {
                             lifecycle.cleanup(&permit).await?;

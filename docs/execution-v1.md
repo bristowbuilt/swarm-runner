@@ -74,7 +74,13 @@ base branch. Set `contract` to the producer's version file, `version` to its
 trimmed contents and `fixtures` to a nonempty map of producer file paths to
 Git blob IDs. The Hub compares both checkouts with committed evidence at
 admission, dispatch and resume. Changing the approved entry requires a new
-attempt. A held attempt cannot launch on replay.
+attempt. A held claim with an uncertain launch cannot dispatch again on replay.
+A known pre-dispatch reservation denial is different. The Hub records the
+denial before returning HTTP 429 for a busy slot, build lock, low build
+space or a changed checkout head. Retry the identical request with the same
+correlation ID after the condition clears. This rechecks authority and
+resources on the same claim. It cannot create a second run. A changed request
+or missing authority is a refusal, never a signal to retry automatically.
 
 Match the recovery principals to the dispatcher and two responders in
 `secrets.json`. Either responder may send a verified private reply to the
@@ -224,8 +230,9 @@ An owner can launch separate work where policy allows it and the selected defaul
 
 An older Hub refuses inventories containing the new fields. Rehearse the database upgrade on
 copies, preserve the original stores and run bindings together, and upgrade the Hub before
-installing reviewed entries. The dispatcher sees `execution denied` on refusal. Consult
-the local Hub log for the specific cause.
+installing reviewed entries. Except for recorded retryable admission denials, the
+dispatcher sees `execution denied` on refusal. The local Hub log records the failure
+category without logging private inputs.
 
 ## Delivery evidence and recovery
 

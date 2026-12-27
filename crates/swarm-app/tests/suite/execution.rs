@@ -221,6 +221,7 @@ async fn isolation(h: &Hub, t: &HubMcpTarget, repo: &str) -> Res<()> {
     Ok(())
 }
 mod lifecycle;
+mod shared_capacity;
 
 async fn check_events(target: &HubMcpTarget, mut args: Value, approved: bool) -> Res<()> {
     let snapshot = rpc(target, "execution_snapshot_v1", args.clone()).await?;

@@ -60,11 +60,13 @@ struct Bundle {
 
 impl Bundle {
     fn check(&self, capacity: &Slots, others: Vec<String>) -> Result<(), StoreError> {
-        let deny = || StoreError::ConstraintViolation("held: resource busy".into());
+        let deny = || StoreError::ResourceBusy;
         let mut remaining = [capacity.xcode, capacity.simulator, capacity.provider];
         let mut concurrent = 1;
         for raw in others {
-            let other: Self = serde_json::from_str(&raw).map_err(|_err| deny())?;
+            let other: Self = serde_json::from_str(&raw).map_err(|_err| {
+                StoreError::ConstraintViolation("invalid occupied resource".into())
+            })?;
             if self.paths.iter().any(|a| {
                 other
                     .paths
@@ -120,7 +122,7 @@ impl Bundle {
             *lock = root.join(&lock).canonicalize()?;
         }
         if self.large_build && (self.build_lock.is_none() || free(&self.mount)? < 50_000_000_000) {
-            return Err(held("build disk or lock"));
+            return Err(EngineError::ResourceWait("build disk or lock"));
         }
         Ok(())
     }
@@ -146,7 +148,7 @@ fn build_lock(path: Option<&Path>, binding: &Binding) -> Result<BuildLock, Engin
     }
     let file = Arc::new(File::options().read(true).write(true).open(path)?);
     if !file.try_lock_exclusive()? {
-        return Err(held("build lock"));
+        return Err(EngineError::ResourceWait("build lock"));
     }
     locks.push((
         path.into(),
@@ -191,7 +193,7 @@ async fn guard(
     if binding.policy["resource"] == "scope" {
         check_grant(&bytes, binding)?;
         if swarm_git::tree::rev_parse_head(&root).await? != c.base_sha {
-            return Err(held("approved resources or head changed"));
+            return Err(EngineError::ResourceWait("approved checkout head changed"));
         }
     }
     let mut bundle = inventory

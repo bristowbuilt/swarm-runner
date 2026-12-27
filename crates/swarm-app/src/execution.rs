@@ -33,7 +33,30 @@ pub(crate) async fn invoke(
         .execute(&name, &body, grant)
         .await
         .map(Json)
-        .map_err(|_err| denied())
+        .map_err(|error| {
+            if name == AdmitRunRequest::NAME
+                && matches!(
+                    error,
+                    AppError::Engine(swarm_engine::EngineError::AdmissionDeferred)
+                )
+            {
+                return error;
+            }
+            // Use categories rather than raw payloads, private proofs or workspace paths.
+            let reason = match &error {
+                AppError::Engine(swarm_engine::EngineError::Conflict(_)) => {
+                    "scope, policy or claim conflict"
+                }
+                AppError::Engine(swarm_engine::EngineError::Preflight(_)) => "launch preflight",
+                AppError::Engine(swarm_engine::EngineError::ResourceWait(reason)) => reason,
+                AppError::Store(_) | AppError::Engine(swarm_engine::EngineError::Store(_)) => {
+                    "execution store"
+                }
+                _ => error.class().1,
+            };
+            tracing::warn!(operation = %name, reason, "scoped execution refused");
+            denied()
+        })
 }
 
 fn decode<T: Tool>(body: &[u8]) -> Result<T, AppError> {
