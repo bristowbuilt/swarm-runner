@@ -1,3 +1,4 @@
+mod lease_race;
 use super::*;
 use crate::{EngineOptions, execution::Call};
 use std::{

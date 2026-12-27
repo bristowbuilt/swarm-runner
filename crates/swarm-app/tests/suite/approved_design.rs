@@ -363,7 +363,7 @@ async fn handoffs_and_council_fixes_preserve_approved_assignments() -> Res<()> {
     assert_eq!(merged(&paused, TicketState::Merged), 1);
 
     // Restart, then recover. A changed or withdrawn approval holds the run where it stands.
-    e.restart(&id).await?;
+    e.restart().await?;
     let mut ctx = e.context(ISSUE_A);
     ctx["run_id"] = json!(id);
     let view = e.call("execution_snapshot_v1", ctx.clone()).await?;
@@ -450,7 +450,6 @@ async fn a_restarted_run_must_still_match_its_approved_design() -> Res<()> {
     }
     assert_eq!(e.driver.requests().len(), turns);
     e.reopen_with(&id, &saved).await?;
-    e.restart(&id).await?;
     let view = e.call("execution_snapshot_v1", ctx).await?;
     assert_eq!(view["decisions"].as_array().map(Vec::len), Some(1));
     e.svc.shutdown().await;

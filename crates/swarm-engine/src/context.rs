@@ -155,6 +155,7 @@ pub(crate) fn start_run(
         failover_excluded: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
         exc_lock: tokio::sync::Mutex::new(()),
+        fence: crate::runtime::fence::Fence::default(),
     });
     RunRuntime::start(ctx, rx, first)
 }
@@ -251,6 +252,7 @@ pub(crate) struct RunCtx {
     /// Serialises `@coordinator` exception turns, so each one reads the state the previous
     /// one left (taken before, and never while holding, a member lock).
     pub exc_lock: tokio::sync::Mutex<()>,
+    pub fence: crate::runtime::fence::Fence,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

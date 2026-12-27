@@ -413,15 +413,10 @@ impl EngineManager {
         let ctx = std::sync::Arc::clone(&runtime.ctx);
         runs.insert(id.clone(), runtime);
         drop(runs);
-        // The loop rotates the persisted lease before processing recovery.
-        // Do not race that rotation with the first decision guard.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while crate::runtime::fence::lease(&ctx).is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_err| denied())
+        // Join startup's single lease rotation before the first decision.
+        crate::runtime::fence::resume(&ctx)
+            .await
+            .map_err(|_err| denied())
     }
 
     async fn checked_guard(

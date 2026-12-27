@@ -344,9 +344,8 @@ pub(crate) async fn renew(
     .0)
 }
 
-pub(crate) async fn validate(ctx: &Arc<RunCtx>, b: &Binding) -> Result<(), EngineError> {
-    renew(ctx, b, crate::runtime::fence::lease(ctx)?, false).await?;
-    Ok(())
+pub(crate) async fn validate(ctx: &Arc<RunCtx>, b: &Binding) -> Result<Reservation, EngineError> {
+    renew(ctx, b, crate::runtime::fence::lease(ctx)?, false).await
 }
 
 pub(super) async fn dispatch(

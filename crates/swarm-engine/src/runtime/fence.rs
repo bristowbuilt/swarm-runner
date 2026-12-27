@@ -1,29 +1,43 @@
 use super::{EngineError, RunCtx};
 use crate::actions::resources;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use swarm_store::execution::Reservation;
 
 struct Owner {
-    ctx: Weak<RunCtx>,
     token: Reservation,
     cleanup_only: bool,
 }
 
-static OWNERS: Mutex<Vec<Owner>> = Mutex::new(Vec::new());
+// Serialize lease acquisition, rotation and teardown for this runtime only.
+// A guard can race startup on the very first snapshot after a restart.
+// Synchronous readers see either the previous token or the complete new one.
+#[derive(Default)]
+pub(crate) struct Fence {
+    change: tokio::sync::Mutex<()>,
+    owner: Mutex<Option<Owner>>,
+}
 
 pub(crate) fn lease(ctx: &Arc<RunCtx>) -> Result<Reservation, EngineError> {
     cached(ctx, false).ok_or_else(|| EngineError::Conflict("missing execution fence".into()))
 }
 
 fn cached(ctx: &Arc<RunCtx>, cleanup: bool) -> Option<Reservation> {
-    let current = Arc::downgrade(ctx);
-    crate::context::lock(&OWNERS)
-        .iter()
-        .find(|o| o.ctx.ptr_eq(&current) && (cleanup || !o.cleanup_only))
+    crate::context::lock(&ctx.fence.owner)
+        .as_ref()
+        .filter(|o| cleanup || !o.cleanup_only)
         .map(|o| o.token.clone())
 }
 
 pub(super) async fn attach(ctx: &Arc<RunCtx>, restart: bool) -> Result<(), EngineError> {
+    let _change = ctx.fence.change.lock().await;
+    if cached(ctx, true).is_some() {
+        // An immediate decision read may already have done startup's rotation.
+        return lease(ctx).map(|_| ());
+    }
+    acquire(ctx, restart).await
+}
+
+async fn acquire(ctx: &Arc<RunCtx>, restart: bool) -> Result<(), EngineError> {
     let id = ctx.run_id.clone();
     let hub = &ctx.shared.hub;
     let Some(record) = hub.execution_read(move |r| r.by_run(&id)).await? else {
@@ -51,17 +65,14 @@ pub(super) async fn attach(ctx: &Arc<RunCtx>, restart: bool) -> Result<(), Engin
 }
 
 fn remember(ctx: &Arc<RunCtx>, token: Reservation, cleanup_only: bool) {
-    let ctx = Arc::downgrade(ctx);
-    let mut owners = crate::context::lock(&OWNERS);
-    owners.retain(|o| o.ctx.strong_count() > 0 && !o.ctx.ptr_eq(&ctx));
-    owners.push(Owner {
-        ctx,
+    *crate::context::lock(&ctx.fence.owner) = Some(Owner {
         token,
         cleanup_only,
     });
 }
 
 pub(crate) async fn release(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
+    let _change = ctx.fence.change.lock().await;
     let hub = &ctx.shared.hub;
     // Startup may have failed before reading the owner. Only reconcile at
     // terminal teardown under hub.lock. Never replace a known stale fence.
@@ -77,6 +88,7 @@ pub(crate) async fn release(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
 }
 
 pub(crate) async fn resume(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
+    let _change = ctx.fence.change.lock().await;
     let id = ctx.run_id.clone();
     if let Some(record) = ctx
         .shared
@@ -85,20 +97,14 @@ pub(crate) async fn resume(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
         .await?
     {
         if let Some(current) = cached(ctx, true) {
-            if resources::validate(ctx, &record.binding).await.is_ok() {
-                return Ok(());
-            }
-            // Never let a stale runtime take over another generation.
-            let next = resources::renew(ctx, &record.binding, current.clone(), true).await?;
-            let mut owners = crate::context::lock(&OWNERS);
-            let owner = owners
-                .iter_mut()
-                .find(|o| o.ctx.ptr_eq(&Arc::downgrade(ctx)) && o.token == current)
-                .ok_or_else(|| EngineError::Conflict("stale execution fence".into()))?;
-            owner.token = next;
-            owner.cleanup_only = false;
+            let next = match resources::validate(ctx, &record.binding).await {
+                Ok(extended) => extended,
+                // Never let a stale runtime take over another generation.
+                Err(_) => resources::renew(ctx, &record.binding, current, true).await?,
+            };
+            remember(ctx, next, false);
         } else {
-            attach(ctx, true).await?;
+            acquire(ctx, true).await?;
         }
     }
     Ok(())

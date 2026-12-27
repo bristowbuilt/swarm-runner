@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use swarm_app::{AppService, HubMcpTarget};
@@ -26,9 +25,6 @@ pub(super) const ISSUE_A: &str = "11111111-1111-4111-8111-111111111111";
 pub(super) const ISSUE_B: &str = "22222222-2222-4222-8222-222222222222";
 pub(super) const UNRELATED: &str = "33333333-3333-4333-8333-333333333333";
 const WORKSPACE: &str = "vorta-rebuild";
-/// Long enough for a reopened Hub to finish rotating the paused run's lease. A snapshot read
-/// during the rotation can leave the run without a decision until the next restart.
-const SETTLE: Duration = Duration::from_millis(500);
 const TOKEN: &str = "vorta-rebuild-eng-0123456789abcdef";
 pub(super) const KEPT: &str = "Keep the pending row until the server acknowledges it.";
 pub(super) const ONCE: &str = "Send a retried row exactly once.";
@@ -304,15 +300,10 @@ impl Env {
         ))
     }
 
-    /// Reopens the Hub and waits until it owns the paused run's lease again.
-    pub(super) async fn restart(&mut self, id: &RunId) -> Res<()> {
-        let before = self.fence(id).await?;
+    /// Return immediately so decision reads exercise the startup race.
+    pub(super) async fn restart(&mut self) -> Res<()> {
         self.svc.shutdown().await;
         self.svc = Self::open_svc(&self.home, Arc::clone(&self.driver)).await?;
-        while self.fence(id).await? == before {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(SETTLE).await;
         Ok(())
     }
 
@@ -322,13 +313,7 @@ impl Env {
         let path = self.home.join("runs").join(id.as_str()).join("run.db");
         RunStore::open(path).await?.save_snapshot(state).await?;
         self.svc = Self::open_svc(&self.home, Arc::clone(&self.driver)).await?;
-        tokio::time::sleep(SETTLE).await;
         Ok(())
-    }
-
-    async fn fence(&self, id: &RunId) -> Res<u64> {
-        let owner = self.svc.engine().hub().scoped_owner(id.clone()).await?;
-        Ok(owner.ok_or("no lease")?.fence)
     }
 
     fn policy() -> Value {
