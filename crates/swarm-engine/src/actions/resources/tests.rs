@@ -374,6 +374,7 @@ fn chmod(p: &Path, m: u32) -> TestResult {
     Ok(fs::set_permissions(p, fs::Permissions::from_mode(m))?)
 }
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn chmod(_: &Path, _: u32) -> TestResult {
     Ok(())
 }

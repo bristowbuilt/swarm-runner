@@ -182,10 +182,10 @@ fn tla(name: &str) -> FormalProofSpec {
 #[cfg(unix)]
 fn chmod(path: &Path, mode: u32) -> Res<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
+    Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
 }
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn chmod(_path: &Path, _mode: u32) -> Res<()> {
     Ok(())
 }
