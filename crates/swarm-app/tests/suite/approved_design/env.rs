@@ -380,6 +380,10 @@ impl Env {
         }})
     }
 
+    #[cfg_attr(
+        not(unix),
+        allow(clippy::unnecessary_wraps, reason = "unix reads mount metadata")
+    )]
     pub(super) fn inventory(&self) -> Res<Value> {
         #[cfg(unix)]
         let id = {
