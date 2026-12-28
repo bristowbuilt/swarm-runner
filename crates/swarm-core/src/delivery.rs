@@ -168,6 +168,49 @@ impl RunSnapshot {
         self.requires_independent_spec() || self.characterization().is_some()
     }
 
+    /// Legacy Python proofs can report more failed subtests than methods.
+    /// Only the original passing Hub proof can authorize a fresh measurement.
+    pub fn legacy_unittest_proof(&self, spec: &crate::spec::SpecRecord) -> Option<&ProofRecord> {
+        let old = spec.red_test.as_ref()?;
+        if self.state != crate::scheduler::RunState::FinalVerification
+            || self.delivery_scope.is_none()
+            || !self.requires_independent_spec()
+            || !old.is_valid_red_test()
+            || old.failed_tests <= old.total_tests
+            || spec.state != SpecState::Locked
+            || spec.test_paths.is_empty()
+            || spec.test_paths.len() != spec.locked_hashes.len()
+            || !spec.test_paths.iter().all(|p| {
+                std::path::Path::new(p)
+                    .extension()
+                    .is_some_and(|ext| ext == "py")
+                    && spec.locked_hashes.contains_key(p)
+            })
+            || spec
+                .verify_locked_hashes(&self.current_spec_file_hashes)
+                .is_err()
+            || !self
+                .tickets
+                .iter()
+                .any(|t| t.id == spec.ticket_id && t.state == TicketState::Merged)
+        {
+            return None;
+        }
+        let proof = self.proofs.iter().rev().find(|p| {
+            p.kind == ProofKind::RedTest
+                && p.ticket_id.as_ref() == Some(&spec.ticket_id)
+                && p.commit_sha == spec.commit_sha
+        })?;
+        (passed(proof)
+            && proof.actor.as_str() == "hub"
+            && proof.summary
+                == format!(
+                    "red test failed (exit 1) ({} tests, {} failed, compiled: true)",
+                    old.total_tests, old.failed_tests
+                ))
+        .then_some(proof)
+    }
+
     fn independent_red(&self, ticket: &Ticket) -> bool {
         let Some(builder) = self.ticket_builders.get(&ticket.id) else {
             return false;

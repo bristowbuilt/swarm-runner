@@ -90,6 +90,44 @@ fn unittest_counts_failures_errors_and_unexpected_successes() {
 }
 
 #[test]
+fn unittest_counts_failing_methods_once_across_subtests() {
+    let report = "ERROR: test_one (m.A.test_one) (value=1)\n\
+                  ERROR: test_one (m.A.test_one) (value=2)\n\
+                  FAIL: test_one (m.A.test_one) [third] (value=3)\n\
+                  FAIL: test_one (m.B.test_one)\n\
+                  Ran 2 tests in 0.004s\n\nFAILED (failures=2, errors=2)\n";
+    assert_eq!(parse_test_counts(report), Some(counts(2, 2)));
+    assert_eq!(
+        parse_test_counts(&report.replace("Ran 2 tests", "Ran 8 tests")),
+        Some(counts(8, 2))
+    );
+    let legacy = "FAIL: test_a (m.C) (i=1)\nFAIL: test_a (m.C) (i=2)\n\
+                  FAIL: test_b (m.C) (i=1)\nRan 2 tests in 0.1s\nFAILED (failures=3)";
+    assert_eq!(parse_test_counts(legacy), Some(counts(2, 2)));
+}
+
+#[test]
+fn unittest_rejects_unexplained_excess_failure_counts() {
+    for report in [
+        "ERROR: test_x (m.C) (x=1)\nERROR: test_x (m.C)\nERROR: test_x (m.C)\nRan 1 test in 0.2s\nFAILED (errors=3)",
+        "ERROR: test_x (m.C) (x=1)\nERROR: test_x (m.C) (x=2)\nRan 2 tests in 0.2s\nFAILED (errors=1, errors=1)",
+        "ERROR: test_x (m.C) (x=1)\nRan 1 test in 0.2s\nOK\nERROR: test_x (m.C) (x=2)\nRan 1 test in 0.2s\nFAILED (errors=2)",
+    ] {
+        assert_eq!(parse_test_counts(report), None, "{report}");
+    }
+    for prefix in [
+        "",
+        "ERROR: test_a (m.C.test_a) (i=1)\n",
+        "ERROR: test_a (m.C.test_a)\nERROR: test_b (m.C.test_b)\n",
+        "ERROR: test_a (m.C.test_a)\nERROR: test_a (m.C.test_a)\n",
+        "FAIL: test_a (m.C.test_a) (i=1)\nFAIL: test_a (m.C.test_a) (i=2)\n",
+    ] {
+        let output = format!("{prefix}Ran 1 test in 0.2s\nFAILED (errors=2)");
+        assert_eq!(parse_test_counts(&output), None, "{prefix}");
+    }
+}
+
+#[test]
 fn unittest_counts_passing_runs_excluding_skips() {
     assert_eq!(parse_test_counts(UNITTEST_OK), Some(counts(1, 0)));
     assert_eq!(parse_test_counts(UNITTEST_SKIPPED), Some(counts(2, 0)));

@@ -23,6 +23,8 @@ use crate::error::EngineError;
 use crate::spec_locks::{SpecLock, lock_violations, locked_hashes_at, spec_locks};
 use crate::time::now_utc;
 
+mod subtests;
+
 fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
     if snap.delivery_scope.is_some() {
         return snap.exact_final_proof(kind).is_some();
@@ -134,6 +136,11 @@ pub(crate) async fn run(
         if let Some(kind) = force_kind {
             ctx.checks.cache().invalidate(tree, kind);
         }
+        let recounted = subtests::recheck(ctx, &ctx.snap(), head).await?;
+        if recounted {
+            ctx.checks.cache().invalidate(tree, &ProofKind::SpecTests);
+            ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
+        }
         // `check.changed_files` is the run's whole diff (`base..head`).
         let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
         let added: Vec<String> = triggered
@@ -147,7 +154,10 @@ pub(crate) async fn run(
             });
         }
         let snap = ctx.snap();
-        let forced = |kind: &ProofKind| force_kind == Some(kind);
+        let forced = |kind: &ProofKind| {
+            force_kind == Some(kind)
+                || (recounted && matches!(kind, ProofKind::FullCheck | ProofKind::SpecTests))
+        };
         let mut results = Vec::new();
         if let Some(tests) = snap.characterization()
             && (forced(&ProofKind::SpecTests)

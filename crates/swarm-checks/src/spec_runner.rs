@@ -18,7 +18,7 @@ use swarm_core::types::SandboxPolicy;
 
 use crate::error::CheckError;
 use crate::exec::{ExecResult, Exit, command_status, excerpt, run_process};
-use crate::test_counts::{has_build_error, parse_test_counts};
+use crate::test_counts::{has_build_error, parse_test_counts, test_counts_with_subtests};
 
 /// Reads every `spec.test_paths` file from `worktree` (each must exist and stay inside it),
 /// runs the anti-hollow check on each, then runs `test_command` under `sandbox` and parses its
@@ -47,15 +47,12 @@ pub(crate) async fn red_test_evidence(
     }
     let res = run_test_command(worktree, test_command, env, sandbox, timeout).await?;
     let ran_cleanly = matches!(res.exit, Exit::Code(_));
-    let (compiled, total_tests, failed_tests) = match res.exit {
-        Exit::Code(_) => {
-            let counts = parse_test_counts(&res.output);
-            let compiled = counts.is_some() && !has_build_error(&res.output);
-            let counts = counts.unwrap_or_default();
-            (compiled, counts.total, counts.failed)
-        }
-        _ => (false, 0, 0),
-    };
+    let parsed = ran_cleanly
+        .then(|| test_counts_with_subtests(&res.output))
+        .flatten();
+    let compiled = parsed.is_some() && !has_build_error(&res.output);
+    let (counts, subtest_events) = parsed.unwrap_or_default();
+    let (total_tests, failed_tests) = (counts.total, counts.failed);
     let mut detail = format!(
         "{} ({total_tests} tests, {failed_tests} failed, compiled: {compiled})",
         exit_word(&res.exit)
@@ -85,6 +82,7 @@ pub(crate) async fn red_test_evidence(
         CheckStatus::Failed
     };
     Ok(RedTestRun {
+        subtest_events: subtest_events.filter(|_| matches!(res.exit, Exit::Code(1))),
         evidence,
         status,
         summary,
@@ -95,6 +93,7 @@ pub(crate) async fn red_test_evidence(
 
 /// One red-test run: the evidence and the run's own step record parts.
 pub(crate) struct RedTestRun {
+    pub(crate) subtest_events: Option<u32>,
     pub(crate) evidence: RedTestEvidence,
     pub(crate) status: CheckStatus,
     pub(crate) summary: String,

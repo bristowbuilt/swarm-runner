@@ -122,6 +122,16 @@ pub enum SchedulerEvent {
         #[serde(default)]
         check: Option<ProofRecord>,
     },
+    /// Hub-only verification of an existing locked Python proof. The original
+    /// pre-build proof stays in place, including its event count and order.
+    UnittestRecounted {
+        head: CommitSha,
+        spec_id: SpecId,
+        commit_sha: CommitSha,
+        code_tree_oid: TreeOid,
+        failure_events: u32,
+        evidence: RedTestEvidence,
+    },
     SpecVerdictSubmitted {
         ticket_id: TicketId,
         spec_id: SpecId,

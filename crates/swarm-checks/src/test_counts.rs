@@ -18,12 +18,19 @@ pub struct TestCounts {
 ///
 /// `None` means no runner summary was found, i.e. the tests never ran (build/collection error).
 pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
+    test_counts_with_subtests(output).map(|(counts, _)| counts)
+}
+
+/// The optional raw event count is present only if we reconciled a complete
+/// set of Python subtest diagnostics with the runner's own summary.
+pub(crate) fn test_counts_with_subtests(output: &str) -> Option<(TestCounts, Option<u32>)> {
     parse_cargo(output)
         .or_else(|| parse_swift(output))
         .or_else(|| parse_junit(output))
         .or_else(|| parse_pytest(output))
         .or_else(|| parse_tap(output))
         .or_else(|| parse_go(output))
+        .map(|counts| (counts, None))
         .or_else(|| parse_unittest(output))
 }
 
@@ -356,7 +363,7 @@ fn parse_go(output: &str) -> Option<TestCounts> {
     parse_go_json(output).or_else(|| parse_go_verbose(output))
 }
 
-fn parse_unittest(output: &str) -> Option<TestCounts> {
+fn parse_unittest(output: &str) -> Option<(TestCounts, Option<u32>)> {
     let mut lines = output
         .lines()
         .rev()
@@ -364,14 +371,73 @@ fn parse_unittest(output: &str) -> Option<TestCounts> {
         .filter(|l| !l.is_empty())
         .peekable();
     while let Some(status) = lines.next() {
-        if let Some(counts) = lines.peek().and_then(|ran| unittest_summary(ran, status)) {
-            return Some(counts);
+        if let Some((counts, errors, failures)) =
+            lines.peek().and_then(|ran| unittest_summary(ran, status))
+        {
+            // "Ran" counts test methods. "FAILED" counts individual events,
+            // including several failing subTests in one method. Never increase
+            // the suite size or clamp an impossible result to make it fit.
+            if counts.failed > 1 {
+                let report = lines.skip(1).take_while(|l| !l.starts_with("Ran "));
+                if let Some(failed) = failing_methods(report, errors, failures) {
+                    let unexpected = counts.failed.checked_sub(errors.checked_add(failures)?)?;
+                    let failed = failed.checked_add(unexpected)?;
+                    return (failed <= counts.total)
+                        .then_some((TestCounts { failed, ..counts }, Some(counts.failed)));
+                }
+            }
+            return (counts.failed <= counts.total).then_some((counts, None));
         }
     }
     None
 }
 
-fn unittest_summary(ran: &str, status: &str) -> Option<TestCounts> {
+/// A diagnostic starts with e.g. `ERROR: test_x (m.C.test_x) (value=1)`.
+/// Include the method name for Python versions that print just `(m.C)`.
+fn failing_methods<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    mut errors: u32,
+    mut failures: u32,
+) -> Option<u32> {
+    let mut methods = std::collections::BTreeSet::new();
+    let mut ordinary = std::collections::BTreeSet::new();
+    let mut has_subtests = false;
+    for line in lines {
+        let test = if let Some(test) = line.strip_prefix("ERROR: ") {
+            errors = errors.checked_sub(1)?;
+            test
+        } else if let Some(test) = line.strip_prefix("FAIL: ") {
+            failures = failures.checked_sub(1)?;
+            test
+        } else {
+            continue;
+        };
+        let (id, suffix) = test.split_once(')')?;
+        let (method, class) = id.split_once(" (")?;
+        if method.is_empty() || class.is_empty() || method.contains(' ') || class.contains(' ') {
+            return None;
+        }
+        if suffix.is_empty() {
+            if !ordinary.insert(id) {
+                return None;
+            }
+        } else {
+            if !(suffix.starts_with(" (") && suffix.ends_with(')')
+                || suffix.starts_with(" [") && (suffix.ends_with(']') || suffix.ends_with(')')))
+            {
+                return None;
+            }
+            has_subtests = true;
+        }
+        methods.insert(id);
+    }
+    if errors != 0 || failures != 0 || !has_subtests {
+        return None;
+    }
+    u32::try_from(methods.len()).ok()
+}
+
+fn unittest_summary(ran: &str, status: &str) -> Option<(TestCounts, u32, u32)> {
     let (tests, elapsed) = ran.strip_prefix("Ran ")?.split_once(" in ")?;
     let (total, test_word) = tests.split_once(' ')?;
     if !is_test_word(test_word) {
@@ -383,23 +449,33 @@ fn unittest_summary(ran: &str, status: &str) -> Option<TestCounts> {
         failed: 0,
     };
     if status == "OK" {
-        return Some(counts);
+        return Some((counts, 0, 0));
     }
     let (status, fields) = status.split_once(" (")?;
     if !matches!(status, "OK" | "FAILED") {
         return None;
     }
+    let (mut errors, mut failures) = (0, 0);
+    let mut seen = std::collections::BTreeSet::new();
     for field in fields.strip_suffix(')')?.split(", ") {
         let (key, value) = field.split_once('=')?;
+        if !seen.insert(key) {
+            return None;
+        }
         let value = value.parse().ok()?;
         match key {
             "skipped" => counts.total = counts.total.saturating_sub(value),
             "expected failures" => {}
             "failures" | "errors" | "unexpected successes" if status == "FAILED" => {
-                counts.failed = counts.failed.saturating_add(value);
+                counts.failed = counts.failed.checked_add(value)?;
+                match key {
+                    "errors" => errors = value,
+                    "failures" => failures = value,
+                    _ => {}
+                }
             }
             _ => return None,
         }
     }
-    Some(counts)
+    Some((counts, errors, failures))
 }

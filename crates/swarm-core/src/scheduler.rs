@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::council_repair::handle_repair_rejected;
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
@@ -184,6 +186,45 @@ impl WorkflowScheduler {
             } => {
                 require_state(snapshot, running, "RedTestEvaluated")?;
                 handle_red_test_evaluated(snapshot, &ticket_id, &spec_id, evidence, check)
+            }
+            SchedulerEvent::UnittestRecounted {
+                head,
+                spec_id,
+                commit_sha,
+                code_tree_oid,
+                failure_events,
+                evidence,
+            } => {
+                let spec = snapshot.specs.iter().position(|s| {
+                    s.id == spec_id
+                        && s.commit_sha == commit_sha
+                        && snapshot
+                            .legacy_unittest_proof(s)
+                            .is_some_and(|p| p.code_tree_oid == code_tree_oid)
+                });
+                let Some(old) = spec
+                    .and_then(|i| snapshot.specs[i].red_test.as_mut())
+                    .filter(|old| {
+                        snapshot.run_root_head.as_ref() == Some(&head)
+                            && old.failed_tests == failure_events
+                            && evidence.total_tests == old.total_tests
+                            && evidence.is_valid_red_test()
+                            && evidence.failed_tests <= evidence.total_tests
+                    })
+                else {
+                    return Err(CoreError::invalid_transition(
+                        snapshot.state.as_str(),
+                        "UnittestRecounted",
+                        "no matching locked subtest proof",
+                    ));
+                };
+                old.failed_tests = evidence.failed_tests;
+                let _ = write!(
+                    old.detail,
+                    "\nRechecked {commit_sha} at tree {code_tree_oid}: {failure_events} unittest failure events across {} of {} methods.",
+                    evidence.failed_tests, evidence.total_tests
+                );
+                Ok(Vec::new())
             }
             SchedulerEvent::SpecVerdictSubmitted {
                 ticket_id,

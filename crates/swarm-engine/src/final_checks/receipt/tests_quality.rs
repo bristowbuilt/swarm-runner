@@ -212,6 +212,87 @@ async fn accepted_multi_issue_delivery_survives_reopen_and_needs_landing() -> Re
 }
 
 #[test]
+fn legacy_subtest_recount_preserves_original_proof_and_refuses_stale_results() -> Res {
+    use swarm_core::scheduler::{SchedulerEvent, WorkflowScheduler};
+    use swarm_core::spec::RedTestEvidence;
+    let mut t = Trial::new()?;
+    let s = &mut t.snap;
+    s.state = RunState::FinalVerification;
+    let spec = &mut s.specs[0];
+    let old = spec.test_paths[0].clone();
+    let path = "test_one.py".to_owned();
+    let hash = spec.locked_hashes.remove(&old).ok_or("hash")?;
+    s.current_spec_file_hashes
+        .insert(path.clone(), hash.clone());
+    spec.locked_hashes.insert(path.clone(), hash);
+    spec.test_paths = vec![path];
+    let red = spec.red_test.as_mut().ok_or("red")?;
+    red.failed_tests = 34;
+    s.proofs[0].summary = "red test failed (exit 1) (2 tests, 34 failed, compiled: true)".into();
+    let head = s.run_root_head.clone().ok_or("head")?;
+    let retry = SchedulerEvent::UnittestRecounted {
+        head: head.clone(),
+        spec_id: spec.id.clone(),
+        commit_sha: spec.commit_sha.clone(),
+        code_tree_oid: s.proofs[0].code_tree_oid.clone(),
+        failure_events: 34,
+        evidence: RedTestEvidence {
+            failed_tests: 1,
+            ..red.clone()
+        },
+    };
+    assert!(s.delivery_blocker().is_some());
+    for fault in 0..15 {
+        let mut prior = s.clone();
+        let mut event = retry.clone();
+        let SchedulerEvent::UnittestRecounted {
+            evidence,
+            failure_events,
+            code_tree_oid,
+            commit_sha,
+            ..
+        } = &mut event
+        else {
+            return Err("event".into());
+        };
+        match fault {
+            0 => prior.state = RunState::Paused,
+            1 => prior.current_spec_file_hashes.clear(),
+            2 => prior.proofs[0].actor = MemberName::parse("author")?,
+            3 => prior.proofs[0].inherited_from_baseline = true,
+            4 => prior.proofs[0].passed = false,
+            5 => prior.proofs[0].summary.clear(),
+            6 => prior.run_root_head = None,
+            7 => *code_tree_oid = TreeOid::parse(&"f".repeat(40))?,
+            8 => *commit_sha = head.clone(),
+            9 => *failure_events -= 1,
+            10 => evidence.non_hollow = false,
+            11 => evidence.total_tests += 1,
+            12 => evidence.failed_tests = 0,
+            13 => evidence.failed_tests = 3,
+            _ => {
+                prior.proofs.remove(0);
+            }
+        }
+        let before = prior.specs.clone();
+        assert!(
+            WorkflowScheduler::advance(&mut prior, event).is_err(),
+            "fault {fault}"
+        );
+        assert_eq!(prior.specs, before);
+    }
+    let proofs = s.proofs.clone();
+    assert_eq!(WorkflowScheduler::advance(s, retry.clone())?, Vec::new());
+    assert!(WorkflowScheduler::advance(s, retry).is_err());
+    assert_eq!(s.proofs, proofs);
+    let red = s.specs[0].red_test.as_ref().ok_or("recount")?;
+    assert_eq!(red.failed_tests, 1);
+    assert!(red.detail.contains("34 unittest failure events"));
+    assert_eq!(s.delivery_blocker(), None);
+    Ok(())
+}
+
+#[test]
 fn dropped_tests_unreviewed_edits_and_duplicate_infrastructure_fail_closed() -> Res {
     for fault in 0..18 {
         let mut t = Trial::new()?;
