@@ -185,7 +185,7 @@ fn chmod(path: &Path, mode: u32) -> Res<()> {
     Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
 }
 #[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, reason = "matches unix signature")]
 fn chmod(_path: &Path, _mode: u32) -> Res<()> {
     Ok(())
 }
