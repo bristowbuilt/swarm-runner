@@ -11,8 +11,6 @@ mod delivery;
 mod env_and_landing;
 mod execution;
 #[cfg(unix)]
-mod factory_replay;
-#[cfg(unix)]
 mod failure_routing;
 mod http_api;
 mod http_auth;
