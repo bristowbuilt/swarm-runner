@@ -27,7 +27,10 @@ use swarm_github::MockGithubClient;
 use swarm_store::execution::Binding;
 use tempfile::TempDir;
 
-use crate::common::{Res, base_engine_opts, executable, git, mcp_call, wait_snapshot, write};
+use crate::common::{
+    Res, base_engine_opts, executable, fake_tlc_path, git, mcp_call, wait_snapshot, write,
+    write_fake_tlc,
+};
 use crate::execution::stream;
 
 const ISSUE: &str = "71a29442-b59a-4508-99cf-0865702f6301";
@@ -174,11 +177,7 @@ impl Env {
         let cfg = if flags & 2 != 0 { TWO_FAM } else { ONE_FAM };
         write(&home, "owner-config.toml", cfg)?;
         if flags & 1 != 0 {
-            let body = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
-                home.join("tlc.log").display()
-            );
-            executable(&home.join("fake-tlc"), &body)?;
+            write_fake_tlc(&home, Some(&home.join("tlc.log")))?;
         }
         let drv = driver(quota);
         let svc = Self::open_svc(&home, flags, Arc::clone(&drv)).await?;
@@ -203,7 +202,7 @@ impl Env {
         let sh = vec!["sh".into(), "-c".into(), TEST_CMD.into()];
         opts.spec_test_command = (f & 4 != 0).then_some(sh);
         let mut ch = ProjectCheckRegistry::new();
-        let tlc = (f & 1 != 0).then(|| home.join("fake-tlc"));
+        let tlc = (f & 1 != 0).then(|| fake_tlc_path(home));
         ch.register(Arc::new(FormalCheck::with_toolchain(FormalToolchain {
             tlc,
             ..FormalToolchain::default()

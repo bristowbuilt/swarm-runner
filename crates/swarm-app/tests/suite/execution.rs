@@ -446,8 +446,7 @@ async fn profile_hub(p: &OwnerProfile) -> Res<(Hub, String, String)> {
         crate::common::write(&h.repo, ".swarm/formal/RigourFloor.cfg", "INIT Init\n")?;
         git(&h.repo, &["add", "-A"])?;
         git(&h.repo, &["commit", "-q", "-m", "formal model"])?;
-        let tlc = h.home.join("fake-tlc");
-        crate::common::executable(&tlc, "#!/bin/sh\nexit 0\n")?;
+        let tlc = crate::common::write_fake_tlc(&h.home, None)?;
         let tc = FormalToolchain {
             tlc: Some(tlc),
             ..FormalToolchain::default()

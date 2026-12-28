@@ -18,7 +18,9 @@ use swarm_github::MockGithubClient;
 use swarm_store::{RunStore, execution::Binding};
 use tempfile::TempDir;
 
-use crate::common::{Res, base_engine_opts, executable, git, wait_snapshot, write};
+use crate::common::{
+    Res, base_engine_opts, executable, fake_tlc_path, git, wait_snapshot, write, write_fake_tlc,
+};
 use crate::execution::stream;
 
 pub(super) const ISSUE_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -265,7 +267,7 @@ impl Env {
         }
         let base = git(&repo, &["rev-parse", "HEAD"])?;
         write(&home, "owner-config.toml", OWNER_CONFIG)?;
-        executable(&home.join("fake-tlc"), "#!/bin/sh\nexit 0\n")?;
+        write_fake_tlc(&home, None)?;
         let faults = Shared::default();
         let played = Arc::clone(&faults);
         let driver = Arc::new(MockDriverExecutor::with_handler(move |req| {
@@ -298,7 +300,7 @@ impl Env {
         opts.spec_test_command = Some(vec!["sh".into(), "-c".into(), TEST_CMD.into()]);
         let mut checks = ProjectCheckRegistry::new();
         checks.register(Arc::new(FormalCheck::with_toolchain(FormalToolchain {
-            tlc: Some(home.join("fake-tlc")),
+            tlc: Some(fake_tlc_path(home)),
             ..FormalToolchain::default()
         })))?;
         let github = Arc::new(MockGithubClient::new());

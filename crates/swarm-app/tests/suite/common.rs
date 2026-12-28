@@ -68,6 +68,41 @@ pub(crate) fn executable(path: &Path, body: &str) -> Res<()> {
     Ok(())
 }
 
+pub(crate) fn fake_tlc_path(dir: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        dir.join("fake-tlc")
+    }
+    #[cfg(windows)]
+    {
+        dir.join("fake-tlc.cmd")
+    }
+}
+
+pub(crate) fn write_fake_tlc(dir: &Path, log: Option<&Path>) -> Res<PathBuf> {
+    let path = fake_tlc_path(dir);
+    #[cfg(not(windows))]
+    {
+        let body = match log {
+            Some(log) => format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+            None => "#!/bin/sh\nexit 0\n".to_owned(),
+        };
+        executable(&path, &body)?;
+    }
+    #[cfg(windows)]
+    {
+        let body = match log {
+            Some(log) => format!("@echo %*>>\"{}\"\r\n@exit /b 0\r\n", log.display()),
+            None => "@exit /b 0\r\n".to_owned(),
+        };
+        std::fs::write(&path, body)?;
+    }
+    Ok(path)
+}
+
 pub(crate) fn init_git_repo(repo: &Path, origin: Option<&Path>) -> Res<()> {
     std::fs::create_dir_all(repo)?;
     git(repo, &["init", "-q", "-b", "main"])?;
