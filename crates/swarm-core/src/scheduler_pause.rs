@@ -34,6 +34,7 @@ pub(crate) fn open_pause_decision(
     if kind == DecisionKind::GateOverride
         && let Some(gate) = gate_id.as_deref()
     {
+        body.push_str(&crate::spec_exceptions::approval_note(snapshot, gate));
         body.push_str(&failed_check_evidence(snapshot, gate));
     }
     let default_approve = match kind {

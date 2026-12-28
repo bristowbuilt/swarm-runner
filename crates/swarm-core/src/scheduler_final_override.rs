@@ -188,7 +188,10 @@ pub(crate) fn handle_decision_resolved(
             apply_budget_raise(snapshot, new_max_cost_usd, new_max_turns_per_worker);
             Ok(Vec::new())
         }
-        DecisionKind::GateOverride => council_or_complete(snapshot),
+        DecisionKind::GateOverride => {
+            crate::spec_exceptions::record_approved(snapshot, card_id);
+            council_or_complete(snapshot)
+        }
         DecisionKind::EnvironmentFault => resolve_environment_fault(
             snapshot,
             card_id,
@@ -397,7 +400,7 @@ pub(crate) fn council_or_complete(
         let full_check_ready = latest_proof_satisfied(&snapshot.proofs, |p| {
             p.kind == ProofKind::FullCheck && p.code_tree_oid == tree
         }) || waived(&ProofKind::FullCheck);
-        let spec_unrun = snapshot.rigour.requires_spec()
+        let spec_unrun = snapshot.requires_regression_suite()
             && !has_proof(&ProofKind::SpecTests)
             && !waived(&ProofKind::SpecTests);
         let project_unrun = snapshot

@@ -3,6 +3,7 @@
 
 use swarm_core::controls::{Actor, ModelReassignment};
 use swarm_core::ids::{DecisionCardId, RunId, TicketId};
+use swarm_engine::rigour_floor::{OrdinaryFloorRequest, resolve_ordinary_floor};
 use swarm_engine::{DecisionResolution, ReassignModelSpec};
 
 use crate::dto::{
@@ -46,10 +47,22 @@ impl AppService {
         req: LaunchRunRequest,
         actor: Actor,
     ) -> Result<LaunchRunResponse, AppError> {
-        let run_id = self
-            .engine
-            .launch_run(launch_spec(req)?, actor.external())
+        let spec = launch_spec(req)?;
+        let actor = actor.external();
+        if actor == Actor::Agent {
+            let repo = self.repo(&spec.repo_id).await?;
+            let repo_path = std::path::Path::new(&repo.path);
+            let base_sha = swarm_git::tree::rev_parse_head(repo_path).await?;
+            resolve_ordinary_floor(OrdinaryFloorRequest {
+                hub_home: &self.engine.options().hub_home,
+                repo_path,
+                repo_id: &spec.repo_id,
+                base_sha: &base_sha,
+                requested: spec.rigour,
+            })
             .await?;
+        }
+        let run_id = self.engine.launch_run(spec, actor).await?;
         self.finish_launch(run_id).await
     }
 

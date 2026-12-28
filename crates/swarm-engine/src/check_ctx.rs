@@ -62,12 +62,13 @@ impl RunCtx {
             None
         };
         let extra: Vec<PathBuf> = target_dir.iter().chain(swift_dir.iter()).cloned().collect();
+        let snapshot = self.snap();
         let mut ctx = build_check_context(CheckContextSpec {
             repo_path: self.repo_path().to_path_buf(),
             worktree_path: worktree.to_path_buf(),
             base_sha: self.base_sha.clone(),
             head_sha: commit.clone(),
-            rigour: self.snap().rigour,
+            rigour: snapshot.rigour,
             effective_config: self.config.clone(),
             opt_in_flags: self.opt_in_flags.clone(),
             sandbox: self.check_sandbox(worktree, &extra),
@@ -84,7 +85,7 @@ impl RunCtx {
                 .entry("SWARM_SWIFT_SCRATCH_DIR".to_owned())
                 .or_insert_with(|| dir.to_string_lossy().into_owned());
         }
-        Ok(ctx)
+        Ok(ctx.with_formal_proof(snapshot.formal_proof))
     }
 
     fn uses_swift(&self, worktree: &Path) -> bool {

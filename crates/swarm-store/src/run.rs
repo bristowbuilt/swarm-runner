@@ -47,6 +47,17 @@ impl RunStore {
         self.db.read(run_snapshot::load).await
     }
 
+    /// A v15/v16 row predates commitment metadata. The first replacement
+    /// of that row consumes the migration marker in the same transaction.
+    pub async fn pending_rigour_upgrade(&self) -> Result<bool, StoreError> {
+        self.db.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_meta WHERE rigour_upgrade_pending=1 AND minimum_rigour IS NULL)",
+                [], |row| row.get(0),
+            )?)
+        }).await
+    }
+
     /// Every proof in order with its row id (step `proof-<id>`); without `with_output`
     /// the outputs are never read.
     pub async fn list_proofs(

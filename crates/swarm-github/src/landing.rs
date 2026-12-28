@@ -52,6 +52,9 @@ pub struct RunPrSummary {
     /// Final check failures verified as inherited from an owner-acknowledged red baseline.
     #[serde(default)]
     pub inherited_baseline_failures: Vec<String>,
+    /// Why the run must not be published: its confirmed P0/P1 findings are unresolved.
+    #[serde(default)]
+    pub delivery_refusal: Option<String>,
 }
 
 impl RunPrSummary {
@@ -70,6 +73,7 @@ impl RunPrSummary {
             council_coverage: Vec::new(),
             generated_files: Vec::new(),
             inherited_baseline_failures: Vec::new(),
+            delivery_refusal: None,
         }
     }
 
@@ -241,12 +245,24 @@ impl PrLandingService {
 
     /// Pushes `run.run_branch` to `origin` and opens its PR (or refreshes the open one's title
     /// and body). Safe to repeat or call concurrently with auto-land: it never opens a second PR.
+    /// Every PR goes through here, so here is where a run with open blockers is refused.
     pub async fn land_run_as_pr(
         &self,
         repo_path: &Path,
         run: &HubRunEntry,
         summary: &RunPrSummary,
         draft: bool,
+    ) -> Result<PullRequestInfo, GithubError> {
+        self.land_pinned(repo_path, run, summary, draft, None).await
+    }
+
+    async fn land_pinned(
+        &self,
+        repo_path: &Path,
+        run: &HubRunEntry,
+        summary: &RunPrSummary,
+        draft: bool,
+        reviewed: Option<&swarm_core::ids::CommitSha>,
     ) -> Result<PullRequestInfo, GithubError> {
         let _guard = self.lock.lock().await;
         if run.state != RunState::Completed {
@@ -256,11 +272,23 @@ impl PrLandingService {
                 run.state.as_str()
             )));
         }
+        if let Some(refusal) = &summary.delivery_refusal {
+            return Err(GithubError::InvalidState(refusal.clone()));
+        }
         check_branch(repo_path, &run.run_branch).await?;
         check_branch(repo_path, &run.base_branch).await?;
         self.client.check_auth(repo_path).await?;
-        let refspec = format!("refs/heads/{0}:refs/heads/{0}", run.run_branch);
-        push(&Git::at(repo_path), &refspec, true).await?;
+        let branch = format!("refs/heads/{}", run.run_branch);
+        let tip = swarm_git::tree::rev_parse(repo_path, &branch).await?;
+        if reviewed.is_some_and(|head| *head != tip) {
+            return Err(GithubError::InvalidState(
+                "run branch moved after review".into(),
+            ));
+        }
+        // Resolve before push, then name exactly that object in the refspec.
+        // A concurrent branch update must not be uploaded under an old review.
+        let refspec = format!("{tip}:{branch}");
+        push(&Git::at(repo_path), &refspec, false).await?;
 
         let title = run.title.clone();
         let body = render_pr_body(summary);
@@ -325,7 +353,7 @@ impl PrLandingService {
         }
         let mut summary = summary.clone();
         summary.waived_gates.clone_from(waived_gates);
-        self.land_run_as_pr(&repo_path, &run, &summary, draft)
+        self.land_pinned(&repo_path, &run, &summary, draft, Some(head_sha))
             .await
             .map(Some)
     }

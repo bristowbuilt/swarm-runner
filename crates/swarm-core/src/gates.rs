@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::council::{CouncilOutcome, CouncilRound};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RunId, TicketId, TreeOid};
 use crate::ports::CheckStatus;
-use crate::spec::{SpecRecord, SpecState};
+use crate::spec::{SpecException, SpecRecord, SpecState, expected_locks};
+use crate::spec_exceptions::relied_on_card;
 use crate::ticket::{Ticket, TicketState, ticket_requires_diff_review};
 use crate::types::{MAX_TWEAK_FILES, Rigour};
 
@@ -146,6 +147,8 @@ pub struct GateInput<'a> {
     pub current_code_tree_oid: Option<&'a TreeOid>,
     /// Git blob OIDs of locked spec test files on the current run-root HEAD.
     pub current_spec_file_hashes: &'a BTreeMap<String, String>,
+    /// Owner-approved locked-test exceptions; each counts only with its approved card.
+    pub spec_exceptions: &'a [SpecException],
     pub unreviewed_commits: u32,
     pub changed_file_count: usize,
     pub cli_override_reason: Option<&'a str>,
@@ -159,7 +162,7 @@ pub fn evaluate_completion_gate(input: &GateInput<'_>) -> GateResult {
     check_tweak_budget(input, &mut raw_blockers);
     check_full_check(input, &mut raw_blockers);
     check_ticket_signoffs(input, &mut raw_blockers);
-    check_specs_and_tests(input, &mut raw_blockers);
+    let spec_exception = check_specs_and_tests(input, &mut raw_blockers);
     check_blind_council(input, &mut raw_blockers);
     check_project_checks(input, &mut raw_blockers);
     check_unreviewed_commits(input, &mut raw_blockers);
@@ -182,6 +185,10 @@ pub fn evaluate_completion_gate(input: &GateInput<'_>) -> GateResult {
             }
         }
         remaining.push(blocker);
+    }
+    // Accepted locked-test drift stays a reported waiver on every later tree.
+    if let Some(card_id) = spec_exception {
+        approved_overrides.push((gate_for(&ProofKind::SpecTests).unwrap_or_default(), card_id));
     }
 
     GateResult {
@@ -371,10 +378,15 @@ fn check_ticket_signoffs(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     }
 }
 
-fn check_specs_and_tests(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
+/// The approval that excused locked-test drift, when the gate passes only because of it.
+fn check_specs_and_tests(
+    input: &GateInput<'_>,
+    out: &mut Vec<GateBlocker>,
+) -> Option<DecisionCardId> {
     if !input.rigour.requires_spec() {
-        return;
+        return None;
     }
+    let mut excused = None;
     let mut unlocked = Vec::new();
     let mut tampered = Vec::new();
     for ticket in input
@@ -387,8 +399,17 @@ fn check_specs_and_tests(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
             ticket_specs().any(|s| matches!(s.state, SpecState::Draft | SpecState::Reviewing));
         match ticket_specs().rev().find(|s| s.state == SpecState::Locked) {
             Some(spec) if !has_open_draft => {
-                if let Err(violations) = spec.verify_locked_hashes(input.current_spec_file_hashes) {
+                let expected =
+                    expected_locks(spec, input.run_id, input.decisions, input.spec_exceptions);
+                if let Err(violations) =
+                    spec.verify_expected_hashes(&expected, input.current_spec_file_hashes)
+                {
                     tampered.push(format!("{}: {}", ticket.id, violations.join(", ")));
+                }
+                if let Some(card) =
+                    relied_on_card(spec, input.run_id, input.decisions, input.spec_exceptions)
+                {
+                    excused = Some(card.clone());
                 }
             }
             _ => unlocked.push(ticket.id.as_str()),
@@ -412,7 +433,9 @@ fn check_specs_and_tests(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
                 tampered.join("; ")
             ),
         ));
+        return None;
     }
+    excused
 }
 
 fn check_blind_council(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {

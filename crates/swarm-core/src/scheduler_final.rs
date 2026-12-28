@@ -264,7 +264,7 @@ fn combine_work_failures_with_env_notes(
 
 fn required_final_check_kinds(snapshot: &RunSnapshot) -> Vec<(String, ProofKind)> {
     let mut kinds: Vec<(String, ProofKind)> = vec![("full_check".to_owned(), ProofKind::FullCheck)];
-    if snapshot.rigour.requires_spec() {
+    if snapshot.requires_regression_suite() {
         kinds.push(("spec_tests".to_owned(), ProofKind::SpecTests));
     }
     for id in snapshot.all_required_project_checks() {
@@ -288,11 +288,13 @@ fn latest_tree_proof<'a>(
     tree: &crate::ids::TreeOid,
     kind: &ProofKind,
 ) -> Option<&'a ProofRecord> {
-    snapshot
-        .proofs
-        .iter()
-        .rev()
-        .find(|p| p.kind == *kind && p.code_tree_oid == *tree)
+    snapshot.proofs.iter().rev().find(|p| {
+        p.kind == *kind
+            && p.code_tree_oid == *tree
+            && (snapshot.delivery_scope.is_none()
+                || (p.ticket_id.is_none()
+                    && Some(&p.commit_sha) == snapshot.run_root_head.as_ref()))
+    })
 }
 
 fn unwaived_final_checks(
@@ -372,6 +374,15 @@ pub(crate) fn try_complete_run(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let gate = evaluate_completion_gate(&snapshot.gate_input());
     if gate.passed {
+        if let Some(detail) = snapshot.delivery_blocker() {
+            snapshot.set_stage(RunState::FinalVerification);
+            return Ok(vec![SchedulerAction::WakeCoordinatorException(
+                CoordinatorException::FinalCheckFailed {
+                    check_id: "approved_delivery".into(),
+                    detail: detail.into(),
+                },
+            )]);
+        }
         let mut waived_gates = gate.cli_waived_gates;
         waived_gates.extend(gate.approved_overrides.into_iter().map(|(code, _)| code));
         snapshot.set_stage(RunState::Completed);

@@ -358,6 +358,8 @@ impl RunCtx {
                 }
             }
         }
+        // Last, so nothing above it can shorten or restate what was approved.
+        brief.push_str(&crate::approved_design::prompt_section(&self.snap(), spec)?);
         compose_prompt(&PromptInput {
             coordinator_stage: spec.coordinator_stage,
             builder_preamble_only: spec.builder_preamble_only,

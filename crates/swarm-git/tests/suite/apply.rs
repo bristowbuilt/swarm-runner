@@ -117,3 +117,35 @@ async fn moved_head_fails_without_rewinding_owner_commits() -> TestResult {
     assert_eq!(head(&fx.repo)?, head_sha, "reported head is the real HEAD");
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_apply_pins_both_heads_without_creating_an_untested_merge() -> TestResult {
+    let fx = Fixture::new()?;
+    let ws = finished_run(&fx).await?;
+    let base = head(&fx.repo)?;
+    let tested = swarm_git::tree::rev_parse(&fx.repo, ws.run_branch()).await?;
+    for (target, reviewed) in [(&base, &base), (&tested, &tested)] {
+        assert!(
+            swarm_git::apply_pinned_run(
+                &fx.repo,
+                ws.run_branch(),
+                Some("main"),
+                Some(target),
+                Some(reviewed)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(head(&fx.repo)?, base);
+    }
+    swarm_git::apply_pinned_run(
+        &fx.repo,
+        ws.run_branch(),
+        Some("main"),
+        Some(&base),
+        Some(&tested),
+    )
+    .await?;
+    assert_eq!(head(&fx.repo)?, tested);
+    Ok(())
+}

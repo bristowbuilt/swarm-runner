@@ -323,6 +323,7 @@ fn approved_final_check_overrides_start_blind_council_including_after_fix_round(
             round_id: "council-1".to_owned(),
             run_root: run_root('2', 1, 2, &hashes)?,
             check: None,
+            repaired: Vec::new(),
         },
     )?;
     final_check(&mut fix, ProofKind::FullCheck, CheckStatus::Failed)?;

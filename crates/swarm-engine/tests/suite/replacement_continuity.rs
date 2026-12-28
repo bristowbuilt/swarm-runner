@@ -86,6 +86,19 @@ async fn harness() -> Res<Harness> {
                 };
                 json!({"findings":findings,"reviewed_files":manifest_review_files(&req.prompt)})
             }
+            (RoleId::Verifier, Some(VerifierLens::TraceAudit))
+                if req.prompt.contains("comes from a predecessor") =>
+            {
+                // The mock judge names the same filter defect again on the replacement.
+                // Its two historical reports must both reach audit and stay blocked.
+                assert!(req.prompt.contains("Finding 2 comes from a predecessor"));
+                assert!(req.prompt.contains("Finding 3 comes from a predecessor"));
+                json!({"verdicts":[
+                    {"finding_id":1, "verdict":"confirmed", "note":"traced filter defect"},
+                    {"finding_id":2, "verdict":"duplicate", "duplicate_of":1},
+                    {"finding_id":3, "verdict":"duplicate", "duplicate_of":1}
+                ]})
+            }
             _ => return respond(req, &script),
         };
         Ok(MockDriverExecutor::completed(
@@ -208,6 +221,17 @@ async fn replacement(explicit: bool) -> Res<()> {
     assert_eq!(seed.completed_council_fix_rounds, 2);
     assert_eq!(seed.unresolved_defects, prior.unresolved_defects);
     assert_eq!(seed.prev_council_head, prior.prev_council_head);
+    assert_eq!(prior.repair_attempts.len(), 1, "the first attempt bounced");
+    let mut history = prior.repair_attempts.clone();
+    for entry in &mut history {
+        entry.predecessor = Some(prior.run_id.clone());
+        assert!(
+            seed.last_repair_failure(&entry.round_id, &entry.finding_ids)
+                .is_none()
+        );
+        assert!(seed.interrupted_repair(&entry.round_id).is_none());
+    }
+    assert_eq!(seed.repair_attempts, history);
     assert_eq!(
         e.wait_for_run(&next, WAIT).await?,
         RunState::Completed,
@@ -216,6 +240,7 @@ async fn replacement(explicit: bool) -> Res<()> {
     );
     let done = e.snapshot(&next).await?;
     assert_eq!(done.completed_council_fix_rounds, 3);
+    verify_historical_audit(e, &next).await?;
     let fixes: Vec<_> = h
         .requests_of(RoleId::Builder)
         .into_iter()
@@ -234,6 +259,30 @@ async fn replacement(explicit: bool) -> Res<()> {
     assert_eq!(restored.completed_council_fix_rounds, 3);
     assert_eq!(restored.unresolved_defects, done.unresolved_defects);
     assert_eq!(restored.prev_council_head, done.prev_council_head);
+    assert!(restored.repair_attempts.starts_with(&history));
+    assert_eq!(restored.repair_attempts, done.repair_attempts);
     reopened.shutdown().await;
+    Ok(())
+}
+
+async fn verify_historical_audit(e: &EngineManager, id: &swarm_core::ids::RunId) -> Res<()> {
+    let historical = e.list_council_rounds(id).await?;
+    let first_review = historical
+        .iter()
+        .find(|r| r.id == "council-1")
+        .ok_or("first review")?;
+    assert_eq!(
+        first_review
+            .findings
+            .iter()
+            .filter(|f| f.is_inherited_check()
+                && f.audit_verdict == Some(swarm_core::council::AuditVerdict::Duplicate))
+            .count(),
+        2
+    );
+    assert_eq!(
+        first_review.submitted_judges.len(),
+        first_review.expected_judges.len()
+    );
     Ok(())
 }

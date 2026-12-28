@@ -11,6 +11,7 @@ use swarm_engine::execution::{
     ExecutionSnapshotRequest, ExecutionState, Policy, RecoverRunRequest, RelayDecisionRequest,
     Tool,
 };
+use swarm_engine::rigour_floor::{ScopedFloorRequest, resolve_scoped_floor};
 mod guard;
 
 type Grant = (AuthenticatedScope, Policy);
@@ -32,7 +33,30 @@ pub(crate) async fn invoke(
         .execute(&name, &body, grant)
         .await
         .map(Json)
-        .map_err(|_err| denied())
+        .map_err(|error| {
+            if name == AdmitRunRequest::NAME
+                && matches!(
+                    error,
+                    AppError::Engine(swarm_engine::EngineError::AdmissionDeferred)
+                )
+            {
+                return error;
+            }
+            // Use categories rather than raw payloads, private proofs or workspace paths.
+            let reason = match &error {
+                AppError::Engine(swarm_engine::EngineError::Conflict(_)) => {
+                    "scope, policy or claim conflict"
+                }
+                AppError::Engine(swarm_engine::EngineError::Preflight(_)) => "launch preflight",
+                AppError::Engine(swarm_engine::EngineError::ResourceWait(reason)) => reason,
+                AppError::Store(_) | AppError::Engine(swarm_engine::EngineError::Store(_)) => {
+                    "execution store"
+                }
+                _ => error.class().1,
+            };
+            tracing::warn!(operation = %name, reason, "scoped execution refused");
+            denied()
+        })
 }
 
 fn decode<T: Tool>(body: &[u8]) -> Result<T, AppError> {
@@ -47,7 +71,15 @@ impl AppService {
         policy: &Policy,
     ) -> Result<ExecutionSnapshotReply, AppError> {
         let engine = self.engine();
-        let mut view = engine.execution_snapshot_v1(request).await?;
+        let mut view = match engine.execution_snapshot_v1(request).await {
+            Err(swarm_engine::EngineError::Conflict(_)) => {
+                return Ok(engine
+                    .legacy_execution_evidence(request, policy, None)
+                    .await?
+                    .0);
+            }
+            result => result?,
+        };
         if view.state != ExecutionState::Paused {
             return Ok(view);
         }
@@ -58,6 +90,19 @@ impl AppService {
             .await?
             .ok_or_else(denied)?;
         let candidates = std::mem::take(&mut view.decisions);
+        if !candidates.is_empty()
+            && record.binding.policy["resource"] == "scope"
+            && (record.binding.policy["policy"] != json!(policy)
+                || engine
+                    .restore_paused_scope(&record.binding, || {
+                        crate::auth::read_hub_token(&engine.options().hub_home)
+                            .is_ok_and(|token| token.as_deref() == Some(self.hub_token()))
+                    })
+                    .await
+                    .is_err())
+        {
+            return Ok(view);
+        }
         let mut issued = Vec::new();
         for p in candidates {
             if policy.actions.contains(&p.action)
@@ -112,6 +157,23 @@ impl AppService {
                 if bundle["policy"] != json!(policy) {
                     return Err(denied());
                 }
+                let repo = self.repo(&scope.repo_id).await?;
+                let approval_ref = r.approval_ref.clone().map(TryInto::try_into).transpose()?;
+                // Check before dispatch. Admission revalidates and binds the selected
+                // metadata separately from the unchanged prerequisite bundle.
+                resolve_scoped_floor(ScopedFloorRequest {
+                    hub_home: &e.options().hub_home,
+                    repo_path: std::path::Path::new(&repo.path),
+                    context: &r.context,
+                    policy: &policy,
+                    requested: r.rigour.unwrap_or_default(),
+                    approval_ref: approval_ref.as_ref(),
+                    design_revision: r
+                        .design_revision
+                        .as_ref()
+                        .map(swarm_engine::execution::Identifier::as_str),
+                })
+                .await?;
                 let engine = Arc::clone(e);
                 let context = r.context.clone();
                 let bundle = bundle.clone();
@@ -140,7 +202,21 @@ impl AppService {
                 return Ok(json!(self.scoped_snapshot(&decode(body)?, &policy).await?));
             }
             ExecutionEventsRequest::NAME => {
-                return Ok(json!(e.execution_events_v1(&decode(body)?).await?));
+                let page = decode::<ExecutionEventsRequest>(body)?;
+                let reply = match e.execution_events_v1(&page).await {
+                    Err(swarm_engine::EngineError::Conflict(_)) => {
+                        let request = ExecutionSnapshotRequest {
+                            context: page.context.clone(),
+                            run_id: page.run_id.clone(),
+                        };
+                        e.legacy_execution_evidence(&request, &policy, Some(&page))
+                            .await?
+                            .1
+                            .ok_or_else(denied)?
+                    }
+                    result => result?,
+                };
+                return Ok(json!(reply));
             }
             RecoverRunRequest::NAME => {
                 let r = decode::<RecoverRunRequest>(body)?;
@@ -222,6 +298,9 @@ fn schema(name: &str) -> Value {
         }
     }
     if name == AdmitRunRequest::NAME {
+        fields["rigour"] = json!({"type":"string","enum":["tweak","fast","standard","formal"]});
+        fields["approval_ref"] = json!({"type":"string"});
+        fields["design_revision"] = json!({"type":"string"});
         fields["predecessor_run_id"] = json!({"type":"string"});
         fields["issue_requirements"] = json!({"type":"object","propertyNames":{"format":"uuid"},"additionalProperties":{"type":"array","items":{"type":"string"}}});
     }

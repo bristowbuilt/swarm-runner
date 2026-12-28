@@ -115,6 +115,7 @@ pub(crate) fn compose_blind_judge_brief(
             .prior_confirmed_findings
             .clone_from(&snap.prev_council_findings);
     }
+    add_open_defects(&mut facts.prior_confirmed_findings, &snap);
     let brief = compose_blind_judge_brief_with_facts(
         &ctx.goal,
         &snap,
@@ -126,6 +127,30 @@ pub(crate) fn compose_blind_judge_brief(
         missing_followup,
     );
     format!("Council scope: {}\n{brief}", serde_json::json!(disposition))
+}
+
+/// Adds every open defect confirmed on other code than the round reviews: a clean review clears
+/// it, so its judges must have looked for it. One confirmed on this very code is not mentioned
+/// (the judges stay blind to it), and their review does not clear it.
+fn add_open_defects(prior: &mut Vec<PriorCouncilFinding>, snap: &RunSnapshot) {
+    let Some(round) = &snap.council else {
+        return;
+    };
+    for d in &snap.unresolved_defects {
+        if d.code_tree_oid.as_ref() == Some(&round.code_tree_oid)
+            || prior
+                .iter()
+                .any(|p| p.file_path == d.file_path && p.summary == d.summary)
+        {
+            continue;
+        }
+        prior.push(PriorCouncilFinding {
+            severity: d.severity,
+            file_path: d.file_path.clone(),
+            summary: d.summary.clone(),
+            audit_note: None,
+        });
+    }
 }
 
 /// Renders all non-cancelled tickets' acceptance scenarios as a flat, anonymized markdown
@@ -182,35 +207,40 @@ fn render_blind_constraints(out: &mut String, snap: &RunSnapshot, facts: &JudgeB
 }
 
 fn render_reverification_scope(out: &mut String, facts: &JudgeBriefFacts) {
-    if !facts.scoped_reverification {
+    if facts.scoped_reverification {
+        out.push_str("\n## Re-verification scope (post-fix diff only)\n");
+        out.push_str(
+            "This is a targeted re-verification pass after a follow-up fix. The diff below covers \
+             ONLY the changes introduced since the previous review snapshot (the complete \
+             `.git`-free codebase export is still readable on disk for checking surrounding code \
+             and cross-file callers).\n\
+             Check only the listed defects and regressions introduced by the fix.\n",
+        );
+    }
+    if facts.prior_confirmed_findings.is_empty() {
         return;
     }
-    out.push_str("\n## Re-verification scope (post-fix diff only)\n");
-    out.push_str(
-        "This is a targeted re-verification pass after a follow-up fix. The diff below covers \
-         ONLY the changes introduced since the previous review snapshot (the complete \
-         `.git`-free codebase export is still readable on disk for checking surrounding code \
-         and cross-file callers).\n\
-         Check only the listed defects and regressions introduced by the fix.\n",
-    );
-    if !facts.prior_confirmed_findings.is_empty() {
-        out.push_str("\n### Confirmed blocking defects being verified\n");
-        for item in &facts.prior_confirmed_findings {
-            let _ = write!(
-                out,
-                "- [{:?}] `{}`: {}",
-                item.severity, item.file_path, item.summary
-            );
-            if let Some(note) = item
-                .audit_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = write!(out, " (audit note: {note})");
-            }
-            out.push('\n');
+    out.push_str(if facts.scoped_reverification {
+        "\n### Confirmed blocking defects being verified\n"
+    } else {
+        "\n## Earlier confirmed blocking defects\n\
+         Check each one in this code and report it again if it is still there.\n"
+    });
+    for item in &facts.prior_confirmed_findings {
+        let _ = write!(
+            out,
+            "- [{:?}] `{}`: {}",
+            item.severity, item.file_path, item.summary
+        );
+        if let Some(note) = item
+            .audit_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, " (audit note: {note})");
         }
+        out.push('\n');
     }
 }
 
@@ -410,7 +440,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
             Some((format!("project_check:{id}"), gate))
         })
         .collect();
-    if snap.rigour.requires_spec()
+    if snap.requires_regression_suite()
         && !on_tree().any(|p| p.kind == ProofKind::SpecTests)
         && let Some(gate) = gate_for(&ProofKind::SpecTests)
     {

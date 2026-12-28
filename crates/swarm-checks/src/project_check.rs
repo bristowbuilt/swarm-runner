@@ -13,6 +13,7 @@ use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::paths::matches_owned_path;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
+use swarm_core::rigour_contract::FormalProofSpec;
 use swarm_core::types::{Rigour, SandboxPolicy};
 
 use crate::cache::{BuildJobLimiter, CheckCache, CheckCacheKey};
@@ -35,6 +36,7 @@ pub struct CheckContext {
     pub commit_sha: CommitSha,
     pub code_tree_oid: TreeOid,
     pub rigour: Rigour,
+    pub formal_proof: Option<FormalProofSpec>,
     pub effective_config: EffectiveConfig,
     /// Repo-relative files changed in `base_sha..commit_sha`.
     pub changed_files: Vec<String>,
@@ -50,6 +52,12 @@ pub struct CheckContext {
 }
 
 impl CheckContext {
+    #[must_use]
+    pub fn with_formal_proof(mut self, formal_proof: Option<FormalProofSpec>) -> Self {
+        self.formal_proof = formal_proof;
+        self
+    }
+
     /// The complete declared environment for a subprocess, with `extra` merged on top.
     pub fn env_for(&self, extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut out = if self.env.is_empty() {
@@ -126,6 +134,11 @@ pub trait ProjectCheck: Send + Sync {
 
     fn run<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<CheckOutcome, CheckError>>;
 
+    /// Check prerequisites before a workspace exists.
+    fn preflight<'a>(&'a self, _ctx: &'a CheckContext) -> BoxFuture<'a, Result<(), CheckError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Whether this check applies to `ctx`; defaults to [`trigger_matches`] on `spec().trigger`.
     fn is_triggered<'a>(
         &'a self,
@@ -139,6 +152,17 @@ pub trait ProjectCheck: Send + Sync {
     /// `code_tree_oid`), so their results are cached per commit instead of per code tree.
     fn cache_by_code_tree(&self) -> bool {
         true
+    }
+}
+
+trait FormalCacheKey {
+    fn cache_key(&self) -> Result<String, CheckError>;
+}
+
+impl FormalCacheKey for FormalProofSpec {
+    fn cache_key(&self) -> Result<String, CheckError> {
+        // Preserve both paths without delimiter collisions.
+        Ok(serde_json::to_string(self)?)
     }
 }
 
@@ -222,8 +246,11 @@ impl ProjectCheckRegistry {
             .ok_or_else(|| CheckError::InvalidInput(format!("unknown project check '{id}'")))?;
         let kind = ProofKind::ProjectCheck(id.to_owned());
         let mut extra_key = format!("base={}", ctx.base_sha);
-        if !check.cache_by_code_tree() {
+        if cache.requires_commit() || !check.cache_by_code_tree() {
             extra_key = format!("{extra_key};commit={}", ctx.commit_sha);
+        }
+        if let ("formal", Some(proof)) = (id, &ctx.formal_proof) {
+            extra_key = format!("{extra_key};proof={}", proof.cache_key()?);
         }
         let key = CheckCacheKey {
             code_tree_oid: ctx.code_tree_oid.clone(),

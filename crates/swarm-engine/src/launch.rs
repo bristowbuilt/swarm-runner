@@ -8,20 +8,21 @@ use std::sync::Arc;
 
 use swarm_checks::{
     CheckContextSpec, CheckSandboxSpec, JigRegistry, build_check_context, build_check_sandbox,
-    load_effective_config_at_base, load_repo_config_at_base, load_rules_at_base,
+    load_effective_config_at_base, load_rules_at_base,
 };
 use swarm_core::config::{ResolvedRunModels, RunModelsConfig, validate_cost_cap};
 use swarm_core::controls::Actor;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use swarm_core::paths::protected_check_paths;
 use swarm_core::ports::DriverKind;
-use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
+use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
 use swarm_core::ticket::Ticket;
 use swarm_core::types::{Rigour, SandboxMode};
 use swarm_git::RunWorkspaces;
 use swarm_git::tree::{compute_code_tree_oid, list_files_at_commit};
 use swarm_store::{HubRepoEntry, HubRunEntry, RunStore};
 
+use crate::approved_design;
 use crate::context::{Msg, Prepared, RunIdentity, RunParts, Shared, start_run};
 use crate::error::EngineError;
 use crate::gitx;
@@ -29,8 +30,10 @@ use crate::launch_models::{RunModelsInput, resolve_and_apply, validate_launch_mo
 use crate::model_router::{configured_models, healthy_families};
 use crate::options::default_test_command;
 use crate::prompts::PlanTicket;
+use crate::rigour_floor::{self, OrdinaryFloorRequest};
 use crate::runtime::RunRuntime;
 use crate::time::{now_utc, short_uuid};
+use swarm_core::rigour_contract::BoundRigourMetadata;
 
 /// What the owner asks for in one launch.
 #[derive(Debug, Clone)]
@@ -49,6 +52,7 @@ pub struct LaunchSpec {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Replacement {
+    pub repair_attempts: Vec<swarm_core::council::RepairAttempt>,
     pub completed_council_fix_rounds: u32,
     pub unresolved_defects: Vec<swarm_core::council::UnresolvedDefectRef>,
     pub prev_council_head: Option<CommitSha>,
@@ -57,6 +61,7 @@ pub(crate) struct Replacement {
 impl Replacement {
     fn seed(self, snapshot: &mut RunSnapshot) {
         snapshot.completed_council_fix_rounds = self.completed_council_fix_rounds;
+        snapshot.repair_attempts = self.repair_attempts;
         snapshot.unresolved_defects = self.unresolved_defects;
         snapshot.prev_council_head = self.prev_council_head;
     }
@@ -164,7 +169,12 @@ pub(crate) async fn prepare(
         .spec_test_command
         .clone()
         .or_else(|| default_test_command(&jig_ids, repo));
-    if rigour.requires_spec() && test_command.is_none() {
+    if rigour.requires_spec()
+        && test_command
+            .as_ref()
+            .and_then(|cmd| cmd.first())
+            .is_none_or(|prog| prog.trim().is_empty())
+    {
         return Err(preflight(format!(
             "rigour '{}' needs a spec test command and none is known for jigs {jig_ids:?}",
             rigour.as_str()
@@ -270,19 +280,145 @@ async fn record_run(
     Ok(shared.hub.create_run(&entry).await?)
 }
 
-async fn check_floor(repo: &Path, base_sha: &CommitSha, rigour: Rigour) -> Result<(), EngineError> {
-    let floor = load_repo_config_at_base(repo, base_sha)
-        .await?
-        .project
-        .rigour;
-    if let Some(floor) = floor.filter(|f| rigour < *f) {
-        return Err(preflight(format!(
-            "this repository requires rigour '{}' or higher (asked for '{}')",
-            floor.as_str(),
-            rigour.as_str()
-        )));
+async fn trusted_floor(
+    shared: &Shared,
+    repo: &HubRepoEntry,
+    base_sha: &CommitSha,
+    requested: Rigour,
+    binding: Option<&swarm_store::execution::Binding>,
+    allow_missing_inventory: bool,
+) -> Result<BoundRigourMetadata, EngineError> {
+    let home = &shared.opts.hub_home;
+    let path = Path::new(&repo.path);
+    if let Some(binding) = binding {
+        let c = crate::actions::resources::context(binding)?;
+        let policy = serde_json::from_value(
+            binding
+                .policy
+                .get("policy")
+                .unwrap_or(&binding.policy)
+                .clone(),
+        )?;
+        let bound = if allow_missing_inventory && !home.join("resources.json").try_exists()? {
+            rigour_floor::revalidate_parked(home, path, binding, &c, &policy).await?
+        } else {
+            rigour_floor::revalidate_binding(home, path, binding, &c, &policy, None).await?
+        };
+        if c.repo_id != repo.id || &c.base_sha != base_sha || bound.actual_rigour != requested {
+            return Err(EngineError::Conflict("scoped launch mismatch".into()));
+        }
+        return Ok(bound);
     }
+    rigour_floor::resolve_ordinary_floor(OrdinaryFloorRequest {
+        hub_home: home,
+        repo_path: path,
+        repo_id: &repo.id,
+        base_sha,
+        requested,
+    })
+    .await
+}
+
+async fn formal_preflight(
+    shared: &Shared,
+    repo: &Path,
+    base_sha: &CommitSha,
+    prepared: &Prepared,
+    bound: &BoundRigourMetadata,
+) -> Result<(), EngineError> {
+    if let Some(scope) = &bound.delivery_scope {
+        if healthy_families(&prepared.config, &prepared.available).len() < 2 {
+            return Err(preflight(
+                "independent delivery requires two model families",
+            ));
+        }
+        if !matches!(
+            scope.verification,
+            swarm_core::delivery::Verification::Coach { .. }
+        ) && prepared
+            .test_command
+            .as_ref()
+            .and_then(|cmd| cmd.first())
+            .is_none_or(|c| c.trim().is_empty())
+        {
+            return Err(preflight(
+                "independent tests require a supported test command",
+            ));
+        }
+    }
+    if bound.actual_rigour != Rigour::Formal {
+        return Ok(());
+    }
+    if healthy_families(&prepared.config, &prepared.available).len() < 2 {
+        return Err(preflight("formal requires independent model families"));
+    }
+    let formal = shared
+        .project_checks
+        .get("formal")
+        .ok_or_else(|| preflight("formal check unavailable"))?;
+    let sandbox = build_check_sandbox(&CheckSandboxSpec {
+        worktree_path: repo,
+        mode: SandboxMode::Off,
+        extra_writable_caches: &[],
+        hub_home: Some(&shared.opts.hub_home),
+        workspaces_root: Some(shared.opts.workspace_root.path()),
+        keep_workspace_paths: &[],
+    });
+    let ctx = build_check_context(CheckContextSpec {
+        repo_path: repo.into(),
+        worktree_path: repo.into(),
+        base_sha: base_sha.clone(),
+        head_sha: base_sha.clone(),
+        rigour: bound.actual_rigour,
+        effective_config: prepared.config.clone(),
+        opt_in_flags: BTreeSet::new(),
+        sandbox,
+        timeout: shared.opts.check_timeout,
+    })
+    .await?
+    .with_formal_proof(bound.formal_proof.clone());
+    formal.preflight(&ctx).await?;
     Ok(())
+}
+
+async fn launch_floor(
+    shared: &Shared,
+    req: &LaunchRequest,
+    base_sha: &CommitSha,
+    permit: Option<&AdmissionPermit>,
+) -> Result<BoundRigourMetadata, EngineError> {
+    if let Some(p) = permit
+        && (&p.context.base_sha != base_sha
+            || crate::actions::resources::context(&p.binding)? != p.context
+            || serde_json::to_value(&p.policy)?
+                != *p.binding.policy.get("policy").unwrap_or(&p.binding.policy))
+    {
+        return Err(EngineError::Conflict(
+            "approved base or permit changed".into(),
+        ));
+    }
+    trusted_floor(
+        shared,
+        &req.repo,
+        base_sha,
+        req.spec.rigour,
+        permit.map(|p| &p.binding),
+        false,
+    )
+    .await
+}
+
+fn validate_request(req: &LaunchRequest) -> Result<Option<f64>, EngineError> {
+    let max_cost_usd = validate_cost_cap(req.spec.max_cost_usd)?;
+    if req.spec.goal.trim().is_empty() {
+        return Err(EngineError::InvalidInput(
+            "the run goal is empty".to_owned(),
+        ));
+    }
+    if let Some(models) = req.spec.models.as_ref() {
+        validate_launch_models(models, req.actor)?;
+    }
+    Ok(max_cost_usd)
 }
 
 /// Every preflight, then the run root, both stores, and `RunLaunched`. A failure after the
@@ -293,28 +429,17 @@ pub(crate) async fn launch(
     reserved: Option<(&AdmissionPermit, &dyn Admission)>,
 ) -> Result<RunRuntime, EngineError> {
     gitx::require_git().await?;
-    let max_cost_usd = validate_cost_cap(req.spec.max_cost_usd)?;
-    if req.spec.goal.trim().is_empty() {
-        return Err(EngineError::InvalidInput(
-            "the run goal is empty".to_owned(),
-        ));
-    }
-    if let Some(models) = req.spec.models.as_ref() {
-        validate_launch_models(models, req.actor)?;
-    }
+    let max_cost_usd = validate_request(&req)?;
     let replacement = req.replacement.take();
     let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
-    if reserved.is_some_and(|(permit, _)| permit.context.base_sha != base_sha) {
-        return Err(EngineError::Conflict(
-            "approved base differs from HEAD".into(),
-        ));
-    }
-    check_floor(repo, &base_sha, rigour).await?;
+    let bound = launch_floor(shared, &req, &base_sha, reserved.map(|(p, _)| p)).await?;
+    let approved = approved_design::for_launch(shared, &req, &bound, reserved.map(|(p, _)| p))?;
     let verify_override = shared.opts.verify_sandbox_override;
     let (prepared, resolved_models, families) =
         prepare_launch(shared, repo, &base_sha, &req.spec, verify_override).await?;
+    formal_preflight(shared, repo, &base_sha, &prepared, &bound).await?;
     let run_id = if let Some((permit, guard)) = reserved {
         guard.revalidate(permit).await?;
         permit.binding.run_id.clone()
@@ -329,7 +454,7 @@ pub(crate) async fn launch(
         base_sha.as_str(),
     )
     .await?;
-    let launched = async {
+    let launched = Box::pin(async {
         let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
         let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha).await?;
         let budget = resolve_launch_budget(&prepared.config.budget, max_cost_usd, req.actor)?;
@@ -343,6 +468,11 @@ pub(crate) async fn launch(
             required,
             budget,
         )?;
+        snapshot.minimum_rigour = Some(bound.minimum_rigour);
+        snapshot.approval_ref = bound.approval_ref;
+        snapshot.delivery_scope = bound.delivery_scope;
+        snapshot.formal_proof = bound.formal_proof;
+        snapshot.approved_design = approved;
         snapshot
             .cli_override_reason
             .clone_from(&req.cli_override_reason);
@@ -363,7 +493,7 @@ pub(crate) async fn launch(
         let parts = RunParts::new(shared, &run_id, prepared, workspaces, store, snapshot).await?;
         record_run(shared, &req, &parts.workspaces, &parts.snapshot, reserved).await?;
         Ok::<_, EngineError>((parts, pre_split))
-    }
+    })
     .await;
     let (parts, pre_split) = match launched {
         Ok(done) => done,
@@ -467,12 +597,18 @@ pub(crate) async fn resume(
         return Err(EngineError::NotFound(format!("run.db of '{}'", entry.id)));
     }
     let store = RunStore::open(&db).await?;
-    let snapshot = store
+    let mut snapshot = store
         .load_snapshot()
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{}'", entry.id)))?;
-    crate::sync::reconcile(&shared.hub, &snapshot).await?;
+    if snapshot.run_id != entry.id
+        || snapshot.repo_id != entry.repo_id
+        || snapshot.rigour != entry.rigour
+    {
+        return Err(EngineError::Conflict("snapshot and Hub disagree".into()));
+    }
     if snapshot.state.is_terminal() {
+        crate::sync::reconcile(&shared.hub, &snapshot).await?;
         return Ok(None);
     }
     let repo = shared
@@ -480,6 +616,33 @@ pub(crate) async fn resume(
         .get_repo(&entry.repo_id)
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("repo '{}'", entry.repo_id)))?;
+    let id = entry.id.clone();
+    let record = shared.hub.execution_read(move |r| r.by_run(&id)).await?;
+    let binding = record.as_ref().map(|r| &r.binding);
+    let bound = trusted_floor(
+        shared,
+        &repo,
+        &entry.base_sha,
+        entry.rigour,
+        binding,
+        snapshot.state == RunState::Paused,
+    )
+    .await?;
+    let legacy = binding.is_some_and(|b| b.policy.get("rigour_binding").is_none());
+    let upgrade = binding.is_none()
+        && snapshot.minimum_rigour.is_none()
+        && store.pending_rigour_upgrade().await?;
+    if upgrade {
+        // Only backfill absent pre-upgrade metadata after resolving the
+        // original mode against the pinned base and today's trusted floors.
+        // Never adopt new approval or delivery authority on an existing run.
+        snapshot.minimum_rigour = Some(bound.minimum_rigour);
+        if snapshot.rigour == Rigour::Formal && snapshot.formal_proof.is_none() {
+            snapshot.formal_proof.clone_from(&bound.formal_proof);
+        }
+    }
+    rigour_floor::check_snapshot(&snapshot, &bound, legacy)?;
+    approved_design::check_snapshot(&snapshot, binding)?;
     let repo_path = Path::new(&repo.path);
     let verify_override = snapshot
         .verify_sandbox_override
@@ -497,6 +660,8 @@ pub(crate) async fn resume(
         models_input,
     )
     .await?;
+    formal_preflight(shared, repo_path, &entry.base_sha, &prepared, &bound).await?;
+    crate::sync::reconcile(&shared.hub, &snapshot).await?;
     let workspaces = RunWorkspaces::open_existing(
         shared.opts.workspace_root.clone(),
         repo_path,
@@ -505,6 +670,13 @@ pub(crate) async fn resume(
         entry.base_sha.clone(),
     )
     .await?;
+    if let Some(head) = &snapshot.run_root_head {
+        let outside =
+            approved_design::files_outside(&snapshot, repo_path, &entry.base_sha, head).await?;
+        if !outside.is_empty() {
+            return Err(EngineError::Conflict(outside.join("; ")));
+        }
+    }
     if let Err(err) = workspaces.cleanup_check_worktrees().await {
         tracing::warn!(run = %entry.id, %err, "cannot clean up stale check worktrees on resume");
     }
@@ -515,6 +687,9 @@ pub(crate) async fn resume(
         base_sha: entry.base_sha.clone(),
         opt_in_flags: BTreeSet::new(),
     };
+    if upgrade {
+        store.save_snapshot(&snapshot).await?;
+    }
     let parts = RunParts::new(shared, &entry.id, prepared, workspaces, store, snapshot).await?;
     Ok(Some(start_run(shared, id, parts, Msg::Recover)))
 }

@@ -31,6 +31,19 @@ mod rotation;
 /// unreviewed (still bounded by the judge's configured time limit).
 const MAX_COVERAGE_FOLLOWUPS: usize = 2;
 
+const DELIVERY_REVIEW: &str = r#"
+This approval covers the complete base-to-result diff, including integration, leaf changes
+and any repairs. The approval expires with this revision. Review this batch independently.
+Assess maintainability (behavior boundaries, complexity, ownership), reuse (trace existing
+stores, adapters and dependencies, block any unjustified second implementation), and
+regression (tests must distinguish a plausible incorrect fix, malformed and neighboring
+cases, and preserve approved behavior). Report a concrete finding for each blocker.
+Every reply must include "quality" alongside findings and reviewed_files. For each key
+use "approved" or "blocked". A clean example is
+"quality":{"maintainability":"approved","reuse":"approved","regression":"approved"}.
+Omitted answers, unreviewed paths and a blocked axis withhold approval.
+"#;
+
 /// Resolve only for a round that has no committed scope yet.
 pub(crate) async fn resolve_council_diff_base(
     repo: &Path,
@@ -80,18 +93,27 @@ async fn review_scope(ctx: &RunCtx, round_id: &str) -> Result<Option<ReviewScope
     let scope_lock = ctx.member_lock(&MemberName::parse("council-scope")?);
     let _guard = scope_lock.lock().await;
     let snap = ctx.snap();
+    let require_full = snap.delivery_scope.is_some()
+        || snap
+            .unresolved_defects
+            .iter()
+            .any(|d| d.origin_run_id != snap.run_id);
     let Some(mut round) = snap.council.filter(|r| r.id == round_id) else {
         return Ok(None);
     };
     if round.scope_disposition.is_none() {
-        let (base, disposition) = resolve_council_diff_base(
-            ctx.repo_path(),
-            &ctx.base_sha,
-            Some(&round),
-            snap.prev_council_head.as_ref(),
-            &round.head_sha,
-        )
-        .await;
+        let (base, disposition) = if require_full {
+            (ctx.base_sha.clone(), CouncilScopeDisposition::InitialFull)
+        } else {
+            resolve_council_diff_base(
+                ctx.repo_path(),
+                &ctx.base_sha,
+                Some(&round),
+                snap.prev_council_head.as_ref(),
+                &round.head_sha,
+            )
+            .await
+        };
         ctx.submit(SchedulerEvent::CouncilScopeRecorded {
             round_id: round.id,
             disposition,
@@ -276,15 +298,19 @@ async fn judge_turn(
             r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
         );
         let cfg = judge_config(followup.as_ref());
-        let mut findings = followup.take().map(|f| f.findings).unwrap_or_default();
+        let quality = ctx.snap().delivery_scope.is_some();
+        let mut answers = followup
+            .take()
+            .map(|f| (f.findings, f.assessments))
+            .unwrap_or_default();
         let Some(state) = run_review_batches(
             ctx,
             &mut turn,
             packet,
             cfg,
-            &mut findings,
+            &mut answers,
             |batch, idx, total, missing| {
-                compose_blind_judge_brief(
+                let mut brief = compose_blind_judge_brief(
                     ctx,
                     packet,
                     batch,
@@ -293,11 +319,19 @@ async fn judge_turn(
                     missing,
                     wiring_audit,
                     disposition,
-                )
+                );
+                brief.push_str("\nUse a single exact repository-relative file_path per finding. Copy bracketed file names exactly from the manifest. Put line numbers in summary. No globs, anchors or line suffixes.\n");
+                if quality {
+                    brief.push_str(DELIVERY_REVIEW);
+                }
+                brief
             },
-            |step, st, findings, round| save_followup(step, st, findings, round),
-            |cur_findings, reply: JudgeReply| {
-                push_unique_findings(cur_findings, reply.findings);
+            save_followup,
+            |current, reply: JudgeReply| {
+                push_unique_findings(&mut current.0, reply.findings);
+                if quality {
+                    current.1.record(reply.quality);
+                }
                 (reply.reviewed_files, true)
             },
         )
@@ -315,15 +349,9 @@ async fn judge_turn(
             return Ok(None);
         };
 
-        let delivered: Vec<String> = state.delivered.into_iter().collect();
-        let claimed: Vec<String> = state.covered.into_iter().collect();
-        let mut coverage = ReviewCoverage::from_delivered_submission(
-            state.files,
-            &delivered,
-            state.generated,
-            &claimed,
-        );
-        coverage.ignored_unshown_claims = state.ignored_unshown.into_iter().collect();
+        let mut coverage = coverage_record(state);
+        let (findings, assessments) = answers;
+        coverage.assessments = assessments;
         let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
         return Ok(Some(SchedulerEvent::CouncilJudgeSubmitted {
             round_id: round_id.to_owned(),
@@ -333,6 +361,19 @@ async fn judge_turn(
             coverage: Some(coverage),
         }));
     }
+}
+
+fn coverage_record(state: crate::review_batches::ReviewLoopState) -> ReviewCoverage {
+    let delivered: Vec<String> = state.delivered.into_iter().collect();
+    let claimed: Vec<String> = state.covered.into_iter().collect();
+    let mut coverage = ReviewCoverage::from_delivered_submission(
+        state.files,
+        &delivered,
+        state.generated,
+        &claimed,
+    );
+    coverage.ignored_unshown_claims = state.ignored_unshown.into_iter().collect();
+    coverage
 }
 
 fn judge_config(followup: Option<&JudgeFollowup>) -> ReviewLoopConfig {
@@ -353,13 +394,14 @@ fn judge_config(followup: Option<&JudgeFollowup>) -> ReviewLoopConfig {
 fn save_followup(
     step: &mut SchedulerAction,
     st: &crate::review_batches::ReviewLoopState,
-    findings: &[JudgeFindingInput],
+    answers: &(Vec<JudgeFindingInput>, swarm_core::delivery::Assessments),
     round: usize,
 ) {
     if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {
         *slot = Some(JudgeFollowup {
             covered_files: st.covered.iter().cloned().collect(),
-            findings: findings.to_vec(),
+            findings: answers.0.clone(),
+            assessments: answers.1.clone(),
             followup_round: u32::try_from(round).unwrap_or(u32::MAX),
             ignored_unshown_claims: st.ignored_unshown.iter().cloned().collect(),
         });

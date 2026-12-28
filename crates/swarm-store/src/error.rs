@@ -17,6 +17,10 @@ pub enum StoreError {
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
 
+    /// An otherwise valid reservation cannot fit beside existing claims.
+    #[error("held: resource busy")]
+    ResourceBusy,
+
     #[error("migration failed: {0}")]
     MigrationFailed(String),
 

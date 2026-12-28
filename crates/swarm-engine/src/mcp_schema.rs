@@ -153,6 +153,17 @@ fn blind_findings_schema() -> Value {
                 )),
             ),
             ("reviewed_files", str_arr()),
+            (
+                "quality",
+                obj(
+                    &[
+                        ("maintainability", str_enum(&["approved", "blocked"])),
+                        ("reuse", str_enum(&["approved", "blocked"])),
+                        ("regression", str_enum(&["approved", "blocked"])),
+                    ],
+                    &["maintainability", "reuse", "regression"],
+                ),
+            ),
         ],
         &["findings", "reviewed_files"],
     )

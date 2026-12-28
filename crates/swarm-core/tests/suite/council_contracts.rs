@@ -153,6 +153,7 @@ fn rotation_discards_only_replaced_seat_progress() -> R {
                 head_sha: round.head_sha.clone(),
                 code_tree_oid: round.code_tree_oid.clone(),
                 followup: Some(swarm_core::scheduler::JudgeFollowup {
+                    assessments: swarm_core::delivery::Assessments::default(),
                     covered_files: vec!["src/a.rs".into()],
                     findings: vec![finding(P1, "src/a.rs")],
                     followup_round: 1,
@@ -355,8 +356,13 @@ fn unresolved_lineage_survives_append_until_clean_pass() -> R {
     assert_eq!(next.unresolved_defects, snap.unresolved_defects);
     finish_ticket(&mut next, "t2", "unused", '2')?;
     pass_final_checks(&mut next)?;
-    judge(&mut next, 0, vec![])?;
-    judge(&mut next, 1, vec![])?;
+    // The additional ticket changes b. The original a must still be covered by both judges.
+    let paths = &["src/a.rs", "src/b.rs"];
+    crate::support::judge_reviewed(&mut next, 0, vec![], paths)?;
+    let mut missed = next.clone();
+    crate::support::judge_reviewed(&mut missed, 1, vec![], &["src/b.rs"])?;
+    assert_eq!(missed.unresolved_defects, snap.unresolved_defects);
+    crate::support::judge_reviewed(&mut next, 1, vec![], paths)?;
     assert_eq!(next.state, RunState::Completed);
     assert_eq!(next.unresolved_defects, Vec::new());
 

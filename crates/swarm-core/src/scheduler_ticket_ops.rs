@@ -7,6 +7,7 @@ use crate::scheduler::require_state;
 use crate::scheduler_control_rules::{
     prune_moot_card_reruns, prune_moot_final_card_reruns, require_agent_control_allowed,
 };
+use crate::scheduler_council::add_confirmed;
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_tickets::{find_ticket_mut, locked_spec, schedule_ready_tickets};
@@ -118,7 +119,10 @@ pub(crate) fn handle_tickets_appended(
     combined.extend(incoming);
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
-    snapshot.council = None;
+    if let Some(round) = snapshot.council.take() {
+        // A round replaced mid-audit still leaves what its audit confirmed so far.
+        add_confirmed(&round, &snapshot.run_id, &mut snapshot.unresolved_defects);
+    }
     snapshot.prev_council_head = None;
     snapshot.prev_council_findings.clear();
     snapshot.set_stage(RunState::Running);
@@ -150,7 +154,7 @@ pub(crate) fn handle_ticket_retried(
             "only in-progress tickets can be retried",
         ));
     }
-    let build = !snapshot.rigour.requires_spec() || locked_spec(snapshot, ticket_id).is_some();
+    let build = !snapshot.requires_independent_spec() || locked_spec(snapshot, ticket_id).is_some();
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     ticket.head_sha = None;
     ticket.revision_count = 0;
@@ -179,7 +183,7 @@ pub(crate) fn handle_ticket_respecced(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let invalid =
         |from: &str, reason: &str| CoreError::invalid_transition(from, "TicketRespecced", reason);
-    if !snapshot.rigour.requires_spec() {
+    if !snapshot.requires_independent_spec() {
         return Err(invalid(
             snapshot.stage().as_str(),
             "this rigour has no specs",

@@ -74,7 +74,13 @@ base branch. Set `contract` to the producer's version file, `version` to its
 trimmed contents and `fixtures` to a nonempty map of producer file paths to
 Git blob IDs. The Hub compares both checkouts with committed evidence at
 admission, dispatch and resume. Changing the approved entry requires a new
-attempt. A held attempt cannot launch on replay.
+attempt. A held claim with an uncertain launch cannot dispatch again on replay.
+A known pre-dispatch reservation denial is different. The Hub records the
+denial before returning HTTP 429 for a busy slot, build lock, low build
+space or a changed checkout head. Retry the identical request with the same
+correlation ID after the condition clears. This rechecks authority and
+resources on the same claim. It cannot create a second run. A changed request
+or missing authority is a refusal, never a signal to retry automatically.
 
 Match the recovery principals to the dispatcher and two responders in
 `secrets.json`. Either responder may send a verified private reply to the
@@ -83,6 +89,207 @@ approval. Read the paused snapshot to obtain the current decision, action and
 revision. Automatic and requested retries share `max_retries`. Refusal consumes the
 decision while leaving the scheduler paused. Silence leaves it pending.
 For a lost reply reuse the complete original request, including its ID.
+
+## Approved designs
+
+An approved design holds a run to the exact requirements, paths and tests the owner reviewed.
+Add it to `resources.json` under `approved_designs`, using the approval's own key. The entry
+holds the original `source` and the reviewed `astra-design/v1` proposal separately, so a
+proposal that misquotes its source is refused.
+
+```json
+{
+  "approvals": {
+    "apr-7": {
+      "approval_ref": "apr-7", "repo_id": "consumer", "workspace_id": "workspace-1",
+      "policy_version": "v1", "active": true, "require_approval_ref": true,
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "design_revision": "design-4", "design_floor": "formal",
+      "delivery_scope": {
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "policy_version": "v1", "design_revision": "design-4",
+        "issues": {"71a29442-b59a-4508-99cf-0865702f6301": ["EX-1-R1"]},
+        "verification": {"kind": "feature"}
+      },
+      "formal_proof": {
+        "kind": "tla_pair", "tla_path": ".swarm/formal/Rows.tla", "cfg_path": ".swarm/formal/Rows.cfg"
+      }
+    }
+  },
+  "approved_designs": {
+    "apr-7": {
+      "source": {
+        "batch": "offline-rows", "repo": "consumer",
+        "base": "0123456789abcdef0123456789abcdef01234567",
+        "spec_revision": "spec-2", "policy_revision": "v1", "minimum_mode": "formal",
+        "allowed_paths": ["src/rows.rs", "tests/rows.rs"],
+        "issues": {
+          "71a29442-b59a-4508-99cf-0865702f6301": {
+            "key": "EX-1",
+            "requirements": {"EX-1-R1": "Keep a pending row until the server acknowledges it."}
+          }
+        }
+      },
+      "design": {
+        "schema": "astra-design/v1",
+        "source": {
+          "batch": "offline-rows", "repo": "consumer",
+          "base": "0123456789abcdef0123456789abcdef01234567",
+          "spec_revision": "spec-2", "policy_revision": "v1", "minimum_mode": "formal",
+          "allowed_paths": ["src/rows.rs", "tests/rows.rs"],
+          "issues": {
+            "71a29442-b59a-4508-99cf-0865702f6301": {
+              "key": "EX-1",
+              "requirements": {"EX-1-R1": "Keep a pending row until the server acknowledges it."}
+            }
+          }
+        },
+        "mode": "formal",
+        "rationale": "A lost row cannot be recovered.",
+        "scope": ["src/rows.rs", "tests/rows.rs"],
+        "reuse": ["src/rows.rs already owns the pending list."],
+        "complexity": "One owner of row state.",
+        "infrastructure": [],
+        "non_goals": ["No new storage."],
+        "steps": [
+          {"owner": "rows", "paths": ["src/rows.rs", "tests/rows.rs"], "requires": ["EX-1-R1"], "change": "Hold the row until acknowledgement."},
+          {"owner": "integration reviewer", "paths": ["src/rows.rs"], "requires": ["EX-1-R1"], "change": "Review only. Look for a second copy of the row."}
+        ],
+        "proofs": {
+          "EX-1-R1": {
+            "invariant": "A failed send never removes the row.",
+            "before": "Record the failing test on the base commit.",
+            "check": "cargo test rows",
+            "expected": "The row is still pending after a failed send.",
+            "recovery": "Retry the same row."
+          }
+        },
+        "review": "Compare every write with the row owner.",
+        "stop": ["Another file needs to own row state."],
+        "rollback": "Revert the merge.",
+        "formal": {
+          "proof": "TLC checks .swarm/formal/Rows.{tla,cfg}.",
+          "red_test": "Lock the failing test first.",
+          "counterexample": "Remove the row before acknowledgement.",
+          "route": "Claim, retry and resume.",
+          "binding": {"EX-1-R1": "failed_send_keeps_the_row"}
+        }
+      }
+    }
+  }
+}
+```
+
+The request needs no new field. Send `rigour`, `approval_ref`, `design_revision` and a
+`brief_revision` equal to `design_revision`. `issue_uuid` must be one of the design's issues.
+`issue_requirements` is optional. When sent, it must name every issue and requirement ID in the
+design. No request field can carry design content.
+
+The Hub checks the following conditions.
+
+* It is at most 65,536 bytes. Unknown or repeated JSON keys are refused at every level.
+* `repo` is the Hub repository ID. `base` and `policy_revision` match the approval and the
+  request. The run's minimum rigour is at least `mode`, so set the approval's `design_floor` to it.
+* `scope` lists exact files. A directory or glob approves nothing beneath it.
+* A step whose `change` starts with `Review only` assigns no work. Every requirement and scope
+  path needs another step that does.
+* For Formal, `formal.proof` names the approval's `formal_proof` files. Standard sets `formal`
+  to `null`.
+
+The approved record applies throughout the run.
+
+* **Brief.** Requirements, invariants and non-goals must equal the approved text. The run stores
+  the approved text itself.
+* **Plan.** A ticket owns only scope files approved for the requirements it covers. The tickets
+  together cover each step's requirements on each of its paths. For each requirement a ticket
+  covers, it carries the acceptance scenario `<ID>: <expected>` and the must-have
+  `<ID>: <invariant>`. Later changes, including owner edits, that break this are refused.
+* **Evidence.** The scenario for each ID in `formal.binding` must map to that test symbol.
+* **Files.** A ticket or council fix does not land if the run's whole change from `base` would
+  include a file outside `scope`. Brackets in a file name such as `app/[id].tsx` are literal.
+  A judge can cite a bracketed file only if the diff manifest names that exact path.
+  Put line numbers in the summary. Wildcards and line suffixes are invalid.
+* **Prompts.** Every turn receives the approved record from the run's own store, after any
+  shortened text. Authors and builders get their ticket's part and what its dependencies must
+  provide. Blind judges get the obligations without IDs, issues or owners.
+* **Restart and replacement.** A stored run that differs from its claim does not resume. A
+  replacement keeps the same design or uses a new approval whose `supersedes_approval_ref` names
+  the old one.
+
+Editing, removing or adding the entry of an approval in use holds its run. Restore the entry to
+continue, or start a new attempt under a new approval.
+
+An approved design and its `delivery_scope` come as a pair. The scope must name the same
+base, policy version, design revision and exact map of issue UUIDs to requirement IDs.
+Once `approved_designs` exists, selecting any approval requires its own entry. Old approvals
+without a delivery scope can still work in an inventory that has no design catalog.
+
+When either the active grant's delivery scope or its design covers **any** requested issue,
+omitting the reference cannot release it. This includes secondary issues and a missing design
+entry. The maximum applicable repository, policy and active design floor still applies to
+unrelated issues. Ordinary agent launches cannot cover a repository with active design work.
+An owner can launch separate work where policy allows it and the selected default is unbound.
+
+An older Hub refuses inventories containing the new fields. Rehearse the database upgrade on
+copies, preserve the original stores and run bindings together, and upgrade the Hub before
+installing reviewed entries. Except for recorded retryable admission denials, the
+dispatcher sees `execution denied` on refusal. The local Hub log records the failure
+category without logging private inputs.
+
+## Delivery evidence and recovery
+
+Set `delivery_scope.verification` according to the work. These are trusted owner inputs.
+
+| Scope | Required evidence | Receipt method |
+| --- | --- | --- |
+| `{"kind":"feature"}` | An independent author demonstrates a failure, an independent reviewer locks the tests and the implementation turns them green. This also applies to Standard features. | `independent_red` |
+| `{"kind":"extraction","tests":{"tests/rows.rs":"<Git blob ID>"}}` | Standard only. Pin independently supplied tests outside writable scope. Keep the blobs unchanged. Require the same nonempty characterization result on the baseline and candidate. | `equivalent` |
+| `{"kind":"coach","council":{"a":"review-1","b":"review-2","c":"review-3"}}` | Keep separate evidence from at least three independent providers. The owner checks their provenance. Formal still requires independent failing tests. | `coach_review` on Standard, `independent_red` on Formal |
+
+For an approved batch, confirm all of the following before reporting delivery.
+
+1. Match the run, policy, approval, design, minimum and actual rigour, base, tested head and
+   code tree. The tested head must differ from the base. Match the receipt's issue evidence
+   to the **entire** expected issue map. Check that all required tests and any named Formal
+   target passed at that revision.
+2. Require full independent review of the actual diff, including integration and fixes.
+   The final verdicts cover blind review, maintainability, reuse and regression. Missing
+   evidence, an overridden gate, a degraded review or an unresolved confirmed P0/P1 blocks
+   delivery. Confirmed blockers also protect completed older runs that have yet to land.
+3. Treat `wait`'s `delivery` field as the saved execution assessment. Its state is
+   `pending`, `cancelled`, `blocked` or `ready`. Inspect `blockers` and `evidence_gap`.
+   An eligible result still needs current authorization and an explicit landing action.
+   A scoped reader must observe both `approved` and `landed` on the matching receipt.
+   A revoked grant cannot authorize an unlanded result. Historical landed evidence remains
+   available to authorized readers.
+
+A read can recover a missing landing stamp after an interrupted fast-forward or a PR
+merge. The locally registered target branch must contain the exact tested commit. The
+Hub validates the original diff, proofs, current grant and issue coverage before
+recovering a stamp. No read changes Git. A squash or a different commit with the same
+tree does not meet this check. When the base advances without the tested commit, the
+receipt retains its evidence with `landed: false` and `landing_hold: "base_moved"`.
+Review a new base or reconcile the actual merge. An applied result remains readable
+after cleanup of the run branch while its tested commit is still in the target history.
+
+A replacement inherits all unresolved P0/P1 findings. Judges report exact relative
+file paths and put line numbers in the summary. If an inherited file is absent from
+the full replacement diff, an independent trace auditor must explain why the old
+finding no longer applies. The saved `inherited-report` identifies a prior report
+and contributes no vote or coverage. Absence alone, a reduced council, a duplicate
+or an out-of-scope verdict cannot clear a blocker.
+
+The Hub preserves rejected repair commits under
+`refs/swarm/rejected/<run>/<round>/<commit>`. Preserve those refs with the repository.
+They are diagnostic history and never grant permission to reapply a repair. A locked test
+exception binds the run, card, spec, path, original approved head, code tree and exact blob
+or absence. An older approval without pins must be reviewed again. Later drift invalidates
+the exception and the original observed test minimum remains in effect for retained tests.
+A repeatable failure or an infrastructure interruption can park a run. Inspect the saved
+attempt, failure class and evidence before approving a replacement.
+
+See the [isolated coordination replay](../evals/coordination/README.md) to exercise admission,
+reviewer replacement, one private decision, landing and lost-response recovery.
 
 ## Disposable integration verification
 

@@ -148,7 +148,7 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
                 lp.check_stall().await;
             }
             Msg::Failed { message } => lp.halt(message).await,
-            Msg::Recover => lp.recover().await,
+            Msg::Recover => Box::pin(lp.recover()).await,
             Msg::Shutdown => break,
         }
         if ctx.snap().state.is_terminal() && lp.inflight.is_empty() {
@@ -158,6 +158,11 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
     lp.stop_tasks();
     while lp.tasks.join_next().await.is_some() {}
     if ctx.snap().state.is_terminal() {
+        if let Some(event) = crate::council_repairs::abandoned_repair(&ctx).await
+            && let Err(err) = lp.apply(event).await
+        {
+            tracing::warn!(run = %ctx.run_id, %err, "abandoned repair kept but not recorded");
+        }
         ctx.workspaces.sweep_builder_worktrees().await;
     }
     if let Err(err) = ctx.workspaces.cleanup_check_worktrees().await {

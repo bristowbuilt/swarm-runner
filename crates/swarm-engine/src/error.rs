@@ -21,6 +21,12 @@ pub enum EngineError {
     /// The request conflicts with current state (already applied, not finished, ...).
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A resource probe failed. This alone does not prove it is safe to dispatch again.
+    #[error("held: {0}")]
+    ResourceWait(&'static str),
+    /// The reservation was durably denied before dispatch. Only the original claim may retry.
+    #[error("execution admission deferred")]
+    AdmissionDeferred,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("invalid input: {0}")]

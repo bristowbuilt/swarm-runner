@@ -288,21 +288,70 @@ pub(super) async fn permit_supervisor_retry(
     {
         return Ok(false);
     }
+    reserve_attempt(hub, snap, b, "transient", "transient_retry").await
+}
+
+/// A reviewer outage is distinct from a broken build or a transient call.
+/// Do not enter the general supervisor retry loop. Only a scoped, owner-enabled
+/// blind council may replace a judge, and every routable model must be in scope.
+pub(super) async fn permit_rotation(
+    hub: &HubStore,
+    snap: &RunSnapshot,
+    models: &[String],
+) -> Result<bool, EngineError> {
+    use crate::execution::{Action, C};
+    use swarm_core::scheduler::RunState;
+    if snap.state != RunState::BlindCouncil
+        || snap.pending_card().is_some()
+        || snap.council.as_ref().is_none_or(|round| {
+            round.status != swarm_core::council::CouncilStatus::Judging
+                || round.degraded_single_family
+                || round.is_reduced()
+                || Some(&round.head_sha) != snap.run_root_head.as_ref()
+                || Some(&round.code_tree_oid) != snap.code_tree_oid.as_ref()
+        })
+        || !snap.model_reassignments.is_empty()
+        || models.is_empty()
+    {
+        return Ok(false);
+    }
+    let id = snap.run_id.clone();
+    let Some(record) = hub.execution_read(move |r| r.by_run(&id)).await? else {
+        return Ok(false);
+    };
+    let b = record.binding;
+    let c: C = serde_json::from_value(b.identity.clone())?;
+    let limits = super::recovery::policy(&b, &c, Action::Reassign)?;
+    if !limits.auto_rotate_reviewers
+        || limits.private_only.contains(&Action::Reassign)
+        || !limits.within(snap)
+        || c.repo_id != snap.repo_id
+        || models.iter().any(|m| !limits.models.contains(m))
+    {
+        return Ok(false);
+    }
+    reserve_attempt(hub, snap, b, "judge_rotation", "reviewer_rotation_reserved").await
+}
+
+async fn reserve_attempt(
+    hub: &HubStore,
+    snap: &RunSnapshot,
+    b: Binding,
+    key: &'static str,
+    event: &'static str,
+) -> Result<bool, EngineError> {
     let state: State = serde_json::from_value(json!(snap.state))?;
     Ok(hub
         .execution_write(move |w| {
             let first = w.update(&b, |s| {
-                if !s.pending.is_empty()
-                    || s.retries.contains_key("transient")
-                    || !retry_available(&b, s)
-                {
+                if !s.pending.is_empty() || s.retries.contains_key(key) || !retry_available(&b, s) {
                     return Ok(false);
                 }
-                s.retries.insert("transient".into(), 1);
+                s.retries.insert(key.into(), 1);
                 Ok(true)
             })?;
             if first {
-                publish(w, &b, "transient_retry", state)?;
+                publish(w, &b, event, state)?;
             }
             Ok(first)
         })

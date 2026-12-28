@@ -1,3 +1,6 @@
+use std::fmt::Write as _;
+
+use crate::council_repair::handle_repair_rejected;
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::scheduler_baseline::{
@@ -53,8 +56,23 @@ pub struct WorkflowScheduler;
 
 impl WorkflowScheduler {
     /// Applies `event` in the run's stage (paused or not) and returns the work to do now;
-    /// see `settle` for what a pause holds back.
+    /// see `settle` for what a pause holds back. A run bound to an approved design keeps its
+    /// previous state when the event would take its brief or tickets outside that design.
     pub fn advance(
+        snapshot: &mut RunSnapshot,
+        event: SchedulerEvent,
+    ) -> Result<Vec<SchedulerAction>, CoreError> {
+        let Some(design) = snapshot.approved_design.clone() else {
+            return Self::apply(snapshot, event);
+        };
+        let mut next = snapshot.clone();
+        let actions = Self::apply(&mut next, event)?;
+        design.check_snapshot(&next)?;
+        *snapshot = next;
+        Ok(actions)
+    }
+
+    fn apply(
         snapshot: &mut RunSnapshot,
         event: SchedulerEvent,
     ) -> Result<Vec<SchedulerAction>, CoreError> {
@@ -87,6 +105,11 @@ impl WorkflowScheduler {
                         snapshot.unreported_cost_turns.saturating_add(1);
                 }
                 snapshot.peak_member_turns = snapshot.peak_member_turns.max(*member_turns);
+                return Ok(Vec::new());
+            }
+            // So is the repair a cancelled run was working on.
+            if let SchedulerEvent::CouncilRepairRejected { round_id, rejected } = event {
+                handle_repair_rejected(snapshot, &round_id, rejected)?;
                 return Ok(Vec::new());
             }
             return Err(CoreError::invalid_transition(
@@ -163,6 +186,45 @@ impl WorkflowScheduler {
             } => {
                 require_state(snapshot, running, "RedTestEvaluated")?;
                 handle_red_test_evaluated(snapshot, &ticket_id, &spec_id, evidence, check)
+            }
+            SchedulerEvent::UnittestRecounted {
+                head,
+                spec_id,
+                commit_sha,
+                code_tree_oid,
+                failure_events,
+                evidence,
+            } => {
+                let spec = snapshot.specs.iter().position(|s| {
+                    s.id == spec_id
+                        && s.commit_sha == commit_sha
+                        && snapshot
+                            .legacy_unittest_proof(s)
+                            .is_some_and(|p| p.code_tree_oid == code_tree_oid)
+                });
+                let Some(old) = spec
+                    .and_then(|i| snapshot.specs[i].red_test.as_mut())
+                    .filter(|old| {
+                        snapshot.run_root_head.as_ref() == Some(&head)
+                            && old.failed_tests == failure_events
+                            && evidence.total_tests == old.total_tests
+                            && evidence.is_valid_red_test()
+                            && evidence.failed_tests <= evidence.total_tests
+                    })
+                else {
+                    return Err(CoreError::invalid_transition(
+                        snapshot.state.as_str(),
+                        "UnittestRecounted",
+                        "no matching locked subtest proof",
+                    ));
+                };
+                old.failed_tests = evidence.failed_tests;
+                let _ = write!(
+                    old.detail,
+                    "\nRechecked {commit_sha} at tree {code_tree_oid}: {failure_events} unittest failure events across {} of {} methods.",
+                    evidence.failed_tests, evidence.total_tests
+                );
+                Ok(Vec::new())
             }
             SchedulerEvent::SpecVerdictSubmitted {
                 ticket_id,
@@ -323,6 +385,7 @@ impl WorkflowScheduler {
                 round_id,
                 run_root,
                 check,
+                repaired,
             } => {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilFixMerged")?;
                 if let Some(proof) = check {
@@ -334,7 +397,12 @@ impl WorkflowScheduler {
                         bounce_feedback: None,
                     });
                 }
-                handle_council_fix_merged(snapshot, &round_id, run_root)
+                handle_council_fix_merged(snapshot, &round_id, run_root, &repaired)
+            }
+            SchedulerEvent::CouncilRepairRejected { round_id, rejected } => {
+                require_state(snapshot, RunState::BlindCouncil, "CouncilRepairRejected")?;
+                handle_repair_rejected(snapshot, &round_id, rejected)?;
+                Ok(Vec::new())
             }
             SchedulerEvent::CouncilFixBounced {
                 round_id,

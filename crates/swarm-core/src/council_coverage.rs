@@ -50,6 +50,11 @@ pub fn confirmed_blocking_blind_summary(round: &CouncilRound) -> Vec<PriorCounci
 /// File-level review coverage for one reviewer turn or one blind judge across its turns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewCoverage {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::delivery::Assessments::is_empty"
+    )]
+    pub assessments: crate::delivery::Assessments,
     /// Non-generated changed files in the manifest that had to be reviewed.
     #[serde(default)]
     pub files_to_review: Vec<String>,
@@ -119,6 +124,7 @@ impl ReviewCoverage {
             }
         }
         Self {
+            assessments: crate::delivery::Assessments::default(),
             files_to_review: required.into_iter().collect(),
             reviewed_files: reviewed.into_iter().collect(),
             generated_files: generated.into_iter().collect(),

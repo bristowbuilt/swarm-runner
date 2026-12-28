@@ -104,8 +104,9 @@ pub(crate) fn two_file_mock(
                      }\n",
                 )
                 .map_err(|e| DriverError::Protocol(e.to_string()))?;
-                write(ws, "src/b.rs", "pub fn b() -> u8 { 2 }\n")
-                    .map_err(|e| DriverError::Protocol(e.to_string()))?;
+                // A council fix changes something, but never the defect.
+                let b = format!("pub fn b() -> u8 {{ 2 }} // {}\n", req.member);
+                write(ws, "src/b.rs", &b).map_err(|e| DriverError::Protocol(e.to_string()))?;
                 serde_json::json!({
                     "summary": "done",
                     "scenario_tests": [

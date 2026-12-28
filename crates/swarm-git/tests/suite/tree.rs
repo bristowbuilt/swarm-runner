@@ -156,3 +156,24 @@ async fn linguist_generated_paths_handles_large_path_lists_without_deadlock() ->
     assert!(!found.contains("src/handwritten.rs"));
     Ok(())
 }
+
+#[tokio::test]
+async fn bracketed_path_reads_and_diffs_are_literal() -> TestResult {
+    let fx = Fixture::new()?;
+    let route = "app/[id].tsx";
+    let base = head(&fx.repo)?;
+    write(&fx.repo, route, "literal\n")?;
+    write(&fx.repo, "app/i.tsx", "sibling\n")?;
+    let tip = commit_all(&fx.repo, "routes")?;
+    let actual = hash_spec_files(&fx.repo, tip.as_str(), &[route.into()]).await?;
+    assert_eq!(actual.keys().collect::<Vec<_>>(), [route]);
+    assert_eq!(
+        read_file_at_commit(&fx.repo, tip.as_str(), route)
+            .await?
+            .as_deref(),
+        Some(&b"literal\n"[..])
+    );
+    let paths = changed_files_between(&fx.repo, base.as_str(), tip.as_str()).await?;
+    assert_eq!(paths, [route, "app/i.tsx"]);
+    Ok(())
+}

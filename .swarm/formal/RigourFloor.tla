@@ -3,7 +3,8 @@ EXTENDS Naturals
 
 CONSTANT Fault
 ASSUME Fault \in {"None", "AdmitStandard", "ReplayChanged", "RetryLower",
-                  "RecoverWeaker", "ReplaceStandard"}
+                  "RecoverWeaker", "ReplaceStandard", "OmitDesign",
+                  "AssumeLegacy", "WakePaused"}
 
 Tweak == 0
 Fast == 1
@@ -13,8 +14,8 @@ Levels == {Tweak, Fast, Standard, Formal}
 
 \* One Execution v1 claim, with a new attempt key only for replacement.
 \* Policy is represented by its design floor. Scope abstracts the resource.
-VARIABLES repo, original, binding, phase, level, prior
-vars == <<repo, original, binding, phase, level, prior>>
+VARIABLES repo, original, binding, phase, level, prior, marker, paused
+vars == <<repo, original, binding, phase, level, prior, marker, paused>>
 
 Init ==
     /\ repo \in Levels
@@ -26,6 +27,8 @@ Init ==
     /\ phase = "Pending"
     /\ level = Tweak
     /\ prior = Tweak
+    /\ marker = FALSE
+    /\ paused = FALSE
 
 \* Reserve a level before capacity is known. Denial retains that commitment.
 Admit ==
@@ -35,8 +38,12 @@ Admit ==
        \/ /\ Fault = "AdmitStandard"
           /\ binding.minimum = Formal
           /\ level' = Standard
+       \/ /\ Fault = "OmitDesign"
+          /\ binding.mode = "scoped"
+          /\ repo <= Standard /\ binding.policy = Formal
+          /\ level' = Standard
     /\ phase' \in {"Running", "Denied"}
-    /\ UNCHANGED <<repo, original, binding, prior>>
+    /\ UNCHANGED <<repo, original, binding, prior, marker, paused>>
 
 \* Each follow-up consumes its single opportunity and records the old level.
 Finish(result, candidate, chosen) ==
@@ -44,7 +51,7 @@ Finish(result, candidate, chosen) ==
     /\ binding' = candidate
     /\ prior' = level
     /\ level' = chosen
-    /\ UNCHANGED <<repo, original>>
+    /\ UNCHANGED <<repo, original, marker, paused>>
 
 \* Isolate loss of a stronger reservation while still meeting both floors.
 DropAllowed(control) ==
@@ -62,7 +69,23 @@ Checkpoint ==
     /\ phase = "Running"
     /\ \/ phase' \in {"LostAck", "Terminal", "Launched"}
        \/ (binding.mode = "scoped" /\ phase' = "Interrupted")
+    /\ UNCHANGED <<repo, original, binding, level, prior, marker, paused>>
+
+\* An old ordinary database and a damaged new one both lack a minimum.
+\* Only the migration can attest that the row predates commitments.
+ParkOrdinary ==
+    /\ phase = "Running" /\ binding.mode = "ordinary"
+    /\ phase' = "MissingPin"
+    /\ marker' \in BOOLEAN
+    /\ paused' = TRUE
     /\ UNCHANGED <<repo, original, binding, level, prior>>
+
+Reopen ==
+    /\ phase = "MissingPin"
+    /\ phase' = IF marker \/ Fault = "AssumeLegacy" THEN "Restored" ELSE "Held"
+    /\ paused' = (Fault # "WakePaused")
+    /\ prior' = level
+    /\ UNCHANGED <<repo, original, binding, level, marker>>
 
 \* A lost acknowledgement returns the accepted launch under the same key.
 Replay ==
@@ -94,6 +117,9 @@ Next ==
     \/ Admit
     \/ Retry
     \/ Checkpoint
+    \/ ParkOrdinary
+    \/ Reopen
+    \/ (phase \in {"Restored", "Held"} /\ UNCHANGED vars)
     \/ Replay
     \/ Recover
     \/ Replace
@@ -104,6 +130,10 @@ FloorRespected ==
     phase # "Pending" => (level >= repo /\ level >= original.policy)
 
 NoDowngrade == level >= prior
+
+SafeRestart ==
+    /\ (phase = "Restored" => marker /\ paused)
+    /\ (phase = "Held" => ~marker /\ paused)
 
 BindingStable ==
     IF phase = "Replaced"
@@ -145,8 +175,13 @@ Run from the repository root with python3 -B -m doctest .swarm/formal/RigourFloo
 ...             assert any(f'phase = "{phase}"' in s and f'mode |-> "{mode}"' in s
 ...                        for s in states), (phase, mode)
 >>> test_launch_paths()
+>>> assert any('phase = "Restored"' in s and 'marker = TRUE' in s for s in states)
+>>> assert any('phase = "Held"' in s and 'marker = FALSE' in s for s in states)
 >>> def test_fault_traces():
 ...     for fault, invariant in [("AdmitStandard", "FloorRespected"),
+...                              ("OmitDesign", "FloorRespected"),
+...                              ("AssumeLegacy", "SafeRestart"),
+...                              ("WakePaused", "SafeRestart"),
 ...                              ("ReplayChanged", "BindingStable"),
 ...                              ("RetryLower", "NoDowngrade"),
 ...                              ("RecoverWeaker", "NoDowngrade"),

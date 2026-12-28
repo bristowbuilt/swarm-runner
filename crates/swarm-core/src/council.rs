@@ -12,6 +12,8 @@ pub use crate::council_coverage::{
     confirmed_blocking_blind_summary,
 };
 
+pub use crate::council_repair::{RejectedRepair, RepairAttempt, RepairFailure, group_findings};
+
 /// Severity of a finding raised by a blind council judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -45,6 +47,39 @@ pub struct JudgeFindingInput {
     pub summary: String,
 }
 
+impl JudgeFindingInput {
+    /// Reject ambiguous identities when receiving new reports. Old saved reports must
+    /// remain readable, including ones with a line number in the path.
+    pub fn validate_path(&self) -> Result<(), CoreError> {
+        let path = self.file_path.as_str();
+        if !crate::paths::is_concrete_path(path) {
+            return Err(CoreError::InvalidConfig(
+                "file_path must be a single normalized repository path. Put line numbers in the summary.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only the trusted diff manifest can distinguish a literal bracketed
+    /// filename from a character-class pattern. Never use a judge's claims.
+    pub fn validate_in_manifest(
+        &self,
+        files: &[String],
+        generated: &[String],
+    ) -> Result<(), CoreError> {
+        self.validate_path()?;
+        if self.file_path.contains(['[', ']'])
+            && !files.contains(&self.file_path)
+            && !generated.contains(&self.file_path)
+        {
+            return Err(CoreError::InvalidConfig(
+                "Use the exact bracketed file_path from the review manifest.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A single defect or observation recorded during a blind council round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilFinding {
@@ -57,6 +92,20 @@ pub struct CouncilFinding {
     pub auditor: Option<MemberName>,
     pub audit_verdict: Option<AuditVerdict>,
     pub audit_note: Option<String>,
+}
+
+impl CouncilFinding {
+    /// Reserved provenance for a predecessor's report. It never supplies a judge vote,
+    /// family quorum or file coverage for the current round.
+    pub fn is_inherited_check(&self) -> bool {
+        self.judge_member.as_str() == "inherited-report"
+    }
+
+    pub fn needs_audit_note(&self, verdict: AuditVerdict, note: Option<&str>) -> bool {
+        self.is_inherited_check()
+            && verdict == AuditVerdict::FalsePositive
+            && note.is_none_or(|reason| reason.trim().is_empty())
+    }
 }
 
 /// Judge topology derived from currently healthy provider model families.
@@ -167,6 +216,10 @@ pub struct UnresolvedDefectRef {
     pub severity: FindingSeverity,
     pub file_path: String,
     pub summary: String,
+    /// Latest code tree the defect was confirmed on. A review of that same tree cannot show
+    /// it resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_tree_oid: Option<TreeOid>,
 }
 
 /// Report totals and mutually exclusive finding counts, independent of round status.
@@ -340,6 +393,12 @@ impl CouncilRound {
                 attempted: format!("{judge_family:?}"),
             });
         }
+        let (files, generated) = coverage.as_ref().map_or((&[][..], &[][..]), |c| {
+            (c.files_to_review.as_slice(), c.generated_files.as_slice())
+        });
+        for finding in &findings {
+            finding.validate_in_manifest(files, generated)?;
+        }
         if !self.submitted_judges.insert(judge.clone()) {
             return Err(CoreError::invalid_transition(
                 format!("{:?}", self.status),
@@ -412,6 +471,11 @@ impl CouncilRound {
                 format!("{:?}", self.status),
                 "record_audit_verdict",
                 format!("finding {finding_id} already has an audit verdict"),
+            ));
+        }
+        if finding.needs_audit_note(verdict, note.as_deref()) {
+            return Err(CoreError::InvalidConfig(
+                "explain why the inherited defect no longer applies to this tree".into(),
             ));
         }
         finding.auditor = Some(auditor.clone());

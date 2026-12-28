@@ -17,6 +17,23 @@ use crate::review_input::{
 };
 use crate::supervisor::TurnSpec;
 
+/// Include manifest validation in the turn's single correction budget.
+pub(crate) trait ReviewReply: DeserializeOwned {
+    fn check_manifest(&self, _files: &[String], _generated: &[String]) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+impl ReviewReply for crate::prompts::SpecVerdictReply {}
+impl ReviewReply for crate::prompts::DiffReviewReply {}
+impl ReviewReply for crate::prompts::JudgeReply {
+    fn check_manifest(&self, files: &[String], generated: &[String]) -> Result<(), EngineError> {
+        for finding in &self.findings {
+            finding.validate_in_manifest(files, generated)?;
+        }
+        Ok(())
+    }
+}
+
 /// Human-readable batch suffix for initial and follow-up review prompts.
 pub(crate) fn batch_note(idx: usize, total: usize, followup: bool) -> String {
     match (followup, total > 1) {
@@ -150,7 +167,7 @@ pub(crate) async fn run_review_batches<T, S, FFormat, FStep, FReply>(
     mut on_reply: FReply,
 ) -> Result<Option<ReviewLoopState>, EngineError>
 where
-    T: DeserializeOwned,
+    T: ReviewReply,
     FFormat: FnMut(&DiffBatch, usize, usize, Option<&[String]>) -> String,
     FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
     FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
@@ -246,7 +263,7 @@ pub(crate) async fn run_verifier_batches<T, FInit, FFollow, FExtract>(
     mut extract: FExtract,
 ) -> Result<Option<BatchReviewOutcome<T>>, EngineError>
 where
-    T: DeserializeOwned,
+    T: ReviewReply,
     FInit: FnMut(&DiffBatch, usize, usize) -> String,
     FFollow: FnMut(&DiffBatch, usize, usize, &[String]) -> String,
     FExtract: FnMut(&T) -> (&[String], bool),
@@ -309,7 +326,7 @@ async fn run_pass<T, S, FFormat, FStep, FReply>(
     on_reply: &mut FReply,
 ) -> Result<Option<bool>, EngineError>
 where
-    T: DeserializeOwned,
+    T: ReviewReply,
     FFormat: FnMut(&DiffBatch, usize, usize, Option<&[String]>) -> String,
     FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
     FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
@@ -331,7 +348,12 @@ where
             turn.brief
                 .push_str(&stateless_blind_batch_note(idx + 1, batches.len()));
         }
-        let Some(parsed) = ctx.run_turn_parsed_reply::<T>(turn).await? else {
+        let Some(parsed) = ctx
+            .run_turn_parsed_reply::<T>(turn, |reply| {
+                reply.check_manifest(&state.files, &state.generated)
+            })
+            .await?
+        else {
             return Ok(None);
         };
         let (claimed, cont) = on_reply(ext, parsed.value);

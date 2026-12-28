@@ -123,6 +123,11 @@ fn wait_subcommand_parses_via_clap() -> Res<()> {
     Ok(())
 }
 
+/// The delivery status of a run without open findings.
+fn delivery(execution: &str, state: &str) -> Value {
+    json!({ "execution": execution, "state": state, "blockers": [] })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_returns_terminal_and_paused_json_without_resuming() -> Res<()> {
     let tmp = tempfile::tempdir()?;
@@ -167,17 +172,17 @@ async fn wait_returns_terminal_and_paused_json_without_resuming() -> Res<()> {
     let done = json_out(&["--hub-home", h, "--json", "wait", "run-done"]).await?;
     assert_eq!(
         done,
-        json!({ "run_id": "run-done", "state": "completed", "max_cost_usd": 4.5 })
+        json!({ "run_id": "run-done", "state": "completed", "delivery": delivery("completed", "ready"), "max_cost_usd": 4.5 })
     );
     let paused = json_out(&["--hub-home", h, "--json", "wait", "run-paused"]).await?;
     assert_eq!(
         paused,
-        json!({ "run_id": "run-paused", "state": "paused", "max_cost_usd": Value::Null })
+        json!({ "run_id": "run-paused", "state": "paused", "delivery": delivery("paused", "pending"), "max_cost_usd": Value::Null })
     );
     let stale = json_out(&["--hub-home", h, "--json", "wait", "run-stale"]).await?;
     assert_eq!(
         stale,
-        json!({ "run_id": "run-stale", "state": "cancelled", "max_cost_usd": 9.0 })
+        json!({ "run_id": "run-stale", "state": "cancelled", "delivery": delivery("cancelled", "cancelled"), "max_cost_usd": 9.0 })
     );
     let status = json_out(&["--hub-home", h, "--json", "status"]).await?;
     let stale_row = status["runs"]
@@ -249,7 +254,7 @@ async fn wait_polls_live_hub_over_http_until_paused() -> Res<()> {
     let out: Value = serde_json::from_str(&text)?;
     assert_eq!(
         out,
-        json!({ "run_id": "run-poll", "state": "paused", "max_cost_usd": 12.25 })
+        json!({ "run_id": "run-poll", "state": "paused", "delivery": delivery("paused", "pending"), "max_cost_usd": 12.25 })
     );
 
     server.abort();

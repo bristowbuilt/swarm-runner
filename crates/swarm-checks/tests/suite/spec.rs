@@ -102,6 +102,61 @@ async fn real_failing_non_hollow_test_is_valid_red_evidence() -> TestResult {
 }
 
 #[tokio::test]
+async fn unittest_recount_needs_the_original_commit_and_exact_event_counts() -> TestResult {
+    let repo = Repo::new()?;
+    let path = "test_math.py";
+    repo.write(
+        path,
+        r"import unittest
+
+class Math(unittest.TestCase):
+    def test_roundtrip(self):
+        for i in range(5):
+            with self.subTest(i=i):
+                self.assertEqual(i + 1, i)
+    def test_other(self):
+        self.assertEqual(len(range(3)), 3)
+",
+    )?;
+    let commit = repo.commit("locked subtests")?;
+    let ctx = repo.ctx(&commit, &commit).await?;
+    let runner = runner()?;
+    let cmd = ["python3", "-B", "-m", "unittest", "discover", "-v"].map(str::to_owned);
+    let mut spec = draft(&commit)?;
+    spec.test_paths = vec![path.into()];
+    let (ev, result) = runner.verify_red_test(&ctx, &spec, &cmd).await?;
+    assert_eq!(result.status, CheckStatus::Passed, "{}", ev.detail);
+    assert_eq!((ev.total_tests, ev.failed_tests), (2, 1));
+    for (total_tests, failed_tests, accepted) in
+        [(2, 5, true), (2, 4, false), (3, 5, false), (2, 1, false)]
+    {
+        spec.red_test = Some(RedTestEvidence {
+            total_tests,
+            failed_tests,
+            ..ev.clone()
+        });
+        let fresh = runner.recount_unittest(&ctx, &spec, &cmd).await?;
+        assert_eq!(
+            fresh.map(|r| (r.total_tests, r.failed_tests)),
+            accepted.then_some((2, 1))
+        );
+    }
+    spec.red_test = Some(RedTestEvidence {
+        failed_tests: 5,
+        ..ev
+    });
+    let other = repo.commit("different commit with identical tests")?;
+    let changed = repo.ctx(&commit, &other).await?;
+    assert!(
+        runner
+            .recount_unittest(&changed, &spec, &cmd)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unittest_fallback_output_controls_red_evidence() -> TestResult {
     let repo = Repo::new()?;
     let path = "test_math.py";

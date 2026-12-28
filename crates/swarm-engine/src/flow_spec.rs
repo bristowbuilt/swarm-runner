@@ -13,7 +13,7 @@ use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
-use swarm_core::types::{Rigour, RoleId, VerifierLens};
+use swarm_core::types::{RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
 use crate::context::{RunCtx, proof_record};
@@ -37,6 +37,19 @@ pub(crate) fn spec_author_name(ticket: &TicketId) -> Result<MemberName, EngineEr
     Ok(MemberName::parse(&scoped_name("spec", ticket.as_str()))?)
 }
 
+fn builder_family(
+    ctx: &RunCtx,
+    ticket_id: &TicketId,
+) -> Result<swarm_core::types::ModelFamily, EngineError> {
+    let builder = crate::flow_build::builder_name(ticket_id)?;
+    let snapshot = ctx.snap();
+    let pin = snapshot
+        .active_model_reassignment(&builder, RoleId::Builder, None)
+        .map(|r| crate::model_router::choice_for_reassignment(&ctx.config, &ctx.available, r));
+    let request = crate::model_router::RouteRequest::author(RoleId::Builder, pin.as_ref());
+    Ok(crate::model_router::route(&ctx.config, &ctx.available, &request)?.family)
+}
+
 /// `DispatchSpecAuthor`: one spec-author turn, hub commit, test-path fence, `SpecSubmitted`.
 /// The author may only write its declared test files, inside the ticket's owned paths, and
 /// never `.swarm/**` or `.swarm.toml`.
@@ -53,23 +66,19 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
     let step = SchedulerAction::DispatchSpecAuthor {
         ticket_id: ticket_id.clone(),
     };
-    let base_brief = compose_ticket_contract_prompt(&snap, &ticket);
+    let mut base_brief = compose_ticket_contract_prompt(&snap, &ticket);
+    if snap.delivery_scope.is_some() {
+        base_brief.push_str("\nWrite behavior tests independently, before implementation. Include a plausible wrong implementation the examples must reject, an adjacent behavior that must stay unchanged, and the relevant invalid, replay or paraphrased input. Test observable effects; avoid source-string assertions. Map each accepted scenario to its actual test symbol.\n");
+    }
     let contract_example = if ticket.acceptance_scenarios.is_empty() {
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#
     } else {
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": [], "scenario_tests": [{"scenario": "<exact scenario>", "test": "<test symbol>"}]}"#
     };
     let enforce_scenarios =
-        snap.rigour == Rigour::Formal && !ticket.acceptance_scenarios.is_empty();
+        snap.requires_independent_spec() && !ticket.acceptance_scenarios.is_empty();
     let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone(), step);
-    let builder = crate::flow_build::builder_name(ticket_id)?;
-    let snapshot = ctx.snap();
-    let pin = snapshot
-        .active_model_reassignment(&builder, RoleId::Builder, None)
-        .map(|r| crate::model_router::choice_for_reassignment(&ctx.config, &ctx.available, r));
-    let request = crate::model_router::RouteRequest::author(RoleId::Builder, pin.as_ref());
-    spec.avoid_family =
-        Some(crate::model_router::route(&ctx.config, &ctx.available, &request)?.family);
+    spec.avoid_family = Some(builder_family(ctx, ticket_id)?);
     spec.ticket_id = Some(ticket_id.clone());
     spec.contract = reply_contract(SUBMIT_SPEC, contract_example);
     let mut trace_errors = Vec::new();
@@ -110,6 +119,10 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
                 &ticket.acceptance_scenarios,
                 &parsed.scenario_tests,
             )
+            .and_then(|()| match &snap.approved_design {
+                Some(design) => design.check_evidence(&ticket, &parsed.scenario_tests),
+                None => Ok(()),
+            })
         {
             trace_errors = errs;
             let body = format!("scenario traceability: {}", trace_errors.join("; "));

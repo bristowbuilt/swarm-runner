@@ -3,6 +3,7 @@
 
 use crate::controls::DecisionChoice;
 use crate::council::{CouncilOutcome, CouncilRound, CouncilStatus};
+use crate::council_repair::repair_attempts_note;
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::scheduler_council::apply_council_outcome;
@@ -26,7 +27,13 @@ pub(crate) const fn incomplete_judge_drop_warning(can_drop: bool) -> &'static st
 pub(crate) enum Escalation {
     Exhausted,
     Bounce(String),
+    /// Every remaining repair failed the same way twice: another try would fail again.
+    Repeated(String),
 }
+
+/// What waiving means while confirmed findings stay open.
+const WAIVE_KEEPS_DELIVERY_BLOCKED: &str = "Waiving finishes the run, but a result with \
+     confirmed P0/P1 findings still cannot be applied or opened as a pull request.";
 
 /// Confirmed findings a card about something else must not hide (empty when there are none).
 pub(crate) fn confirmed_findings_note(round: &CouncilRound) -> String {
@@ -51,11 +58,7 @@ pub(crate) fn open_surviving_findings_card(
         .as_mut()
         .ok_or_else(|| CoreError::CorruptState("missing CouncilRound".to_owned()))?;
     round.status = CouncilStatus::Escalated;
-    crate::scheduler_council::record_defects(
-        round,
-        &snapshot.run_id,
-        &mut snapshot.unresolved_defects,
-    );
+    let round_id = round.id.clone();
     let can_grant_fix = round.fix_round < MAX_COUNCIL_FIX_ROUNDS_LIMIT;
     let intro = if can_grant_fix {
         "Choose `Grant One More Fix Round` to run another fix round, `Re-run Judges`".to_owned()
@@ -65,22 +68,33 @@ pub(crate) fn open_surviving_findings_card(
              {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges`"
         )
     };
-    let bounced = matches!(cause, Escalation::Bounce(_));
-    let note = match cause {
-        Escalation::Exhausted => String::new(),
-        Escalation::Bounce(detail) => format!("Last council fix bounced: {detail}\n\n"),
+    let (title, note) = match cause {
+        Escalation::Exhausted => (
+            "Blind council escalated surviving P0/P1 findings",
+            String::new(),
+        ),
+        Escalation::Bounce(detail) => (
+            "Blind council fix could not land: surviving P0/P1 findings",
+            format!("Last council fix bounced: {detail}\n\n"),
+        ),
+        Escalation::Repeated(detail) => (
+            "Blind council fix keeps failing for the same reason",
+            format!(
+                "Automatic repair stopped: the same findings failed the same way twice, so \
+                 another attempt would fail again. Remove the cause below, or continue from a \
+                 kept commit, before trying again.\n\n\
+                 Last council fix bounced: {detail}\n\n"
+            ),
+        ),
     };
+    let attempts = repair_attempts_note(snapshot, &round_id);
     let body = format!(
         "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-         {note}\
+         {note}{attempts}\
          {intro} to run a fresh blind council on this tree, `Waive Blind Council` to waive the \
-         `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to cancel the run."
+         `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to cancel the run. \
+         {WAIVE_KEEPS_DELIVERY_BLOCKED}"
     );
-    let title = if bounced {
-        "Blind council fix could not land: surviving P0/P1 findings"
-    } else {
-        "Blind council escalated surviving P0/P1 findings"
-    };
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::CouncilEscalation,
@@ -102,13 +116,19 @@ pub(crate) fn open_surviving_findings_card(
     Ok(actions)
 }
 
-/// A non-environment bounce of the council fix: retries with the failure as feedback while
-/// fix rounds remain, otherwise escalates to the owner with the surviving findings.
+/// A non-environment bounce of the council fix: retries what can still be repaired, with the
+/// failure as feedback, while fix rounds remain. Stops for the owner as soon as every finding
+/// left only repeats an earlier failure; otherwise escalates once the rounds are used up.
 pub(crate) fn bounce_without_environment_fault(
     snapshot: &mut RunSnapshot,
-    confirmed: Vec<u64>,
+    confirmed: &[u64],
     detail: String,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(round_id) = snapshot.council.as_ref().map(|r| r.id.clone()) else {
+        return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
+    };
+    let retry = snapshot.repairable_findings(&round_id, confirmed);
+    let repeated = retry.is_empty() && !confirmed.is_empty();
     let Some(round) = snapshot.council.as_mut() else {
         return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
     };
@@ -117,21 +137,25 @@ pub(crate) fn bounce_without_environment_fault(
         // Kept on the run too, so replacing this round cannot reset the count.
         snapshot.completed_council_fix_rounds = round.fix_round;
     }
-    if round.has_fix_round_left() {
+    if round.has_fix_round_left() && !repeated {
         return Ok(vec![SchedulerAction::StartCouncilFixRound {
-            round_id: round.id.clone(),
-            confirmed_finding_ids: confirmed,
+            round_id,
+            confirmed_finding_ids: retry,
             head: None,
             bounce_feedback: Some(detail),
         }]);
     }
     let outcome = round.evaluate();
+    if repeated && !matches!(outcome, CouncilOutcome::IncompleteCoverage { .. }) {
+        return open_surviving_findings_card(snapshot, confirmed, Escalation::Repeated(detail));
+    }
     round.sync_status(&outcome);
     let surviving = match outcome {
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
         } => surviving_finding_ids,
-        // Out of fix rounds with only P1s left: the reviewed tree ships without this fix.
+        // Out of fix rounds with only P1s left: execution ends here, and the open P1s keep
+        // the result from being delivered.
         other => return apply_council_outcome(snapshot, CouncilStatus::Fixing, other),
     };
     open_surviving_findings_card(snapshot, &surviving, Escalation::Bounce(detail))
@@ -150,10 +174,11 @@ pub(crate) fn open_single_family_card(
         .iter()
         .map(|(m, f)| format!("{m} ({f:?})"))
         .collect();
-    let open = confirmed_findings_note(round);
+    let mut open = confirmed_findings_note(round);
     let verdict = if open.is_empty() {
         "found no confirmed P0/P1 findings"
     } else {
+        open = format!("{open}\n\n{WAIVE_KEEPS_DELIVERY_BLOCKED}");
         "is out of fix rounds"
     };
     let sole = round.expected_judges.first().map(|(_, f)| f.clone());

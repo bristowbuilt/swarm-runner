@@ -137,6 +137,39 @@ impl CheckRunner {
         spec: &SpecRecord,
         test_command: &[String],
     ) -> Result<(RedTestEvidence, CheckOutcome), CheckError> {
+        let (evidence, outcome, _) = self.observe_red_test(ctx, spec, test_command).await?;
+        Ok((evidence, outcome))
+    }
+
+    /// Repeat the original check on the spec commit. A historical event count
+    /// can be replaced only by an exact reproduction with grouped diagnostics.
+    pub async fn recount_unittest(
+        &self,
+        ctx: &CheckContext,
+        spec: &SpecRecord,
+        test_command: &[String],
+    ) -> Result<Option<RedTestEvidence>, CheckError> {
+        let Some(old) = &spec.red_test else {
+            return Ok(None);
+        };
+        if old.failed_tests <= old.total_tests || spec.commit_sha != ctx.commit_sha {
+            return Ok(None);
+        }
+        let (fresh, outcome, events) = self.observe_red_test(ctx, spec, test_command).await?;
+        Ok((events == Some(old.failed_tests)
+            && fresh.total_tests == old.total_tests
+            && outcome.status == CheckStatus::Passed
+            && fresh.is_valid_red_test()
+            && fresh.failed_tests <= fresh.total_tests)
+            .then_some(fresh))
+    }
+
+    async fn observe_red_test(
+        &self,
+        ctx: &CheckContext,
+        spec: &SpecRecord,
+        test_command: &[String],
+    ) -> Result<(RedTestEvidence, CheckOutcome, Option<u32>), CheckError> {
         let resolved = self.resolve(ctx);
         let mut env = resolved.env_for(&BTreeMap::new());
         self.limiter.apply_parallelism_env(&mut env);
@@ -164,7 +197,7 @@ impl CheckRunner {
                     non_hollow: true,
                     detail: outcome.summary.clone(),
                 };
-                return Ok((evidence, outcome));
+                return Ok((evidence, outcome, None));
             }
         };
         let outcome = ctx.outcome_with_env(
@@ -175,7 +208,7 @@ impl CheckRunner {
             run.duration_ms,
             env_keys,
         );
-        Ok((run.evidence, outcome))
+        Ok((run.evidence, outcome, run.subtest_events))
     }
 
     /// Locked spec tests: integrity is verified live on every call (never cached), then
@@ -300,6 +333,10 @@ impl CheckRunner {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CheckOutcome, CheckError>>,
     {
+        let mut key = key;
+        if self.cache.requires_commit() {
+            key.extra_key = format!("commit={};{}", ctx.commit_sha, key.extra_key);
+        }
         let mut outcome = self.cache.get_or_run(key, run).await?;
         outcome.commit_sha = ctx.commit_sha.clone();
         Ok(outcome)

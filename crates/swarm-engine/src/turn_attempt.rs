@@ -88,6 +88,7 @@ impl RunCtx {
     pub(crate) async fn run_turn_parsed_reply<T: DeserializeOwned>(
         &self,
         spec: &TurnSpec,
+        validate: impl Fn(&T) -> Result<(), EngineError>,
     ) -> Result<Option<ParsedTurn<T>>, EngineError> {
         // A malformed reply, an empty delivery and a refused tool share one correction.
         let mut corrected = false;
@@ -99,7 +100,10 @@ impl RunCtx {
             else {
                 return Ok(None);
             };
-            match parse_reply(reply.submission.as_ref(), &reply.text) {
+            match parse_reply(reply.submission.as_ref(), &reply.text).and_then(|value| {
+                validate(&value)?;
+                Ok(value)
+            }) {
                 Ok(value) => {
                     return Ok(Some(ParsedTurn {
                         value,
@@ -133,7 +137,10 @@ impl RunCtx {
         &self,
         spec: &TurnSpec,
     ) -> Result<Option<T>, EngineError> {
-        Ok(self.run_turn_parsed_reply(spec).await?.map(|p| p.value))
+        Ok(self
+            .run_turn_parsed_reply(spec, |_| Ok(()))
+            .await?
+            .map(|p| p.value))
     }
 
     /// Rescues an accepted MCP submission or salvages a verifier verdict from a stalled/timed-out
@@ -304,6 +311,9 @@ impl RunCtx {
         let acted_on = verdict.await.unwrap_or(false);
         let step = format!("turn-{row_id}");
         if acted_on && broken && self.stop_execution_failure(record, result).await {
+            if self.rotate_scoped_judge(spec, record, result).await {
+                return Ok(None);
+            }
             self.report_turn_failure(spec, record, step, result);
             return Ok(None);
         }

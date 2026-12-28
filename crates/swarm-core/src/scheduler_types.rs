@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::approved_design::ApprovedDesign;
 use crate::baseline::{BaselineFailure, BaselineState};
 use crate::config::ResolvedRunModels;
 use crate::controls::{ModelReassignment, ReducedCouncilRecord};
@@ -106,6 +107,14 @@ pub struct RunSnapshot {
     pub repo_id: RepoId,
     pub run_id: RunId,
     pub rigour: Rigour,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_rigour: Option<Rigour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<Box<crate::delivery::DeliveryScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ref: Option<crate::rigour_contract::ApprovalRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_proof: Option<crate::rigour_contract::FormalProofSpec>,
     pub state: RunState,
     pub pause_reason: Option<PauseReason>,
     /// State to restore when the current pause is lifted.
@@ -174,6 +183,10 @@ pub struct RunSnapshot {
     /// Structured planning brief submitted by `@coordinator` prior to ticket decomposition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_brief: Option<RunSpecBrief>,
+    /// Owner-approved design this run is bound to. Set once at launch; `WorkflowScheduler`
+    /// refuses any event that would leave the brief or tickets different from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_design: Option<Box<ApprovedDesign>>,
     /// Run-root head reviewed by the immediately preceding blind council round before a
     /// council fix landed (`None` on `council-1` or after `TicketsAppended`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +200,15 @@ pub struct RunSnapshot {
     /// Uncapped lineage retained across ticket additions and replacement runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_defects: Vec<crate::council::UnresolvedDefectRef>,
+    /// Locked-test drift the owner approved, pinned to exact file states.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_exceptions: Vec<crate::spec::SpecException>,
+    /// Every council repair that did not land, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_attempts: Vec<crate::council::RepairAttempt>,
+    /// Confirmed findings no landed repair addressed; the next council round re-audits them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_findings: Vec<crate::council::CouncilFinding>,
 }
 
 impl RunSnapshot {
@@ -215,6 +237,10 @@ impl RunSnapshot {
             repo_id,
             run_id,
             rigour,
+            minimum_rigour: None,
+            delivery_scope: None,
+            approval_ref: None,
+            formal_proof: None,
             state: RunState::Planning,
             pause_reason: None,
             paused_from: None,
@@ -249,9 +275,13 @@ impl RunSnapshot {
             peak_member_turns: 0,
             unreported_cost_turns: 0,
             spec_brief: None,
+            approved_design: None,
             prev_council_head: None,
             prev_council_findings: Vec::new(),
             unresolved_defects: Vec::new(),
+            spec_exceptions: Vec::new(),
+            repair_attempts: Vec::new(),
+            carried_findings: Vec::new(),
         })
     }
 
@@ -281,6 +311,7 @@ impl RunSnapshot {
             current_head_sha: self.run_root_head.as_ref(),
             current_code_tree_oid: self.code_tree_oid.as_ref(),
             current_spec_file_hashes: &self.current_spec_file_hashes,
+            spec_exceptions: &self.spec_exceptions,
             unreviewed_commits: self.unreviewed_commits,
             changed_file_count: self.changed_file_count,
             cli_override_reason: self.cli_override_reason.as_deref(),

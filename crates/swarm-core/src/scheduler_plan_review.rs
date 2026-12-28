@@ -14,13 +14,16 @@ use crate::spec_brief::{RunSpecBrief, normalize_spec_brief};
 use crate::ticket::Ticket;
 
 /// Validates and stores `@coordinator`'s structured [`RunSpecBrief`] on `snapshot.spec_brief`.
+/// With an approved design the stored obligations are the approved text itself.
 pub(crate) fn handle_spec_brief_submitted(
     snapshot: &mut RunSnapshot,
     brief: RunSpecBrief,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Planning, "SpecBriefSubmitted")?;
-    let normalized = normalize_spec_brief(brief)?;
-    snapshot.spec_brief = Some(normalized);
+    snapshot.spec_brief = Some(match &snapshot.approved_design {
+        Some(design) => design.accept_brief(brief)?,
+        None => normalize_spec_brief(brief)?,
+    });
     Ok(Vec::new())
 }
 

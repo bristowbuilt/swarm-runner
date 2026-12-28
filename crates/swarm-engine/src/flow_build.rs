@@ -67,11 +67,14 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
         ticket_id: ticket_id.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
-    apply_locked_tests(
-        &mut turn,
-        &mut brief,
-        locked.as_ref().map(|s| s.test_paths.as_slice()),
-    );
+    let existing = snap
+        .characterization()
+        .map(|tests| tests.keys().cloned().collect::<Vec<_>>());
+    let paths = locked
+        .as_ref()
+        .map(|s| s.test_paths.as_slice())
+        .or(existing.as_deref());
+    apply_locked_tests(&mut turn, &mut brief, paths);
     if let Some(spec) = &locked {
         turn.avoid_family = ctx.member_family(&spec.author).await?;
     }
@@ -183,6 +186,16 @@ async fn check_build_scenarios(
     head: &CommitSha,
     refs: &[swarm_core::scenario_trace::ScenarioTestRef],
 ) -> Result<Result<(), Vec<String>>, EngineError> {
+    // Extraction is verified against the same pinned, pre-existing suite
+    // before and after. Its test symbols must come from that suite alone.
+    if let Some(tests) = ctx.snap().characterization() {
+        return Ok(verify_ticket_scenario_tests(
+            worktree,
+            &tests.keys().cloned().collect::<Vec<_>>(),
+            &ticket.acceptance_scenarios,
+            refs,
+        ));
+    }
     let from = ticket_diff_base(ctx, ticket, head).await?;
     let mut candidates =
         changed_files_between(ctx.repo_path(), from.as_str(), head.as_str()).await?;

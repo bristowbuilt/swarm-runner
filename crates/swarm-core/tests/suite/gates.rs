@@ -108,6 +108,7 @@ impl Fixture {
             current_head_sha: Some(&self.head),
             current_code_tree_oid: Some(&self.tree),
             current_spec_file_hashes: &self.spec_hashes,
+            spec_exceptions: &[],
             unreviewed_commits: 0,
             changed_file_count: 1,
             cli_override_reason: None,

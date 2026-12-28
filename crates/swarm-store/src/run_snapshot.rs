@@ -25,7 +25,8 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     held_json, step_reruns_json, model_reassignments_json, models_override_json, \
     reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
     peak_member_turns, unreported_cost_turns, spec_brief_json, prev_council_head, \
-    prev_council_findings_json, unresolved_defects_json";
+    prev_council_findings_json, unresolved_defects_json, minimum_rigour, approval_ref, formal_proof_json, delivery_scope_json, \
+    spec_exceptions_json, repair_attempts_json, carried_findings_json";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -33,6 +34,8 @@ const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, pas
     output, duration_ms, created_at, status, env_keys_json, inherited_from_baseline";
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
     options_json, status, resolution_choice, resolution_note, reruns_json";
+
+const APPROVED_DESIGN_SQL: &str = "SELECT record_json FROM approved_design WHERE singleton_id = 1";
 
 pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), StoreError> {
     let now = chrono::Utc::now().to_rfc3339();
@@ -49,6 +52,7 @@ pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), Stor
             snap.run_id
         )));
     }
+    save_approved_design(&tx, snap)?;
     // The scheduler only ever pushes proofs, so the stored rows are a prefix of
     // `snap.proofs`; rewriting them (with up to 8 KB of output each) on every
     // transition would cost O(proofs) per save. Counted before any other write:
@@ -86,6 +90,9 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
     let Some((mut snap, active_council)) = query_opt(&tx, &sql, [], meta_from_row)? else {
         return Ok(None);
     };
+    snap.approved_design = query_opt(&tx, APPROVED_DESIGN_SQL, [], |row| {
+        Cols::new(row, "approved_design").json("record_json")
+    })?;
     let sql = format!("SELECT {TICKET_COLS} FROM tickets ORDER BY ord");
     snap.tickets = query_all(&tx, &sql, [], ticket_from_row)?;
     let sql = format!("SELECT {SPEC_COLS} FROM specs ORDER BY ord");
@@ -115,6 +122,29 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
         })?),
     };
     Ok(Some(snap))
+}
+
+/// The design is fixed by the run's first save. A later save may neither add, drop nor edit it.
+fn save_approved_design(tx: &Transaction<'_>, snap: &RunSnapshot) -> Result<(), StoreError> {
+    let bound = snap.approved_design.as_ref().map(json).transpose()?;
+    let first: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM run_meta)", [], |r| {
+        r.get(0)
+    })?;
+    if first && let Some(record) = &bound {
+        tx.execute(
+            "INSERT INTO approved_design (singleton_id, record_json) VALUES (1, ?1)",
+            [record],
+        )?;
+    }
+    let stored = query_opt(tx, APPROVED_DESIGN_SQL, [], |row| {
+        Cols::new(row, "approved_design").text("record_json")
+    })?;
+    if stored != bound {
+        return Err(StoreError::ConstraintViolation(
+            "a run's approved design cannot change".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Proofs with their row ids, all or the one `only`; outputs only `with_output`.
@@ -232,7 +262,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"
         ),
         params![
             s.run_id.as_str(),
@@ -277,6 +307,13 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
                 .map(swarm_core::ids::CommitSha::as_str),
             json(&s.prev_council_findings)?,
             json(&s.unresolved_defects)?,
+            enc_opt(s.minimum_rigour.as_ref())?,
+            s.approval_ref.as_ref().map(swarm_core::rigour_contract::ApprovalRef::as_str),
+            s.formal_proof.as_ref().map(json).transpose()?,
+            s.delivery_scope.as_ref().map(json).transpose()?,
+            json(&s.spec_exceptions)?,
+            json(&s.repair_attempts)?,
+            json(&s.carried_findings)?,
         ],
     )?;
     Ok(())
@@ -288,6 +325,10 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         repo_id: c.id("repo_id")?,
         run_id: c.id("run_id")?,
         rigour: c.en("rigour")?,
+        minimum_rigour: c.opt_en("minimum_rigour")?,
+        approval_ref: c.opt_id("approval_ref")?,
+        formal_proof: c.opt_json("formal_proof_json")?,
+        delivery_scope: c.opt_json("delivery_scope_json")?,
         state: c.en("state")?,
         pause_reason: c.opt_en("pause_reason")?,
         paused_from: c.opt_en("paused_from")?,
@@ -322,9 +363,13 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         peak_member_turns: c.uint("peak_member_turns")?,
         unreported_cost_turns: c.uint("unreported_cost_turns")?,
         spec_brief: c.opt_json("spec_brief_json")?,
+        approved_design: None,
         prev_council_head: c.opt_id("prev_council_head")?,
         prev_council_findings: c.json("prev_council_findings_json")?,
         unresolved_defects: c.json("unresolved_defects_json")?,
+        spec_exceptions: c.json("spec_exceptions_json")?,
+        repair_attempts: c.json("repair_attempts_json")?,
+        carried_findings: c.json("carried_findings_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }

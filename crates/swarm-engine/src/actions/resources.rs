@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
+use swarm_core::rigour_contract::{ApprovalRef, TrustedApprovalRecord};
 use swarm_store::{
     HubStore, StoreError,
     execution::{Binding, Reservation},
@@ -26,6 +27,10 @@ fn held(reason: &str) -> EngineError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
+    #[serde(default, deserialize_with = "swarm_core::approved_design::unique_map")]
+    approvals: BTreeMap<String, TrustedApprovalRecord>,
+    #[serde(default)]
+    approved_designs: Option<crate::approved_design::Designs>,
     capacity: Slots,
     repos: BTreeMap<String, Bundle>,
 }
@@ -55,11 +60,13 @@ struct Bundle {
 
 impl Bundle {
     fn check(&self, capacity: &Slots, others: Vec<String>) -> Result<(), StoreError> {
-        let deny = || StoreError::ConstraintViolation("held: resource busy".into());
+        let deny = || StoreError::ResourceBusy;
         let mut remaining = [capacity.xcode, capacity.simulator, capacity.provider];
         let mut concurrent = 1;
         for raw in others {
-            let other: Self = serde_json::from_str(&raw).map_err(|_err| deny())?;
+            let other: Self = serde_json::from_str(&raw).map_err(|_err| {
+                StoreError::ConstraintViolation("invalid occupied resource".into())
+            })?;
             if self.paths.iter().any(|a| {
                 other
                     .paths
@@ -115,7 +122,7 @@ impl Bundle {
             *lock = root.join(&lock).canonicalize()?;
         }
         if self.large_build && (self.build_lock.is_none() || free(&self.mount)? < 50_000_000_000) {
-            return Err(held("build disk or lock"));
+            return Err(EngineError::ResourceWait("build disk or lock"));
         }
         Ok(())
     }
@@ -141,7 +148,7 @@ fn build_lock(path: Option<&Path>, binding: &Binding) -> Result<BuildLock, Engin
     }
     let file = Arc::new(File::options().read(true).write(true).open(path)?);
     if !file.try_lock_exclusive()? {
-        return Err(held("build lock"));
+        return Err(EngineError::ResourceWait("build lock"));
     }
     locks.push((
         path.into(),
@@ -151,9 +158,18 @@ fn build_lock(path: Option<&Path>, binding: &Binding) -> Result<BuildLock, Engin
     Ok(Some(file))
 }
 
-fn context(binding: &Binding) -> Result<C, EngineError> {
+pub(crate) fn context(binding: &Binding) -> Result<C, EngineError> {
     let value = binding.identity.get("context").unwrap_or(&binding.identity);
     Ok(serde_json::from_value(value.clone())?)
+}
+
+pub(crate) fn check_grant(bytes: &[u8], binding: &Binding) -> Result<(), EngineError> {
+    let repo = context(binding)?.repo_id;
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    if raw["repos"][repo.as_str()] != binding.policy["prerequisites"] {
+        return Err(held("approved resources changed"));
+    }
+    Ok(())
 }
 
 async fn guard(
@@ -175,11 +191,9 @@ async fn guard(
     let bytes = std::fs::read(home.join("resources.json"))?;
     let mut inventory: Inventory = serde_json::from_slice(&bytes)?;
     if binding.policy["resource"] == "scope" {
-        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if raw["repos"][c.repo_id.as_str()] != binding.policy["prerequisites"]
-            || swarm_git::tree::rev_parse_head(&root).await? != c.base_sha
-        {
-            return Err(held("approved resources or head changed"));
+        check_grant(&bytes, binding)?;
+        if swarm_git::tree::rev_parse_head(&root).await? != c.base_sha {
+            return Err(EngineError::ResourceWait("approved checkout head changed"));
         }
     }
     let mut bundle = inventory
@@ -192,9 +206,36 @@ async fn guard(
     {
         return Err(held("policy"));
     }
+    crate::approved_design::check_catalog(
+        &inventory.approvals,
+        inventory.approved_designs.as_ref(),
+        binding,
+    )?;
+    let bound = if binding.policy["resource"] == "scope"
+        || binding.policy.get("rigour_binding").is_some()
+        || !inventory.approvals.is_empty()
+    {
+        let catalog = inventory
+            .approvals
+            .into_iter()
+            .map(|(key, record)| Ok((ApprovalRef::try_from(key)?, record)))
+            .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
+        crate::rigour_floor::revalidate_binding(
+            home,
+            &root,
+            binding,
+            &c,
+            &bundle.policy,
+            Some(&catalog),
+        )
+        .await?
+    } else {
+        binding.rigour_binding_or_legacy()?
+    };
     if let Some(run) = hub.get_run(&binding.run_id).await? {
         let cost = run.total_cost_usd.unwrap_or_default();
-        if run.repo_id != c.repo_id
+        if run.rigour != bound.actual_rigour
+            || run.repo_id != c.repo_id
             || run.base_sha != c.base_sha
             || run.unreported_cost_turns > 0
             || !cost.is_finite()
@@ -299,6 +340,12 @@ pub(crate) async fn renew(
     lease: Reservation,
     restart: bool,
 ) -> Result<Reservation, EngineError> {
+    crate::rigour_floor::check_snapshot(
+        &ctx.snap(),
+        &b.rigour_binding_or_legacy()?,
+        b.policy.get("rigour_binding").is_none(),
+    )?;
+    crate::approved_design::check_snapshot(&ctx.snap(), Some(b))?;
     Ok(guard(
         &ctx.shared.hub,
         &ctx.shared.opts.hub_home,
@@ -310,9 +357,8 @@ pub(crate) async fn renew(
     .0)
 }
 
-pub(crate) async fn validate(ctx: &Arc<RunCtx>, b: &Binding) -> Result<(), EngineError> {
-    renew(ctx, b, crate::runtime::fence::lease(ctx)?, false).await?;
-    Ok(())
+pub(crate) async fn validate(ctx: &Arc<RunCtx>, b: &Binding) -> Result<Reservation, EngineError> {
+    renew(ctx, b, crate::runtime::fence::lease(ctx)?, false).await
 }
 
 pub(super) async fn dispatch(
@@ -329,11 +375,15 @@ pub(super) async fn dispatch(
     if c.repo_id != ctx.repo_id || c.base_sha != ctx.base_sha {
         return Err(held("runtime identity"));
     }
+    let bound = binding.rigour_binding_or_legacy()?;
+    let legacy = binding.policy.get("rigour_binding").is_none();
     let lease = crate::runtime::fence::lease(ctx)?;
     let mut active_lock = None;
     tokio::pin!(work);
     loop {
         let snap = ctx.snap();
+        crate::rigour_floor::check_snapshot(&snap, &bound, legacy)?;
+        crate::approved_design::check_snapshot(&snap, Some(&binding))?;
         let cost = snap.usage.cost_usd.unwrap_or_default();
         if snap.peak_member_turns >= snap.budget.max_turns_per_worker
             || !cost.is_finite()

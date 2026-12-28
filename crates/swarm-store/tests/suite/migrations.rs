@@ -26,19 +26,29 @@ async fn fresh_databases_are_at_latest_version_in_wal_mode_and_reopen_cleanly() 
 }
 
 #[tokio::test]
-async fn older_run_db_is_rejected_with_delete_instruction() -> TestResult {
+async fn unsupported_run_schema_preserves_the_run_and_explains_safe_inspection() -> TestResult {
     let (_dir, path) = temp_db("old-run.db")?;
     std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
-    raw(&path)?.pragma_update(None, "user_version", 1)?;
+    raw(&path)?.execute_batch(
+        "CREATE TABLE evidence(marker TEXT);
+         INSERT INTO evidence VALUES('keep');
+         PRAGMA user_version = 1;",
+    )?;
     let err = RunStore::open(&path)
         .await
         .err()
         .ok_or("expected MigrationFailed")?;
     assert!(
-        matches!(&err, StoreError::MigrationFailed(msg) if msg.contains("delete that run's directory")),
+        matches!(&err, StoreError::MigrationFailed(msg)
+            if msg.contains("preserve the run directory")
+                && msg.contains("copy")
+                && msg.contains("compatible build")
+                && !msg.contains("delete")),
         "{err:?}"
     );
     assert_eq!(user_version(&path)?, 1, "must not touch older run db");
+    let marker: String = raw(&path)?.query_row("SELECT marker FROM evidence", [], |r| r.get(0))?;
+    assert_eq!(marker, "keep");
     Ok(())
 }
 
@@ -185,5 +195,159 @@ async fn unique_claim_isolated_decisions_and_fences() -> TestResult {
         })
         .await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_distinguishes_both_preview_layouts_and_preserves_history() -> TestResult {
+    let repairs = "ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+                   ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+                   ALTER TABLE run_meta DROP COLUMN carried_findings_json;";
+    let rigour = "ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+                  ALTER TABLE run_meta DROP COLUMN approval_ref;
+                  ALTER TABLE run_meta DROP COLUMN formal_proof_json;";
+    for (n, ddl) in [(17, repairs), (17, rigour), (18, repairs), (19, "")] {
+        let (_dir, path, store) = run_store().await?;
+        let mut snapshot = crate::common::populated_snapshot()?;
+        if ddl == rigour {
+            snapshot.minimum_rigour = None;
+            snapshot.approval_ref = None;
+            snapshot.formal_proof = None;
+            snapshot.repair_attempts = vec![serde_json::from_value(json!({
+                "round_id":"r1", "attempt":1, "fix_round":0, "finding_ids":[2],
+                "file_paths":["a.rs"], "failure":"validation", "reason":"fence",
+                "head":null,"recovery_ref":null
+            }))?];
+        } else {
+            snapshot.minimum_rigour = Some(swarm_core::types::Rigour::Standard);
+            snapshot.approval_ref = Some(String::from("apr-upgrade").try_into()?);
+        }
+        store.save_snapshot(&snapshot).await?;
+        drop(store);
+        let delivery = if n == 17 {
+            "ALTER TABLE run_meta DROP COLUMN delivery_scope_json;"
+        } else {
+            ""
+        };
+        raw(&path)?.execute_batch(&format!("{ddl}{delivery}ALTER TABLE run_meta DROP COLUMN rigour_upgrade_pending;PRAGMA user_version={n};"))?;
+        let migrated = RunStore::open(&path).await?;
+        assert_eq!(migrated.load_snapshot().await?.as_ref(), Some(&snapshot));
+        assert_eq!(user_version(&path)?, i64::try_from(RUN_SCHEMA_VERSION)?);
+        drop(migrated);
+        assert_eq!(
+            RunStore::open(&path).await?.load_snapshot().await?,
+            Some(snapshot)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_or_incomplete_layout_keeps_its_previous_version() -> TestResult {
+    for (version, drop_column) in [(17, "minimum_rigour"), (18, "spec_exceptions_json")] {
+        let (_dir, path, store) = run_store().await?;
+        store
+            .save_snapshot(&crate::common::populated_snapshot()?)
+            .await?;
+        drop(store);
+        raw(&path)?.execute_batch(&format!(
+            "ALTER TABLE run_meta DROP COLUMN {drop_column};PRAGMA user_version={version};"
+        ))?;
+        assert!(matches!(
+            RunStore::open(&path).await,
+            Err(StoreError::MigrationFailed(_))
+        ));
+        assert_eq!(user_version(&path)?, version);
+        let exists: i64 = raw(&path)?.query_row(
+            "SELECT count(*) FROM pragma_table_info('run_meta') WHERE name=?1",
+            [drop_column],
+            |r| r.get(0),
+        )?;
+        assert_eq!(exists, 0, "partial upgrade survived rollback");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_db_upgrades_additively_from_v15_and_v16() -> TestResult {
+    use swarm_core::scheduler::RunSnapshot;
+
+    assert_eq!(RUN_SCHEMA_VERSION, 21);
+    let baseline = crate::common::populated_snapshot()?;
+
+    // Additive v16 -> v17 upgrade.
+    let (_d16, path16, store16) = run_store().await?;
+    store16.save_snapshot(&baseline).await?;
+    drop(store16);
+    raw(&path16)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
+         ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+         ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+         ALTER TABLE run_meta DROP COLUMN carried_findings_json;
+         ALTER TABLE run_meta DROP COLUMN rigour_upgrade_pending;
+         DROP TABLE approved_design;
+         PRAGMA user_version = 16;",
+    )?;
+    let upgraded16 = RunStore::open(&path16).await?;
+    assert_eq!(user_version(&path16)?, 21);
+    assert_eq!(upgraded16.load_snapshot().await?.as_ref(), Some(&baseline));
+
+    let mut raw_ext = serde_json::to_value(&baseline)?;
+    raw_ext["minimum_rigour"] = json!("formal");
+    raw_ext["approval_ref"] = json!("apr-v16-upgrade");
+    raw_ext["formal_proof"] = json!({
+        "kind": "tla_pair",
+        "tla_path": ".swarm/formal/RigourFloor.tla",
+        "cfg_path": ".swarm/formal/RigourFloor.cfg"
+    });
+    let ext_snap: RunSnapshot = serde_json::from_value(raw_ext)?;
+    upgraded16.save_snapshot(&ext_snap).await?;
+    drop(upgraded16);
+    assert_eq!(
+        RunStore::open(&path16).await?.load_snapshot().await?,
+        Some(ext_snap.clone())
+    );
+
+    // Additive v15 -> v17 upgrade preserves v15 data and adds both v16 and v17 columns.
+    let (_d15, path15, store15) = run_store().await?;
+    store15.save_snapshot(&baseline).await?;
+    drop(store15);
+    raw(&path15)?.execute_batch(
+        "ALTER TABLE run_meta DROP COLUMN unresolved_defects_json;
+         ALTER TABLE council_rounds DROP COLUMN scope_disposition;
+         ALTER TABLE run_meta DROP COLUMN minimum_rigour;
+         ALTER TABLE run_meta DROP COLUMN approval_ref;
+         ALTER TABLE run_meta DROP COLUMN formal_proof_json;
+         ALTER TABLE run_meta DROP COLUMN delivery_scope_json;
+         ALTER TABLE run_meta DROP COLUMN spec_exceptions_json;
+         ALTER TABLE run_meta DROP COLUMN repair_attempts_json;
+         ALTER TABLE run_meta DROP COLUMN carried_findings_json;
+         ALTER TABLE run_meta DROP COLUMN rigour_upgrade_pending;
+         DROP TABLE approved_design;
+         PRAGMA user_version = 15;",
+    )?;
+    let upgraded15 = RunStore::open(&path15).await?;
+    assert_eq!(user_version(&path15)?, 21);
+    assert_eq!(upgraded15.load_snapshot().await?.as_ref(), Some(&baseline));
+    upgraded15.save_snapshot(&ext_snap).await?;
+    drop(upgraded15);
+    assert_eq!(
+        RunStore::open(&path15).await?.load_snapshot().await?,
+        Some(ext_snap)
+    );
+
+    // Pre-v15 run databases remain rejected.
+    let (_d14, path14) = temp_db("v14-run.db")?;
+    std::fs::create_dir_all(path14.parent().ok_or("no parent")?)?;
+    raw(&path14)?.pragma_update(None, "user_version", 14)?;
+    let err = RunStore::open(&path14)
+        .await
+        .err()
+        .ok_or("expected v14 rejection")?;
+    assert!(matches!(err, StoreError::MigrationFailed(_)), "{err:?}");
+    assert_eq!(user_version(&path14)?, 14);
     Ok(())
 }

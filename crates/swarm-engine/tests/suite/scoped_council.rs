@@ -297,6 +297,7 @@ fn tickets_appended_clears_prev_council_head_and_findings() -> Res<()> {
                 changed_file_count: 1,
             },
             check: None,
+            repaired: Vec::new(),
         },
     )?;
     assert!(matches!(

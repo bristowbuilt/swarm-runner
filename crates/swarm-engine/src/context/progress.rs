@@ -11,9 +11,13 @@ impl RunCtx {
     }
 
     pub(crate) async fn refresh_progress(&self) {
-        if let Err(err) =
-            crate::manager_read::progress::publish(&self.shared.hub, &self.store, &self.run_id)
-                .await
+        if let Err(err) = crate::manager_read::progress::publish(
+            &self.shared.opts.hub_home,
+            &self.shared.hub,
+            &self.store,
+            &self.run_id,
+        )
+        .await
         {
             tracing::warn!(run=%self.run_id,%err,"execution projection pending reconciliation");
         }

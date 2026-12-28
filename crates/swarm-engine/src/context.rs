@@ -63,7 +63,11 @@ impl RunParts {
         store: RunStore,
         snapshot: RunSnapshot,
     ) -> Result<Self, EngineError> {
-        let checks = check_runner(shared, prepared.jigs.clone())?;
+        let checks = check_runner(
+            shared,
+            prepared.jigs.clone(),
+            snapshot.delivery_scope.is_some(),
+        )?;
         lock(&shared.run_envs).insert(run_id.clone(), prepared.config.env.clone());
         let mcp = AgentMcpServer::start_with_driver(
             run_id.clone(),
@@ -85,7 +89,11 @@ impl RunParts {
 }
 
 /// A `CheckRunner` over the run's jigs and the engine's project checks.
-fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, EngineError> {
+fn check_runner(
+    shared: &Shared,
+    jigs: JigRegistry,
+    commit_bound: bool,
+) -> Result<CheckRunner, EngineError> {
     let mut registry = ProjectCheckRegistry::new();
     for id in shared.project_checks.ids() {
         if let Some(check) = shared.project_checks.get(id) {
@@ -96,7 +104,11 @@ fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, Engin
         jigs,
         registry,
         shared.build_jobs.clone(),
-        Arc::clone(&shared.check_cache),
+        if commit_bound {
+            Arc::new(CheckCache::per_commit())
+        } else {
+            Arc::clone(&shared.check_cache)
+        },
     );
     Ok(if shared.opts.check_timeout.is_zero() {
         runner
@@ -114,7 +126,14 @@ pub(crate) fn start_run(
 ) -> RunRuntime {
     let (tx, rx) = mpsc::unbounded_channel();
     let state = parts.snapshot.state;
-    let prepared = parts.prepared;
+    let mut prepared = parts.prepared;
+    // Owner-supplied characterization suites are part of the harness,
+    // including on restart and during subsequent council repairs.
+    if let Some(tests) = parts.snapshot.characterization() {
+        prepared.protected_check_paths.extend(tests.keys().cloned());
+        prepared.protected_check_paths.sort();
+        prepared.protected_check_paths.dedup();
+    }
     let ctx = Arc::new(RunCtx {
         shared: Arc::clone(shared),
         run_id: id.run_id,
@@ -143,6 +162,7 @@ pub(crate) fn start_run(
         failover_excluded: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
         exc_lock: tokio::sync::Mutex::new(()),
+        fence: crate::runtime::fence::Fence::default(),
     });
     RunRuntime::start(ctx, rx, first)
 }
@@ -239,6 +259,7 @@ pub(crate) struct RunCtx {
     /// Serialises `@coordinator` exception turns, so each one reads the state the previous
     /// one left (taken before, and never while holding, a member lock).
     pub exc_lock: tokio::sync::Mutex<()>,
+    pub fence: crate::runtime::fence::Fence,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

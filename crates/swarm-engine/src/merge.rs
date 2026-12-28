@@ -97,6 +97,18 @@ pub(crate) async fn land(
         }
         MergePrep::Ready(speculative) => speculative,
     };
+    // Cumulative from the approved base, so tickets and council fixes meet one rule.
+    let outside = crate::approved_design::files_outside(
+        &ctx.snap(),
+        ctx.repo_path(),
+        &ctx.base_sha,
+        speculative.candidate_head(),
+    )
+    .await?;
+    if !outside.is_empty() {
+        speculative.abort().await?;
+        return Ok(Landing::Bounced(outside.join("; "), None));
+    }
     let check = ctx
         .check_ctx(speculative.worktree_path(), speculative.candidate_head())
         .await?;

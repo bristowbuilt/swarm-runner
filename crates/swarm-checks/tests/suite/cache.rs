@@ -241,3 +241,28 @@ async fn full_check_is_coalesced_and_survives_formal_artifact_commits() -> TestR
     assert_eq!(count(&counter), 2, "a code change must re-run");
     Ok(())
 }
+
+#[tokio::test]
+async fn approved_check_cache_does_not_restamp_outcomes_across_commits() -> TestResult {
+    let repo = Repo::new()?;
+    let count_path = repo.scratch().join("verified-runs");
+    repo.script(".swarm/jigs/count/check", &bump(&count_path))?;
+    let base = repo.commit("base")?;
+    let jigs = JigRegistry::load_at_base(&repo.path, &base, &["count".to_owned()]).await?;
+    let runner = CheckRunner::new(
+        jigs,
+        ProjectCheckRegistry::new(),
+        BuildJobLimiter::new(1)?,
+        Arc::new(CheckCache::per_commit()),
+    );
+    let before = repo.ctx(&base, &base).await?;
+    runner.run_full_check(&before).await?;
+    repo.write(".swarm/formal/Spec.tla", "---- MODULE Spec ----\n====\n")?;
+    let formal = repo.commit("same code, different proof")?;
+    let after = repo.ctx(&base, &formal).await?;
+    assert_eq!(before.code_tree_oid, after.code_tree_oid);
+    assert_eq!(runner.run_full_check(&after).await?.commit_sha, formal);
+    runner.run_full_check(&after).await?;
+    assert_eq!(count(&count_path), 2);
+    Ok(())
+}

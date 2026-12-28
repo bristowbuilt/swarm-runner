@@ -416,6 +416,7 @@ fn completion_gate_enforces_diff_signoff_only_for_standard_non_leaf_tickets() ->
             current_head_sha: Some(&head),
             current_code_tree_oid: Some(&code_tree),
             current_spec_file_hashes: &empty_hashes,
+            spec_exceptions: &[],
             unreviewed_commits: 0,
             changed_file_count: 1,
             cli_override_reason: None,

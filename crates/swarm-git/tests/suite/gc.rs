@@ -2,8 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use swarm_core::ids::RepoId;
-use swarm_git::{RunWorkspaces, prune_workspaces, repo_id_from_path, scan_workspaces};
+use swarm_core::ids::{CommitSha, RepoId};
+use swarm_git::{
+    RunWorkspaces, keep_rejected, prune_workspaces, repo_id_from_path, scan_workspaces,
+};
 
 use crate::common::{Fixture, Res, TestResult, head, rid, sh_git, tid};
 
@@ -97,5 +99,50 @@ async fn unapplied_finished_run_branch_survives_unless_merged_or_cancelled() -> 
     let report = prune_workspaces(&fx.layout(), &none, &cancelled, &repos, None, false).await?;
     assert_eq!(report.deleted_branches, ["swarm/done"]);
     assert!(sh_git(&fx.repo, &["show-ref", "--verify", "refs/heads/swarm/done"]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kept_rejected_commit_survives_the_worktree_the_run_and_git_gc() -> TestResult {
+    let fx = Fixture::new()?;
+    let repo_id = repo_id_from_path(&fx.repo)?;
+    let base = head(&fx.repo)?;
+    let run = run_for(&fx, &repo_id, "old").await?;
+    let wt = run
+        .create_ticket_worktree(&tid("fix")?, &base, false)
+        .await?;
+    crate::common::write(&wt, "src/repair.rs", "repair\n")?;
+    let sha = run
+        .commit_worktree(&wt, "B", "b@example.com", "repair")
+        .await?;
+    let kept = keep_rejected(&fx.repo, &rid("old")?, "council-1", &sha).await?;
+    let again = keep_rejected(&fx.repo, &rid("old")?, "council-1", &sha).await?;
+    assert_eq!(kept, again);
+    assert_eq!(kept, format!("refs/swarm/rejected/old/council-1/{sha}"));
+
+    run.remove_ticket_worktree(&tid("fix")?).await?;
+    let cancelled: BTreeSet<_> = [rid("old")?].into();
+    let repos = vec![fx.repo.clone()];
+    prune_workspaces(
+        &fx.layout(),
+        &BTreeSet::new(),
+        &cancelled,
+        &repos,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!run.run_dir().exists());
+    sh_git(&fx.repo, &["reflog", "expire", "--expire=now", "--all"])?;
+    sh_git(&fx.repo, &["gc", "-q", "--prune=now"])?;
+    let body = sh_git(&fx.repo, &["show", &format!("{kept}:src/repair.rs")])?;
+    assert_eq!(body.trim(), "repair");
+
+    let missing = CommitSha::parse(&"f".repeat(40))?;
+    assert!(
+        keep_rejected(&fx.repo, &rid("old")?, "council-1", &missing)
+            .await
+            .is_err()
+    );
     Ok(())
 }

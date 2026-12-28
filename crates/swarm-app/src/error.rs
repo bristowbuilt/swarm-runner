@@ -70,7 +70,7 @@ const INTERNAL: Class = (StatusCode::INTERNAL_SERVER_ERROR, "internal");
 fn store_class(err: &StoreError) -> Class {
     match err {
         StoreError::NotFound { .. } => MISSING,
-        StoreError::ConstraintViolation(_) => CONFLICT,
+        StoreError::ConstraintViolation(_) | StoreError::ResourceBusy => CONFLICT,
         _ => INTERNAL,
     }
 }
@@ -94,8 +94,9 @@ fn core_class(err: &CoreError) -> Class {
 
 fn engine_class(err: &EngineError) -> Class {
     match err {
+        EngineError::AdmissionDeferred => (StatusCode::TOO_MANY_REQUESTS, "admission_deferred"),
         EngineError::NotFound(_) => MISSING,
-        EngineError::Conflict(_) => CONFLICT,
+        EngineError::ResourceWait(_) | EngineError::Conflict(_) => CONFLICT,
         EngineError::InvalidInput(_)
         | EngineError::Json(_)
         | EngineError::Check(swarm_checks::CheckError::InvalidInput(_)) => BAD,

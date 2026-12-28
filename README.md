@@ -112,9 +112,24 @@ verification. It is alpha: the command line and Hub API may still change.
   trigger up to 3 council fix rounds per run (attempts that fail to land count). The owner can
   lower that in `~/.swarm-runner/config.toml` via `budget.max_council_fix_rounds`, never raise it.
   Each fixer sees what earlier rounds fixed, and must simplify or replace a file that failed
-  again. After the third round a run with only P1 findings left completes and lists them as known
-  issues (in the Hub and the PR body). A confirmed P0 still goes to you as a decision card, as
-  does anything left over under a lower limit.
+  again. Related findings are repaired together and each group on its own, so a repair that hits
+  a protected path does not hold back the others; what is left goes to the next review. A repair
+  that fails twice for the same reason stops early with a decision card, and one that only a
+  machine fault stopped lands later as it is, without using up a round. After the third round a
+  run with only P1 findings left completes, but cannot be delivered (below). A confirmed P0
+  still goes to you as a decision card, as does anything left over under a lower limit.
+- **Rejected repairs are kept.** The commit of every council repair that does not land stays in
+  your repository as `refs/swarm/rejected/<run>/<round>/<commit>`, and its reason is on the
+  decision card and in the run's `repair_attempts`. `git show <ref>` shows it;
+  `git switch -c <branch> <ref>` continues from it. Nothing deletes these refs:
+  `git update-ref -d <ref>` removes one.
+- **Approved locked-test changes.** Approving a `locked_spec_tests` override accepts exactly the
+  file contents (or removals) its card lists, for the rest of that run. Council repairs and final
+  checks then accept that state and reject any other change.
+- **Finished is not deliverable.** A completed run with a confirmed P0/P1 finding still open is
+  blocked (`delivery.state` in `status` and `wait`, a notice in the Hub): `apply`, `pr-land` and
+  automatic PRs all refuse it, also when you waived the review. Only an auditor overturning the finding, or a clean
+  review of changed code by judges who were shown it, clears it.
 - **Decision cards.** When a run needs you (a `plan_review` escalation, spec dispute, budget
   cap, gate override, or findings that survived the council), it pauses with a decision card.
   Approve or reject it in the Hub or with `swarm-runner decisions`.
@@ -205,9 +220,9 @@ The UI also asks for the token if the cookie is missing.
 | --- | --- |
 | `run --repo <path\|id> --goal <text>` | Launches a run. Options: `--title`, `--rigour tweak\|fast\|standard\|formal`, `--max-cost-usd`, `--models-json <JSON>` (`default`, `roles`, `lenses`), `--benchmark`, `--visual`, `--verify-sandbox enforced\|off`, `--allow-override-reason <reason>`, `--wait`. A new repo path is registered on first use. |
 | `status [--run <id>] [--repo <id>]` | Lists runs, or shows one run's snapshot. |
-| `wait <run>` | Waits for an existing run to settle (paused or finished) and prints `{ run_id, state, max_cost_usd }`. |
+| `wait <run>` | Waits for an existing run to settle (paused or finished) and prints `{ run_id, state, delivery, max_cost_usd }`. |
 | `pause <run>` / `resume <run>` / `cancel <run>` | Controls a run. |
-| `apply <run>` | Applies a completed run onto its base branch. |
+| `apply <run>` | Applies a completed run onto its base branch, unless confirmed P0/P1 findings are open. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
 | `decisions list\|approve\|reject` | Resolves decision cards. `plan_review` cards offer `Approve & Proceed`, `Revise Plan` (forwarding `--note` to `@coordinator`), or `Cancel Run` (via `reject`). Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--driver <d>] [--target-role R\|--target-lens L\|--target-member M] [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round` (up to the owner cap of 10), `Re-run Judges`, or `Waive Blind Council`. Baseline cards (`baseline_red` / `baseline_fault`) accept re-running or cancel, and `baseline_red` also accepts `Proceed with Known Failures` (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
@@ -387,7 +402,7 @@ executed in the worktree are audited by the Blind Council.
 | Path | Contents |
 | --- | --- |
 | `crates/swarm-core` | Pure domain model: rigour, roles, tickets, specs, gates, `WorkflowScheduler`, blind council state machine, config merge. |
-| `crates/swarm-store` | SQLite WAL persistence: `hub.db` (repos, runs, decision cards, PR babysitters) and `runs/<id>/run.db` (the run's truth). Pre-release run databases are not upgraded across schema versions; delete an older run's directory if `RunStore::open` reports a schema mismatch. |
+| `crates/swarm-store` | SQLite WAL persistence: `hub.db` (repos, runs, decision cards, PR babysitters) and `runs/<id>/run.db` (the run's truth). Supported run upgrades start at schema v15. Preserve earlier run directories and inspect an isolated database backup with a compatible build. |
 | `crates/swarm-sandbox` | Seatbelt and Bubblewrap sandboxing and process management. |
 | `crates/swarm-git` | Run-root and ticket worktrees, the speculative merge train, blind exports, tree-OID hashing and landing. |
 | `crates/swarm-drivers` | Sandboxed agent drivers (Claude CLI, Codex CLI, Pi RPC, ACP), warm worker pools, session cost deduplication and turn limits. |

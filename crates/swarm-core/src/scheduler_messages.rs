@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::baseline::FailureSignature;
 use crate::controls::{Actor, ModelReassignment};
-use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput, ReviewCoverage};
+use crate::council::{
+    AuditVerdict, CouncilPlan, JudgeFindingInput, RejectedRepair, ReviewCoverage,
+};
 use crate::gates::{DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, SpecId, TicketId, TreeOid};
 use crate::ports::{CheckStatus, RunRootState, TurnStatus};
@@ -120,6 +122,16 @@ pub enum SchedulerEvent {
         #[serde(default)]
         check: Option<ProofRecord>,
     },
+    /// Hub-only verification of an existing locked Python proof. The original
+    /// pre-build proof stays in place, including its event count and order.
+    UnittestRecounted {
+        head: CommitSha,
+        spec_id: SpecId,
+        commit_sha: CommitSha,
+        code_tree_oid: TreeOid,
+        failure_events: u32,
+        evidence: RedTestEvidence,
+    },
     SpecVerdictSubmitted {
         ticket_id: TicketId,
         spec_id: SpecId,
@@ -212,6 +224,16 @@ pub enum SchedulerEvent {
         run_root: RunRootState,
         #[serde(default)]
         check: Option<ProofRecord>,
+        /// Findings the landed fix addressed (empty: all of them). The rest carry forward to
+        /// the next round.
+        #[serde(default)]
+        repaired: Vec<u64>,
+    },
+    /// A council repair was rejected and its commit saved; sent before its worktree goes.
+    /// The round stays `Fixing` until `CouncilFixMerged` or `CouncilFixBounced`.
+    CouncilRepairRejected {
+        round_id: String,
+        rejected: RejectedRepair,
     },
     /// The council fix did not land (`head` is its commit, when it made one); `check` is
     /// the speculative fast check it failed, if it got that far.

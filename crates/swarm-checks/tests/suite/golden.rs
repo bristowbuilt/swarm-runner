@@ -49,6 +49,7 @@ fn enforced(worktree: &Path) -> SandboxPolicy {
 
 async fn ctx(repo: &Path, wt: &Path, base: &CommitSha, commit: &CommitSha) -> Res<CheckContext> {
     Ok(CheckContext {
+        formal_proof: None,
         repo_path: repo.to_path_buf(),
         worktree_path: wt.to_path_buf(),
         base_sha: base.clone(),
@@ -207,5 +208,47 @@ async fn red_test_fix_merge_and_run_root_checks_under_an_enforced_sandbox() -> T
     assert_eq!(tests.status, CheckStatus::Passed, "{}", tests.summary);
     ws.remove_run_workspaces().await?;
     drop(tmp);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn formal_builtin_isolates_configs_for_one_model() -> TestResult {
+    use crate::common::{Repo, path_with_bin, script};
+    use swarm_core::rigour_contract::FormalProofSpec;
+
+    let repo = Repo::new()?;
+    repo.write(".swarm/formal/Model.tla", "---- MODULE Model ----\n====")?;
+    repo.write(".swarm/formal/Model.cfg", "INIT Init")?;
+    repo.write(".swarm/formal/alt.cfg", "INIT Other")?;
+    let base = repo.commit("two configurations")?;
+    script(
+        repo.scratch(),
+        "tlc",
+        r#"case "$*" in
+        *alt.cfg*) exit 1 ;;
+        *Model.cfg*) exit 0 ;;
+        *) exit 127 ;;
+    esac"#,
+    )?;
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.env = path_with_bin(repo.scratch());
+    let registry = ProjectCheckRegistry::with_builtins();
+    let formal = registry.get("formal").ok_or("missing formal plugin")?;
+    let limiter = BuildJobLimiter::new(1)?;
+    let cache = CheckCache::new();
+    for (config, expected) in [("Model", CheckStatus::Passed), ("alt", CheckStatus::Failed)] {
+        let target = ctx
+            .clone()
+            .with_formal_proof(Some(FormalProofSpec::TlaPair {
+                tla_path: ".swarm/formal/Model.tla".to_owned(),
+                cfg_path: format!(".swarm/formal/{config}.cfg"),
+            }));
+        formal.preflight(&target).await?;
+        let out = registry
+            .run_check("formal", &target, &limiter, &cache)
+            .await?;
+        assert_eq!(out.status, expected, "{}", out.summary);
+    }
     Ok(())
 }

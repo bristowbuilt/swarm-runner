@@ -41,6 +41,7 @@ export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: ()
   const spent = snapshot.usage.cost_usd ?? run.total_cost_usd;
   const cap = snapshot.budget.max_cost_usd ?? run.max_cost_usd;
   const pct = spent != null && cap ? Math.min(100, (spent / cap) * 100) : null;
+  const blocked = data.delivery?.state === "blocked";
   const doAct = (fn: () => Promise<unknown>) => act(fn).then(reload);
 
   return (
@@ -85,6 +86,22 @@ export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: ()
         </div>
       )}
 
+      {blocked && (
+        <div className="banner amber">
+          <strong>Delivery blocked.</strong>{" "}
+          {data.delivery?.evidence_gap
+            ? `Required evidence is incomplete (${data.delivery.evidence_gap}).`
+            : "Resolve the confirmed findings before applying the result or opening a pull request."}
+          {!!data.delivery?.blockers.length && <ul>
+            {data.delivery?.blockers.map((b) => (
+              <li key={`${b.origin_run_id}:${b.round_id}:${b.finding_id}`}>
+                {b.severity} <span className="mono">{b.file_path}</span>: {b.summary}
+              </li>
+            ))}
+          </ul>}
+        </div>
+      )}
+
       <div className="row actions">
         <button disabled={busy || !ACTIVE.includes(state)} onClick={() => doAct(() => api.runAction(runId, "pause"))}>
           Pause
@@ -101,14 +118,14 @@ export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: ()
         </button>
         <button
           className="primary"
-          disabled={busy || state !== "completed" || !!run.applied_at_utc}
+          disabled={busy || state !== "completed" || blocked || !!run.applied_at_utc}
           title={`Merge the run branch into ${run.base_branch} locally`}
           onClick={() => doAct(async () => setApplied(await api.apply(runId)))}
         >
           Apply locally
         </button>
         <button
-          disabled={busy || state !== "completed" || !repo.github_enabled}
+          disabled={busy || state !== "completed" || blocked || !repo.github_enabled}
           title={repo.github_enabled ? "Push the run branch and open a pull request" : "Turn on GitHub PRs for this repo first"}
           onClick={() => doAct(async () => setPr(await api.prLand(runId)))}
         >

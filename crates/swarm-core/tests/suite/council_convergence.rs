@@ -25,13 +25,15 @@ fn reviewed(fix_round: u32, severities: &[FindingSeverity]) -> R<RunSnapshot> {
     Ok(snap)
 }
 
+/// A fix that fails for a new reason each time, so only the round limit stops it.
 fn bounce(snap: &mut RunSnapshot) -> R<Vec<SchedulerAction>> {
+    let detail = format!("conflicts in part {}", snap.repair_attempts.len());
     let round_id = snap.council.as_ref().ok_or("no council")?.id.clone();
     Ok(adv(
         snap,
         SchedulerEvent::CouncilFixBounced {
             round_id,
-            detail: "the fix changed nothing".to_owned(),
+            detail,
             head: None,
             check: None,
         },
@@ -139,6 +141,7 @@ fn bounced_attempts_count_toward_the_run_total() -> R {
         round_id: "council-1".to_owned(),
         run_root: run_root('5', 0, 2, &locked_hashes(&snap))?,
         check: None,
+        repaired: Vec::new(),
     };
     adv(&mut snap, landed)?;
     assert_eq!(snap.completed_council_fix_rounds, 3);

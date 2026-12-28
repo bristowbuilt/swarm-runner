@@ -322,6 +322,36 @@ export interface RunSnapshot {
   unreported_cost_turns?: number;
   spec_brief?: RunSpecBrief | null;
   prev_council_head?: string | null;
+  repair_attempts?: RepairAttempt[];
+}
+
+/** A council repair that did not land; `recovery_ref` is the local git ref keeping its commit. */
+export interface RepairAttempt {
+  predecessor?: string;
+  round_id: string;
+  attempt: number;
+  fix_round: number;
+  finding_ids: number[];
+  file_paths: string[];
+  failure: "infrastructure" | "validation" | "repeated_deterministic" | "defect";
+  reason: string;
+  head: string | null;
+  recovery_ref: string | null;
+}
+
+/** Finishing the work and being allowed to deliver it are separate facts. */
+export interface DeliveryStatus {
+  execution: RunState;
+  state: "pending" | "ready" | "blocked" | "cancelled";
+  evidence_gap?: string;
+  blockers: {
+    origin_run_id: string;
+    round_id: string;
+    finding_id: number;
+    severity: "P0" | "P1" | "P2";
+    file_path: string;
+    summary: string;
+  }[];
 }
 
 export interface MemberRecord {
@@ -378,6 +408,7 @@ export interface RunSnapshotResponse {
   council_rounds: CouncilRound[];
   controls?: RunControlsView;
   budget_notice?: string | null;
+  delivery?: DeliveryStatus;
 }
 
 export type StepRecord =

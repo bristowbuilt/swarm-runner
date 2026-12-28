@@ -13,6 +13,7 @@ pub(super) fn safe(event: &Event) -> bool {
                 | "recovery_applied"
                 | "decision_refused"
                 | "transient_retry"
+                | "reviewer_rotation_reserved"
         );
     }
     event.actor.as_str() == "engine"

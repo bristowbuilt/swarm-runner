@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod approved_design;
+mod approved_result;
 mod check_ctx;
 mod context;
 mod controls;
@@ -17,6 +19,7 @@ mod council;
 mod council_audit_brief;
 mod council_brief;
 mod council_fix;
+mod council_repairs;
 mod env_driver;
 mod error;
 pub mod execution;
@@ -51,11 +54,13 @@ mod review_batches;
 mod review_contract;
 mod review_generated;
 mod review_input;
+pub mod rigour_floor;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
 mod scenario_check;
 mod spec_grounding;
+mod spec_locks;
 mod supervisor;
 mod sync;
 mod time;

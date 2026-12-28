@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use swarm_checks::{CheckContext, verify_spec_integrity};
+use swarm_checks::{CheckContext, integrity_failure};
 
 use swarm_core::gates::{
     ProofKind, gate_for, has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
@@ -15,15 +15,20 @@ use swarm_core::gates::{
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::scheduler::{FinalCheckOutcome, RunSnapshot, SchedulerEvent};
-use swarm_core::spec::{SpecRecord, SpecState};
+use swarm_core::spec::SpecRecord;
 use swarm_git::tree::hash_spec_files;
 
 use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;
-use crate::merge::locked_spec_paths;
+use crate::spec_locks::{SpecLock, lock_violations, locked_hashes_at, spec_locks};
 use crate::time::now_utc;
 
+mod subtests;
+
 fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
+    if snap.delivery_scope.is_some() {
+        return snap.exact_final_proof(kind).is_some();
+    }
     let passed = if *kind == ProofKind::FullCheck && snap.baseline.is_proceeded() {
         latest_proof_satisfied(&snap.proofs, |p| {
             p.kind == *kind && p.code_tree_oid == *tree
@@ -82,7 +87,19 @@ pub(crate) async fn run_baseline(
         if uncached {
             ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
         }
-        Ok(Some(ctx.checks.run_full_check(&check).await?))
+        let snap = ctx.snap();
+        let before = if let Some(tests) = snap.characterization() {
+            Some(characterize(ctx, &check, tests).await?)
+        } else {
+            None
+        };
+        let mut full = ctx.checks.run_full_check(&check).await?;
+        if let Some(suite) = before {
+            full = combine_outcomes(&check, ProofKind::FullCheck, &[full, suite.clone()], None);
+            full.summary.push_str(swarm_core::delivery::EQUIVALENCE);
+            full.summary.push_str(&suite.summary);
+        }
+        Ok(Some(full))
     })
     .await?;
     let Some(outcome) = outcome else {
@@ -119,6 +136,11 @@ pub(crate) async fn run(
         if let Some(kind) = force_kind {
             ctx.checks.cache().invalidate(tree, kind);
         }
+        let recounted = subtests::recheck(ctx, &ctx.snap(), head).await?;
+        if recounted {
+            ctx.checks.cache().invalidate(tree, &ProofKind::SpecTests);
+            ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
+        }
         // `check.changed_files` is the run's whole diff (`base..head`).
         let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
         let added: Vec<String> = triggered
@@ -132,29 +154,36 @@ pub(crate) async fn run(
             });
         }
         let snap = ctx.snap();
-        let forced = |kind: &ProofKind| force_kind == Some(kind);
+        let forced = |kind: &ProofKind| {
+            force_kind == Some(kind)
+                || (recounted && matches!(kind, ProofKind::FullCheck | ProofKind::SpecTests))
+        };
         let mut results = Vec::new();
-        if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
-            results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
-        }
-        if snap.rigour.requires_spec()
+        if let Some(tests) = snap.characterization()
             && (forced(&ProofKind::SpecTests)
                 || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
         {
-            let specs: Vec<SpecRecord> = snap
-                .specs
-                .iter()
-                .filter(|s| s.state == SpecState::Locked)
-                .cloned()
-                .collect();
-            let paths = locked_spec_paths(&snap);
-            let hashes: BTreeMap<String, String> =
-                hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
-                    .await?
+            results.push(into_result(characterize(ctx, &check, tests).await?)?);
+        }
+        if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
+            results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
+        }
+        if snap.requires_independent_spec()
+            && (forced(&ProofKind::SpecTests)
+                || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
+        {
+            let hashes = locked_hashes_at(ctx.repo_path(), &snap, head).await?;
+            let locks = spec_locks(ctx.repo_path(), &snap, head).await;
+            let broken = lock_violations(&locks, &hashes);
+            let outcome = if broken.is_empty() {
+                let specs: Vec<SpecRecord> = locks
                     .into_iter()
-                    .map(|(path, oid)| (path, String::from(oid)))
+                    .filter_map(SpecLock::into_approved)
                     .collect();
-            let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
+                spec_tests(ctx, &check, &worktree, &specs, &hashes).await?
+            } else {
+                integrity_failure(head, tree, &broken.join("; "))
+            };
             results.push(into_result(outcome)?);
         }
         for id in required_project_checks.iter().chain(&added) {
@@ -178,9 +207,58 @@ pub(crate) async fn run(
     Ok(())
 }
 
+// Run the owner's pre-existing characterization suite on the untouched
+// base and again on the final revision. Even same-tree commits require a
+// fresh observation. Commands are selected by the normal check environment.
+async fn characterize(
+    ctx: &RunCtx,
+    check: &CheckContext,
+    tests: &BTreeMap<String, String>,
+) -> Result<CheckOutcome, EngineError> {
+    let paths = tests.keys().cloned().collect::<Vec<_>>();
+    let hashes = hash_spec_files(ctx.repo_path(), check.commit_sha.as_str(), &paths).await?;
+    for (file, oid) in tests {
+        if hashes.get(file).map(CommitSha::as_str) != Some(oid.as_str())
+            || !tokio::fs::symlink_metadata(check.worktree_path.join(file))
+                .await
+                .is_ok_and(|s| s.is_file())
+        {
+            return Err(EngineError::Conflict(
+                "approved characterization test is missing or changed".into(),
+            ));
+        }
+    }
+    let commands = ctx.spec_test_commands(&check.worktree_path, &paths)?;
+    if commands.is_empty() {
+        return Err(EngineError::Preflight(
+            "missing independent test command".into(),
+        ));
+    }
+    let mut outcomes = Vec::new();
+    for command in commands {
+        ctx.checks
+            .cache()
+            .invalidate(&check.code_tree_oid, &ProofKind::SpecTests);
+        let mut run = ctx
+            .checks
+            .run_spec_tests(check, &[], &BTreeMap::new(), &command, 1)
+            .await?;
+        if run.status == CheckStatus::Passed && !run.summary.ends_with(", 0 failed") {
+            run.status = CheckStatus::Failed;
+        }
+        outcomes.push(run);
+    }
+    Ok(combine_outcomes(
+        check,
+        ProofKind::SpecTests,
+        &outcomes,
+        None,
+    ))
+}
+
 /// Locked spec tests, one run per test command the specs' files need (cargo for `.rs`,
-/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. Integrity is checked
-/// across every locked spec before anything runs.
+/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. The caller has checked
+/// the integrity of every locked spec.
 async fn spec_tests(
     ctx: &RunCtx,
     check: &CheckContext,
@@ -206,8 +284,7 @@ async fn spec_tests(
             }
         }
     }
-    if groups.is_empty() || verify_spec_integrity(specs, hashes).is_err() {
-        // No specs (min 0), or a violation `run_spec_tests` reports before running anything.
+    if groups.is_empty() {
         let cmd = ctx.spec_test_command()?;
         return Ok(ctx
             .checks
@@ -316,6 +393,7 @@ mod tests {
         let sha = CommitSha::parse(&"a".repeat(40))?;
         let tree = TreeOid::parse(&"b".repeat(40))?;
         let ctx = CheckContext {
+            formal_proof: None,
             repo_path: PathBuf::from("."),
             worktree_path: PathBuf::from("."),
             base_sha: sha.clone(),

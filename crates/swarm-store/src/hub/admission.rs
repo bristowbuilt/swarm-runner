@@ -2,7 +2,7 @@ use super::{HubRunEntry, HubStore, StoreError};
 use crate::codec::{Cols, query_opt};
 use crate::execution::{Binding, ExecutionState, ExecutionWriter};
 use serde_json::json;
-use swarm_core::{ids::RunId, scheduler::RunState};
+use swarm_core::scheduler::RunState;
 
 fn conflict() -> StoreError {
     StoreError::ConstraintViolation("invalid or superseded predecessor".into())
@@ -23,11 +23,10 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
             Ok(())
         };
     };
-    if !candidate.policy.is_object() {
-        return Err(conflict());
-    }
+    let successor = candidate.rigour_binding_or_legacy()?;
     let sql = "WITH claims AS (
-         SELECT e.run_id, r.repo_id, r.state, r.rowid AS run_order,
+         SELECT e.run_id, e.claim_key, e.binding_json, e.policy_json,
+                r.repo_id, r.state, r.rigour, r.rowid AS run_order,
                 json_extract(e.binding_json,'$.repo_id') AS bound_repo,
                 json_extract(e.policy_json,'$.predecessor_run_id') AS predecessor
          FROM execution_claims e LEFT JOIN runs r ON r.id=e.run_id
@@ -52,7 +51,6 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
         [workspace, issue, candidate.run_id.as_str()],
         |row| {
             let cols = Cols::new(row, "runs");
-            let id: RunId = cols.id("run_id")?;
             let repo = c["repo_id"].as_str().ok_or_else(conflict)?;
             if cols.bool("active")?
                 || cols.bool("superseded")?
@@ -62,7 +60,21 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
             {
                 return Err(conflict());
             }
-            Ok(id)
+            let predecessor = Binding {
+                claim_key: cols.text("claim_key")?,
+                run_id: cols.id("run_id")?,
+                identity: cols.json("binding_json")?,
+                policy: cols.json("policy_json")?,
+            };
+            let previous = predecessor.rigour_binding_or_legacy()?;
+            let hub_rigour = cols.en("rigour")?;
+            // The run snapshot lives outside hub.db. Only the Hub value is
+            // available here. Snapshot verification belongs to engine replacement.
+            successor
+                .check_successor(&previous, hub_rigour, hub_rigour)
+                .map_err(|_err| conflict())?;
+            candidate.check_design_successor(&predecessor)?;
+            Ok(predecessor.run_id)
         },
     )?;
     match (previous, requested) {

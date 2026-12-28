@@ -17,11 +17,12 @@ use swarm_core::ids::{MemberName, RepoId, RunId};
 use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_drivers::DriverExecutor;
 use swarm_git::{
-    ApplyOutcome, GcReport, apply_run_branch, prune_workspaces, repo_id_from_path, scan_workspaces,
+    ApplyOutcome, GcReport, apply_pinned_run, prune_workspaces, repo_id_from_path, scan_workspaces,
 };
 use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, PrBabysitterState};
 use tokio::sync::{Mutex, broadcast};
 
+use crate::approved_result::Target;
 use crate::context::{Msg, RunCtx, Shared, lock};
 use crate::error::EngineError;
 use crate::gitx;
@@ -281,7 +282,7 @@ impl EngineManager {
     }
 
     /// Lands a completed run's branch on the branch it was launched from, then stamps
-    /// `applied_at`.
+    /// `applied_at`. Refused while confirmed P0/P1 findings are unresolved.
     pub async fn apply_run(&self, run_id: &RunId) -> Result<ApplyOutcome, EngineError> {
         let entry = self.run_entry(run_id).await?;
         if entry.state != RunState::Completed {
@@ -295,12 +296,34 @@ impl EngineManager {
                 "run '{run_id}' is already applied"
             )));
         }
+        if let Some(refusal) = self.snapshot(run_id).await?.delivery_refusal() {
+            return Err(EngineError::Conflict(refusal));
+        }
         let repo = self.repo(&entry.repo_id).await?;
-        let outcome = apply_run_branch(
+        let tested = match self.reviewed_target(run_id).await? {
+            None => None,
+            Some(Target::AtBase(head)) => Some(head),
+            Some(Target::Moved) => {
+                return Err(EngineError::Conflict(
+                    "base moved since verification".into(),
+                ));
+            }
+            Some(Target::Contains(tip)) => {
+                // An interrupted fast-forward or external merge needs only
+                // its durable receipt. Never perform a second checkout operation.
+                self.shared.hub.mark_run_applied(run_id, &now_utc()).await?;
+                return Ok(ApplyOutcome::FastForwarded {
+                    target_branch: entry.base_branch,
+                    head_sha: tip,
+                });
+            }
+        };
+        let outcome = apply_pinned_run(
             Path::new(&repo.path),
             &entry.run_branch,
             Some(&entry.base_branch),
-            None,
+            tested.as_ref().map(|_| &entry.base_sha),
+            tested.as_ref(),
         )
         .await?;
         self.shared.hub.mark_run_applied(run_id, &now_utc()).await?;

@@ -379,7 +379,7 @@ fn notification(
         NotificationKind::Paused => (format!("{repo_name} is paused"), "Resume it when ready."),
         NotificationKind::Completed => (
             format!("{repo_name}: run completed"),
-            "Review it, then apply it or open a PR.",
+            "Open it to see the result and whether it can be applied.",
         ),
     };
     DesktopNotification {
