@@ -483,7 +483,11 @@ impl HubHttpClient {
         };
         Ok(req
             .headers(headers.clone())
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(if name == "project" {
+                LONG_TIMEOUT
+            } else {
+                REQUEST_TIMEOUT
+            })
             .send()
             .await?
             .error_for_status()?

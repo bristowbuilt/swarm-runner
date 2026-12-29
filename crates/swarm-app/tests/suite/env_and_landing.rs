@@ -263,7 +263,7 @@ async fn pr_babysit_remediation_turn_receives_declared_env() -> Res<()> {
 
 /// Wraps [`MockGithubClient`] so created PRs carry the real branch tip SHA (required by
 /// `PrBabysitterService::start_watching`) and can optionally fail `get_pr`.
-struct HeadShaGithub {
+pub(crate) struct HeadShaGithub {
     inner: Arc<MockGithubClient>,
     fail_get_pr: AtomicBool,
 }
@@ -336,7 +336,7 @@ impl GithubClient for HeadShaGithub {
     }
 }
 
-async fn open_with_toggles(
+pub(crate) async fn open_with_toggles(
     tmp: &Path,
     auto_land_pr: bool,
     auto_babysit_pr: bool,

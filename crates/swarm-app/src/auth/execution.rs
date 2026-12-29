@@ -25,7 +25,7 @@ fn denied() -> AppError {
     AppError::Unauthorized("execution access denied".into())
 }
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     (32..=256).contains(&value.len())
         && value
             .bytes()
@@ -36,10 +36,15 @@ impl crate::HubMcpTarget {
     /// Select once at stdio startup. Only absence of both variables allows
     /// legacy tools. Send these headers alone, without bearer reload or actor.
     pub fn execution_session() -> Result<Option<HeaderMap>, AppError> {
-        select(
-            std::env::var_os("SWARM_EXECUTION_TOKEN"),
-            std::env::var_os("SWARM_PRIVATE_TOKEN"),
-        )
+        let dispatch = std::env::var_os("SWARM_EXECUTION_TOKEN");
+        let private = std::env::var_os("SWARM_PRIVATE_TOKEN");
+        if let Some(project) = std::env::var_os("SWARM_PROJECT_TOKEN") {
+            if dispatch.is_some() || private.is_some() {
+                return Err(denied());
+            }
+            return headers("SwarmProject", &project);
+        }
+        select(dispatch, private)
     }
 }
 
@@ -53,6 +58,10 @@ fn select(
         (None, Some(t)) => ("SwarmPrivate", t),
         _ => return Err(denied()),
     };
+    headers(scheme, &token)
+}
+
+fn headers(scheme: &str, token: &std::ffi::OsStr) -> Result<Option<HeaderMap>, AppError> {
     let token = token
         .to_str()
         .filter(|t| valid_token(t))

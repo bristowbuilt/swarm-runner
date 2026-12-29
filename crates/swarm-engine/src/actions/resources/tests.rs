@@ -217,6 +217,7 @@ async fn capacity_disk_mount_budget_and_lock() -> TestResult {
     write(home, &config)?;
     assert!(file.try_lock_exclusive()?);
     assert!(renew().await.is_err());
+    fs4::fs_std::FileExt::unlock(&file)?;
     drop(file);
     renew().await?;
     let run: swarm_store::HubRunEntry = serde_json::from_value(json!({

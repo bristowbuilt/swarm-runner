@@ -17,6 +17,7 @@ mod http_auth;
 mod hub_mcp;
 mod model_override_restart;
 mod model_overrides;
+mod project_agents;
 mod review_and_fault_drills;
 mod rigour_floor;
 mod service_desktop;

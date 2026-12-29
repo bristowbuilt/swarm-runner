@@ -158,7 +158,21 @@ impl EngineManager {
         resolution: DecisionResolution,
         actor: Actor,
     ) -> Result<(), EngineError> {
-        let actor = actor.external();
+        let actor = if actor == Actor::ProjectAgent {
+            actor
+        } else {
+            actor.external()
+        };
+        if !actor.is_owner()
+            && resolution
+                .reassign
+                .as_ref()
+                .is_some_and(|r| r.override_family_rule)
+        {
+            return Err(EngineError::Conflict(
+                "cross-family override is owner-only".into(),
+            ));
+        }
         let status = if resolution.approved {
             DecisionStatus::Approved
         } else {

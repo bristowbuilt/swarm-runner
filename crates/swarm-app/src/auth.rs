@@ -21,6 +21,7 @@ use crate::error::AppError;
 use crate::service_facade::AppService;
 
 mod execution;
+pub(crate) use execution::valid_token;
 
 const TOKEN_FILE: &str = "hub.token";
 /// Fixed temp name so the sandbox read-deny list (`HUB_SECRETS`) can name it.
@@ -121,7 +122,7 @@ fn query_token(query: Option<&str>) -> Option<&str> {
         .find_map(|pair| pair.strip_prefix("token="))
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     let body = ErrorBody {
         error: "unauthorized".to_owned(),
         code: "unauthorized".to_owned(),
@@ -140,6 +141,9 @@ pub(crate) async fn require_token(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    if path == "/api/execution/project" {
+        return crate::hub_mcp::project::serve(s, req).await;
+    }
     if let Some(tool) = path.strip_prefix("/api/execution/") {
         return execution::guard(&s, tool.to_owned(), req, next).await;
     }
@@ -182,7 +186,7 @@ pub(crate) struct AuthRequest {
 }
 
 /// Marks an `/auth` response uncacheable: it carries the session cookie.
-fn no_store(mut resp: Response) -> Response {
+pub(crate) fn no_store(mut resp: Response) -> Response {
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

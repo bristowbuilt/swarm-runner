@@ -133,7 +133,7 @@ const USER_SECRETS: [&str; 10] = [
 /// member token), the Hub bearer token (and its temp file), its lock, stored secrets,
 /// `config.toml` (hub configuration and credentials), and `hub.log` (older Hubs printed the
 /// token's auth URL there).
-const HUB_SECRETS: [&str; 11] = [
+const HUB_SECRETS: [&str; 12] = [
     "runs",
     "mcp",
     "hub.db",
@@ -144,6 +144,7 @@ const HUB_SECRETS: [&str; 11] = [
     "hub.lock",
     "hub.log",
     "secrets.json",
+    "project-agents",
     "config.toml",
 ];
 

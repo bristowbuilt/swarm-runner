@@ -23,6 +23,7 @@ use crate::hub_mcp_schema::TOOLS;
 use crate::hub_target::HubMcpTarget;
 
 pub use crate::hub_mcp_schema::tool_list;
+pub(crate) mod project;
 
 /// MCP revision answered when the client does not name one.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -99,8 +100,13 @@ async fn handle_session(
         })),
         "ping" => Ok(json!({})),
         "tools/list" | "tools/call" if session.is_some() => {
-            crate::execution::message(target, session?, msg["method"] == "tools/list", &params)
-                .await
+            let headers = session?;
+            let list = msg["method"] == "tools/list";
+            if project::selected(headers) {
+                project::message(target, headers, list, &params).await
+            } else {
+                crate::execution::message(target, headers, list, &params).await
+            }
         }
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => Ok(call_tool(target, &params).await),
@@ -126,7 +132,7 @@ async fn call_tool(target: &HubMcpTarget, params: &Value) -> Value {
         .get("arguments")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let (text, is_error) = match dispatch(target, name, &Args(args)).await {
+    let (text, is_error) = match dispatch(target, name, &Args(args), Actor::Agent).await {
         Ok(value) => (
             serde_json::to_string_pretty(&value).unwrap_or_default(),
             false,
@@ -141,7 +147,12 @@ fn out(value: impl Serialize) -> Result<Value, AppError> {
 }
 
 #[expect(clippy::too_many_lines, reason = "flat dispatch over MCP tool table")]
-async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, AppError> {
+async fn dispatch(
+    t: &HubMcpTarget,
+    name: &str,
+    a: &Args<'_>,
+    actor: Actor,
+) -> Result<Value, AppError> {
     let (_, _, params) = TOOLS
         .iter()
         .find(|(tool, _, _)| *tool == name)
@@ -173,7 +184,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 path: a.str("path")?,
                 name: a.opt_str("name")?,
             };
-            out(t.register_repo(req, Actor::Agent).await?)
+            out(t.register_repo(req, actor).await?)
         }
         "list_runs" => {
             let runs = t.list_runs(repo_opt()?.as_ref()).await?;
@@ -183,7 +194,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 out(runs)
             }
         }
-        "launch_run" => out(t.launch_run(launch_request(a)?, Actor::Agent).await?),
+        "launch_run" => out(t.launch_run(launch_request(a)?, actor).await?),
         "run_snapshot" => {
             let snap = t.run_snapshot(&run()?).await?;
             if a.opt_bool("compact")?.unwrap_or(false) {
@@ -195,25 +206,23 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
         "inspect_steps" => out(t
             .inspect_steps(&run()?, a.opt_str("step_id")?.as_deref())
             .await?),
-        "rerun_step" => out(t
-            .rerun_step(&run()?, &a.str("step_id")?, Actor::Agent)
-            .await?),
+        "rerun_step" => out(t.rerun_step(&run()?, &a.str("step_id")?, actor).await?),
         "reassign_model" => out(t
-            .reassign_model(&run()?, reassign_request(a)?, Actor::Agent)
+            .reassign_model(&run()?, reassign_request(a)?, actor)
             .await?),
-        "pause_run" => out(t.pause_run(&run()?, Actor::Agent).await?),
-        "resume_run" => out(t.resume_run(&run()?, Actor::Agent).await?),
-        "cancel_run" => out(t.cancel_run(&run()?, Actor::Agent).await?),
+        "pause_run" => out(t.pause_run(&run()?, actor).await?),
+        "resume_run" => out(t.resume_run(&run()?, actor).await?),
+        "cancel_run" => out(t.cancel_run(&run()?, actor).await?),
         "steer_run" => {
             let channel = a.opt_str("channel")?.unwrap_or_else(|| "all".to_owned());
             let req = SteerRequest {
                 channel,
                 message: a.str("message")?,
             };
-            out(t.steer_run(&run()?, req, Actor::Agent).await?)
+            out(t.steer_run(&run()?, req, actor).await?)
         }
-        "retry_ticket" => out(t.retry_ticket(&run()?, &ticket()?, Actor::Agent).await?),
-        "cancel_ticket" => out(t.cancel_ticket(&run()?, &ticket()?, Actor::Agent).await?),
+        "retry_ticket" => out(t.retry_ticket(&run()?, &ticket()?, actor).await?),
+        "cancel_ticket" => out(t.cancel_ticket(&run()?, &ticket()?, actor).await?),
         "list_decisions" => out(t
             .list_decisions(a.opt_id("run_id", RunId::parse)?.as_ref())
             .await?),
@@ -228,16 +237,14 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 reassign: None,
                 drop_judge: None,
             };
-            out(t
-                .resolve_decision(&run()?, &card, req, Actor::Agent)
-                .await?)
+            out(t.resolve_decision(&run()?, &card, req, actor).await?)
         }
-        "apply_run" => out(t.apply_run(&run()?, Actor::Agent).await?),
+        "apply_run" => out(t.apply_run(&run()?, actor).await?),
         "land_pr" => {
             let req = PrLandRequest {
                 draft: a.opt_bool("draft")?.unwrap_or_default(),
             };
-            out(t.land_pr(&run()?, req, Actor::Agent).await?)
+            out(t.land_pr(&run()?, req, actor).await?)
         }
         "list_pr_babysitters" => out(t.list_pr_babysitters(repo_opt()?.as_ref()).await?),
         "start_pr_babysitter" => {
@@ -249,11 +256,11 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                     .opt_u32("max_fix_rounds")?
                     .unwrap_or(DEFAULT_MAX_FIX_ROUNDS),
             };
-            out(t.start_pr_babysitter(req, Actor::Agent).await?)
+            out(t.start_pr_babysitter(req, actor).await?)
         }
-        "step_pr_babysitter" => out(t.step_pr_babysitter(&a.str("id")?, Actor::Agent).await?),
-        "stop_pr_babysitter" => out(t.stop_pr_babysitter(&a.str("id")?, Actor::Agent).await?),
-        "gc_workspaces" => out(t.gc(gc_request(a)?, Actor::Agent).await?),
+        "step_pr_babysitter" => out(t.step_pr_babysitter(&a.str("id")?, actor).await?),
+        "stop_pr_babysitter" => out(t.stop_pr_babysitter(&a.str("id")?, actor).await?),
+        "gc_workspaces" => out(t.gc(gc_request(a)?, actor).await?),
         "doctor" => out(t
             .doctor(
                 repo_opt()?.as_ref(),

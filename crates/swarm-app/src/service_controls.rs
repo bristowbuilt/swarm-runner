@@ -14,10 +14,7 @@ use crate::error::AppError;
 use crate::service_facade::AppService;
 use crate::service_ops::launch_spec;
 
-/// Single app-layer authority rule for operations outside a live run's scheduler:
-/// any operation that changes the owner's repository, GitHub, or Hub state is owner-only
-/// and refused for non-owner (`agent`) actors across both HTTP (`X-Swarm-Actor: agent`)
-/// and `hub-mcp`.
+/// Repository administration and direct application remain owner operations.
 pub(crate) fn require_owner_outside_live_run(actor: Actor, action: &str) -> Result<(), AppError> {
     if actor.is_owner() {
         return Ok(());
@@ -28,10 +25,18 @@ pub(crate) fn require_owner_outside_live_run(actor: Actor, action: &str) -> Resu
     )))
 }
 
+pub(crate) fn require_publisher(actor: Actor, action: &str) -> Result<(), AppError> {
+    if actor == Actor::ProjectAgent {
+        return Ok(());
+    }
+    require_owner_outside_live_run(actor, action)
+}
+
 macro_rules! forward_ok {
     ($($fn_name:ident($($arg:ident: $arg_ty:ty),*);)*) => {
         $(
             pub async fn $fn_name(&self, run_id: &RunId, $($arg: $arg_ty,)* actor: Actor) -> Result<OkResponse, AppError> {
+                self.check_run_actor(run_id, actor).await?;
                 self.engine.$fn_name(run_id, $($arg,)* actor.external()).await?;
                 Ok(OkResponse::OK)
             }
@@ -48,6 +53,7 @@ impl AppService {
         actor: Actor,
     ) -> Result<LaunchRunResponse, AppError> {
         let spec = launch_spec(req)?;
+        self.check_repo_actor(&spec.repo_id, actor)?;
         let actor = actor.external();
         if actor == Actor::Agent {
             let repo = self.repo(&spec.repo_id).await?;
@@ -83,6 +89,7 @@ impl AppService {
         req: ReassignModelRequest,
         actor: Actor,
     ) -> Result<ModelReassignment, AppError> {
+        self.check_run_actor(run_id, actor).await?;
         let spec = ReassignModelSpec {
             target: req.target,
             driver: req.driver,
@@ -101,6 +108,7 @@ impl AppService {
         req: SteerRequest,
         actor: Actor,
     ) -> Result<OkResponse, AppError> {
+        self.check_run_actor(run_id, actor).await?;
         self.engine
             .steer(run_id, &req.channel, &req.message, actor.external())
             .await?;
@@ -116,6 +124,12 @@ impl AppService {
         req: ResolveDecisionRequest,
         actor: Actor,
     ) -> Result<OkResponse, AppError> {
+        self.check_run_actor(run_id, actor).await?;
+        let actor = if actor == Actor::ProjectAgent {
+            actor
+        } else {
+            actor.external()
+        };
         let resolution = DecisionResolution {
             approved: req.approved,
             choice: req.choice,
@@ -126,7 +140,7 @@ impl AppService {
             drop_judge: req.drop_judge,
         };
         self.engine
-            .resolve_decision(run_id, card_id, resolution, actor.external())
+            .resolve_decision(run_id, card_id, resolution, actor)
             .await?;
         Ok(OkResponse::OK)
     }

@@ -27,7 +27,7 @@ pub(crate) fn handle_spec_brief_submitted(
     Ok(Vec::new())
 }
 
-/// Opens an owner-only `DecisionKind::PlanReview` card holding the draft DAG and feedback
+/// Opens a `DecisionKind::PlanReview` card holding the draft DAG and feedback
 /// in `card.reruns[0]` so it persists losslessly across restarts.
 pub(crate) fn handle_plan_review_escalated(
     snapshot: &mut RunSnapshot,
@@ -42,7 +42,7 @@ pub(crate) fn handle_plan_review_escalated(
     }
     let trimmed_feedback = feedback.trim();
     let mut body = String::from(
-        "Cross-family plan review escalated this draft plan for owner decision. Choose \
+        "Cross-family plan review escalated this draft plan for a decision. Choose \
          `Approve & Proceed` to submit the draft as-is, `Revise Plan` (optionally with a note) \
          to wake @coordinator for another revision, or reject (`Cancel Run`) to cancel the run.",
     );
@@ -58,7 +58,7 @@ pub(crate) fn handle_plan_review_escalated(
         DecisionKind::PlanReview,
         PauseReason::PlanReviewPending,
         Some("plan_review".to_owned()),
-        "Plan review requires owner decision",
+        "Plan review needs a decision",
         body,
     )?;
     if let Some(card) = snapshot.decisions.last_mut() {

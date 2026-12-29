@@ -68,7 +68,8 @@ pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> 
 
 /// Scheduler-owned authority gate for resolving a decision card.
 ///
-/// Owners may resolve any card. Non-owners (`agent`) may only approve a per-worker turn-cap
+/// An authenticated project peer can decide the current card under the same scheduler
+/// validation as the owner. An unscoped agent may only approve a per-worker turn-cap
 /// `BudgetPause` card below the 3x agent turn ceiling (with no cost ceiling trip, no
 /// `max_cost_usd` raise, and no explicit owner pause); every other card and every rejection is
 /// owner-only.
@@ -86,6 +87,18 @@ pub fn check_decision_resolution_authority(
     let refuse = |reason: String| {
         CoreError::invalid_transition(snapshot.state.as_str(), "DecisionResolved", reason)
     };
+    if actor == Actor::ProjectAgent {
+        // Decide the live card, never a superseded one or an explicit operator stop.
+        if snapshot.state != RunState::Paused
+            || snapshot.pause_reason == Some(PauseReason::OwnerRequested)
+            || snapshot.pending_card() != Some(card)
+        {
+            return Err(refuse(
+                "project decision requires the current card and no owner pause".into(),
+            ));
+        }
+        return Ok(());
+    }
     if status != DecisionStatus::Approved {
         return Err(refuse(format!(
             "rejecting decision card '{}' (cancelling the run) is owner-only: an agent may \

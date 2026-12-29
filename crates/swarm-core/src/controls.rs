@@ -20,6 +20,8 @@ pub enum Actor {
     Owner,
     /// External agent (`hub-mcp` or HTTP `X-Swarm-Actor: agent`).
     Agent,
+    /// Repository-bound peer authenticated by the Hub, never an HTTP actor header.
+    ProjectAgent,
     /// Engine-internal `@coordinator` applying its own in-run exception decision.
     /// Never constructed from external HTTP/MCP inputs.
     InRunCoordinator,
@@ -38,6 +40,7 @@ impl Actor {
         match self {
             Self::Owner => "owner",
             Self::Agent => "agent",
+            Self::ProjectAgent => "project_agent",
             Self::InRunCoordinator => "coordinator",
         }
     }
@@ -47,7 +50,7 @@ impl Actor {
     pub const fn external(self) -> Self {
         match self {
             Self::Owner => Self::Owner,
-            Self::Agent | Self::InRunCoordinator => Self::Agent,
+            Self::Agent | Self::ProjectAgent | Self::InRunCoordinator => Self::Agent,
         }
     }
 }

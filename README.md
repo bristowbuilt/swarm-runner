@@ -30,7 +30,7 @@ verification. It is alpha: the command line and Hub API may still change.
   `[checks]` paths, and base-commit existence of `reference_files` (excluding paths owned by
   an upstream dependency). A read-only cross-family `plan_review` verifier then performs a
   6-point audit against the brief with at most one bounded revision pass and one bounded
-  follow-up review pass; a 2nd blocking `revise` escalates to an owner-only `plan_review`
+  follow-up review pass; a 2nd blocking `revise` escalates to a `plan_review`
   decision card (`Approve & Proceed`, `Revise Plan` with optional `--note` forwarded to
   `@coordinator`, or reject / `Cancel Run`). `tweak` and `fast` skip Stage 1, brief validation,
   and `plan_review`.
@@ -338,50 +338,20 @@ executed in the worktree are audited by the Blind Council.
   any request whose `Host` is not loopback or whose `Origin` is not exactly the Hub's own
   `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
-  session cookie, and UI pages refuse to be framed.
-- **Agents cannot resolve owner cards, reject any card, bypass owner pauses, or mutate state outside a live run.** Through `hub-mcp` and HTTP
-  requests carrying `X-Swarm-Actor: agent` (matched case-insensitively; only `owner` and `agent`
-  are accepted — unknown values, including internal actors such as `coordinator`, return 400;
-  missing defaults to `owner` for the UI and CLI; self-declared body actors are ignored), every
-  mutating control event carries its actor and is authorised atomically inside the scheduler, and
-  every operation outside a live run is guarded by one app-layer rule (`AppService`). An open
-  decision card is the owner's to answer: an agent can **never reject any card** (cancelling the
-  run), can never approve a `gate_override`, `plan_review`, `council_escalation`, `environment_fault` (including
-  `run_halted`, `baseline_fault`, and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
-  untagged), or a turn-cap card that has reached the agent turn ceiling or has no recorded
-  initial turn cap, and can never raise `max_cost_usd`, launch a run with a `max_cost_usd` above
-  (or removing) the owner's configured ceiling, waive a check, override a cross-family model rule,
-  proceed without a blind judge, proceed past a red baseline, lift an explicit owner pause
-  (`resume_run`), discard council findings or an active council round via `rerun_step`, or call
-  `pause_run`, `steer_run`, `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or
-  `cancel_run` while any decision card or owner pause is active. An agent may pause only an
-  unpaused run (recorded as `agent_requested`, which either the agent or owner may lift, never
-  overwriting a card or recording an `owner_requested` pause), and agent `steer_run` messages are
-  stamped `@agent:` rather than `@owner:`. The single exception for cards is **approving** (never
-  rejecting) a per-worker turn-cap `budget_pause` (`gate_id: "budget_turn_cap"`, when the run has
-  a recorded initial cap, `max_cost_usd` has not also tripped, and no explicit owner pause is
-  active) up to a hard ceiling of `3x` the run's initial `max_turns_per_worker` (repeated raises
-  cannot ratchet the base; at the ceiling the card becomes owner-only). If a budget card carries
-  both causes, the cost-cap rule wins (owner-only) and approving must lift both tripped caps.
-  Approving any card that offers more than one approve choice requires naming the choice
-  explicitly, and entering a terminal run state (`completed` or `cancelled`) supersedes any
-  remaining pending cards. Work from the Hub's own in-run roles already in flight when a pause
-  begins (including `@coordinator`'s exception `retry_ticket` / `cancel_ticket` replies, tagged
-  internally by the engine) is kept and its follow-up actions are held until resume.
-
-  | Hub operation (`hub-mcp` / HTTP) | Agent (`hub-mcp` / `X-Swarm-Actor: agent`) | Owner (UI / local CLI) | Enforced in |
-  | --- | --- | --- | --- |
-  | Read-only (`list_repos`, `list_runs`, `run_snapshot`, `inspect_steps`, `list_decisions`, `list_pr_babysitters`, `/health`, `/ws`) and `doctor` | Allowed | Allowed | Read-only / diagnostic |
-  | `launch_run` (`POST /api/runs`) | Allowed (inherits owner `max_cost_usd`; may only tighten) | Allowed | `EngineManager::launch_run_as_actor` |
-  | In-run controls (`pause_run`, `resume_run`, `cancel_run`, `steer_run`, `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`) | Allowed only while no card or owner pause is active (`resume_run` only lifts `agent_requested`; `rerun_step` cannot discard council findings/rounds; `reassign_model` cannot override cross-family rules) | Allowed | `WorkflowScheduler::advance` |
-  | `resolve_decision` (`POST /api/runs/{id}/decisions/{card_id}/resolve`) | **Approve only** on `budget_turn_cap` below `3x` recorded initial cap (no cost trip, no owner pause); **never reject**; all other cards refused | Allowed (multi-choice cards require explicit `choice`) | `WorkflowScheduler::advance` |
-  | Outside-live-run mutations (`register_repo`, `PATCH`/`DELETE /api/repos/{id}`, `apply_run`, `land_pr`, `start`/`step`/`stop`/`restart_pr_babysitter`, `gc_workspaces`) | **Refused (owner-only)** | Allowed | `AppService` (`require_owner_outside_live_run`) |
-
-  **Trust boundary note:** the Hub uses one bearer token (`hub.token`), so an unsandboxed process
-  running as your OS user (which can read `hub.token` or run the CLI directly) is the owner as
-  far as the Hub can tell; the agent authority rule binds agents that reach the Hub through
-  `hub-mcp`, which is how in-run and handler agents are connected. Answer owner cards in the Hub
-  UI or with the local `swarm-runner decisions approve|reject`.
+  session cookie except for dedicated execution routes with their own credentials. UI pages refuse to be framed.
+- **Assigned project agents** authenticate with a dedicated local credential. They own current
+  run decisions, choose when to publish a feature PR and keep CI green. A project hold denies
+  writes. An explicit operator pause takes priority over a decision card. No agent tool merges,
+  applies a run to the base branch, registers a repository or prunes workspaces.
+  See [Project agent operations](docs/project-agents.md) for the credential, design handoff,
+  feature publication, audit trail and tests.
+- **Ordinary agents** using unscoped `hub-mcp` or `X-Swarm-Actor: agent` can control live runs in
+  unassigned repositories. Their only card permission is to approve a per-worker turn increase
+  up to 3× the original cap without a cost trip or owner pause. They cannot reject, publish or
+  administer repositories. An enrolled project requires its own credential for agent writes.
+  A request body or actor header cannot claim the project role. Legacy owner CLI and UI operations
+  still use the Hub bearer. A shell running as the same OS user can read local credentials.
+  The MCP controls enforce the tool boundary, not OS isolation.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.
@@ -395,7 +365,7 @@ executed in the worktree are audited by the Blind Council.
   (`cost_usd: null`), `run_snapshot` (`unreported_cost_turns` and `budget_notice`) and cost-cap
   cards state how many turns reported no cost so you know the dollar figure is a floor, not total
   spend; agent turn-cap autonomy is bounded independently by the `3x` initial-turn-cap ceiling
-  (and legacy runs with no recorded initial cap fail closed to owner-only).
+  for unscoped agents. An assigned project peer can decide cost and turn-cap cards explicitly.
 
 ## Architecture
 
