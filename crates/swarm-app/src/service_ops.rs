@@ -280,7 +280,7 @@ impl AppService {
         req: PrLandRequest,
         actor: Actor,
     ) -> Result<PullRequestInfo, AppError> {
-        require_owner_outside_live_run(actor, "landing a pull request")?;
+        crate::service_controls::require_publisher(actor, "landing a pull request")?;
         let run = self.engine.get_run(run_id).await?;
         let _repo = self.github_repo(&run.repo_id).await?;
         if run.state != RunState::Completed {
@@ -350,8 +350,15 @@ impl AppService {
         req: StartBabysitterRequest,
         actor: Actor,
     ) -> Result<PrBabysitterRecord, AppError> {
-        require_owner_outside_live_run(actor, "starting a PR babysitter")?;
+        crate::service_controls::require_publisher(actor, "starting a PR babysitter")?;
         self.github_repo(&req.repo_id).await?;
+        if let Some(run_id) = &req.run_id
+            && self.engine.get_run(run_id).await?.repo_id != req.repo_id
+        {
+            return Err(AppError::Conflict(
+                "PR run belongs to another project".into(),
+            ));
+        }
         if req.pr_number == 0 {
             return Err(AppError::InvalidInput("PR number must be >= 1".to_owned()));
         }
@@ -373,7 +380,7 @@ impl AppService {
         id: &str,
         actor: Actor,
     ) -> Result<BabysitterStepResponse, AppError> {
-        require_owner_outside_live_run(actor, "stepping a PR babysitter")?;
+        crate::service_controls::require_publisher(actor, "stepping a PR babysitter")?;
         self.babysitter_record(id).await?;
         let action = self.babysitter.step_once(id).await?;
         let record = self.babysitter_record(id).await?;
@@ -385,7 +392,7 @@ impl AppService {
         id: &str,
         actor: Actor,
     ) -> Result<PrBabysitterRecord, AppError> {
-        require_owner_outside_live_run(actor, "stopping a PR babysitter")?;
+        crate::service_controls::require_publisher(actor, "stopping a PR babysitter")?;
         self.babysitter_record(id).await?;
         Ok(self.babysitter.stop_watching(id).await?)
     }
@@ -395,7 +402,7 @@ impl AppService {
         id: &str,
         actor: Actor,
     ) -> Result<PrBabysitterRecord, AppError> {
-        require_owner_outside_live_run(actor, "restarting a PR babysitter")?;
+        crate::service_controls::require_publisher(actor, "restarting a PR babysitter")?;
         self.babysitter_record(id).await?;
         Ok(self.babysitter.restart_watching(id).await?)
     }
@@ -429,7 +436,7 @@ impl AppService {
         Ok(repo)
     }
 
-    async fn babysitter_record(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
+    pub(crate) async fn babysitter_record(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
         self.engine
             .hub()
             .get_pr_babysitter(id)

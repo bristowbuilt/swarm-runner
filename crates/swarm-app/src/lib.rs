@@ -18,6 +18,7 @@ mod hub_mcp_compact;
 mod hub_mcp_schema;
 mod hub_target;
 pub mod launchd;
+mod project_policy;
 mod service_controls;
 mod service_facade;
 mod service_ops;

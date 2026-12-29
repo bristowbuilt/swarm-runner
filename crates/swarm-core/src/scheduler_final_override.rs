@@ -118,17 +118,7 @@ pub(crate) fn handle_decision_resolved(
     drop_judge: Option<MemberName>,
     actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    require_paused(snapshot, "DecisionResolved")?;
-    if snapshot.paused_from.is_none() {
-        return Err(CoreError::CorruptState(
-            "paused run has no paused_from state".to_owned(),
-        ));
-    }
-    let idx = snapshot
-        .decisions
-        .iter()
-        .position(|c| &c.id == card_id)
-        .ok_or_else(|| CoreError::InvalidConfig(format!("unknown decision card '{card_id}'")))?;
+    let idx = decision_index(snapshot, card_id)?;
     check_decision_resolution_authority(
         snapshot,
         &snapshot.decisions[idx],
@@ -137,6 +127,15 @@ pub(crate) fn handle_decision_resolved(
         new_max_turns_per_worker,
         actor,
     )?;
+    if actor == Actor::ProjectAgent {
+        validate_peer_choice(
+            &snapshot.decisions[idx],
+            status,
+            choice,
+            note,
+            new_max_cost_usd.is_some() || new_max_turns_per_worker.is_some(),
+        )?;
+    }
     let raised = check_budget_raise(
         snapshot,
         snapshot.decisions[idx].gate_id.as_deref(),
@@ -217,6 +216,50 @@ pub(crate) fn handle_decision_resolved(
             note,
         ),
     }
+}
+
+fn decision_index(snapshot: &RunSnapshot, card_id: &DecisionCardId) -> Result<usize, CoreError> {
+    require_paused(snapshot, "DecisionResolved")?;
+    if snapshot.paused_from.is_none() {
+        return Err(CoreError::CorruptState(
+            "paused run has no paused_from state".to_owned(),
+        ));
+    }
+    snapshot
+        .decisions
+        .iter()
+        .position(|c| &c.id == card_id)
+        .ok_or_else(|| CoreError::InvalidConfig(format!("unknown decision card '{card_id}'")))
+}
+
+fn validate_peer_choice(
+    card: &crate::gates::DecisionCard,
+    status: DecisionStatus,
+    choice: Option<&str>,
+    note: Option<&str>,
+    changes_budget: bool,
+) -> Result<(), CoreError> {
+    if note.is_none_or(|s| s.trim().is_empty()) {
+        return Err(CoreError::InvalidConfig(
+            "record a reason for the project decision".into(),
+        ));
+    }
+    if changes_budget
+        && (card.kind != DecisionKind::BudgetPause || status != DecisionStatus::Approved)
+    {
+        return Err(CoreError::InvalidConfig(
+            "budget changes require a budget approval".into(),
+        ));
+    }
+    if status == DecisionStatus::Approved
+        && !card.options.is_empty()
+        && !choice.is_some_and(|s| card.options.iter().any(|v| v == s))
+    {
+        return Err(CoreError::InvalidConfig(
+            "select one of the current card options".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_council_escalation(

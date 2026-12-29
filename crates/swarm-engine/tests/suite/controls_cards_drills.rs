@@ -59,7 +59,7 @@ async fn waive_check_from_env_card_reports_waived_in_judge_brief() -> Res<()> {
     assert!(
         judge_req
             .prompt
-            .contains("`full_check` FAILED, waived by owner decision")
+            .contains("`full_check` FAILED, waived by recorded decision")
     );
     let controls = h.engine.controls_view(&run).await?;
     assert!(

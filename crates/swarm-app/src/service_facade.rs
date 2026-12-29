@@ -75,7 +75,12 @@ impl AppService {
             events,
             shutdown_rx.clone(),
         ));
-        let ticker = tokio::spawn(tick_babysitters(hub, babysitter.clone(), shutdown_rx));
+        let ticker = tokio::spawn(tick_babysitters(
+            hub,
+            engine.options().hub_home.clone(),
+            babysitter.clone(),
+            shutdown_rx,
+        ));
         Ok(Self {
             engine,
             landing,
@@ -151,6 +156,7 @@ impl Drop for AppService {
 /// crash resumes without duplicating a live one).
 async fn tick_babysitters(
     hub: HubStore,
+    home: PathBuf,
     babysitter: PrBabysitterService,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -174,6 +180,9 @@ async fn tick_babysitters(
         for rec in watching {
             if *shutdown.borrow() {
                 return;
+            }
+            if crate::project_policy::held(&home, &rec.repo_id) {
+                continue;
             }
             if let Err(err) = babysitter.step_once(&rec.id).await {
                 tracing::warn!(id = %rec.id, %err, "PR babysitter step failed");
@@ -205,7 +214,7 @@ pub(crate) async fn pr_summary(
     summary.delivery_refusal = snap.delivery_refusal();
     for rec in &snap.reduced_councils {
         summary.council_notes.push(format!(
-            "Reduced council ({}): ran with {} of {} configured judges ({} dropped by owner decision)",
+            "Reduced council ({}): ran with {} of {} configured judges ({} dropped by recorded decision)",
             rec.round_id,
             rec.active_judges,
             rec.configured_judges,
@@ -279,7 +288,11 @@ async fn land_completed_runs(
                 continue;
             }
         };
-        if !(repo.github_enabled && repo.auto_land_pr) {
+        // The assigned peer chooses when to publish, even if an older repo
+        // registration enabled automatic publication on completion.
+        if crate::project_policy::enrolled(&engine.options().hub_home, repo_id)
+            || !(repo.github_enabled && repo.auto_land_pr)
+        {
             continue;
         }
         // A quality approval never grants automatic publication.

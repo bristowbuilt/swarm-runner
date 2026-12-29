@@ -214,7 +214,7 @@ pub(crate) fn open_single_family_card(
     let body = format!(
         "The blind council {verdict} with full coverage, but only one model family reviewed the \
          code: {}. {how}. {match_note}{open}\n\n\
-         Choose `Re-run Judges` to run a fresh council (it passes without owner approval only \
+         Choose `Re-run Judges` to run a fresh council (it passes without a waiver only \
          with at least two distinct families), `Waive Blind Council` to accept the \
          single-family review and waive the `blind_council_passed` gate on this tree, or reject \
          (`Cancel Run`) to cancel the run.",

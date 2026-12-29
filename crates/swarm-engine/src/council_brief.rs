@@ -416,7 +416,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
         let verdict = match (latest.passed, latest.inherited_from_baseline, waived(&gate)) {
             (true, _, _) => "passed",
             (false, true, _) => "FAILED (inherited from baseline)",
-            (false, false, true) => "FAILED, waived by owner decision",
+            (false, false, true) => "FAILED, waived by recorded decision",
             (false, false, false) => "FAILED",
         };
         if !latest.passed {
@@ -449,7 +449,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
     for (label, gate) in unrun {
         let verdict = if waived(&gate) {
             covered.push(gate);
-            "NOT RUN, waived by owner decision"
+            "NOT RUN, waived by recorded decision"
         } else {
             "NOT RUN"
         };
@@ -462,7 +462,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
             && waived(gate)
         {
             covered.push(gate.to_owned());
-            lines.push(format!("gate `{gate}` waived by owner decision"));
+            lines.push(format!("gate `{gate}` waived by recorded decision"));
         }
     }
     if let Some(reason) = snap

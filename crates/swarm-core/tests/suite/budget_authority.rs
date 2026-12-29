@@ -124,7 +124,7 @@ fn agent_turn_cap_ceiling_is_3x_initial_cannot_ratchet_and_legacy_fails_closed()
     adv(&mut snap, turn_ev("build-t1", None, 9)?)?;
     let c3 = snap.pending_card().ok_or("c3")?.clone();
     assert!(!is_agent_resolvable_card(&snap, &c3));
-    assert!(c3.title.contains("owner approval required"));
+    assert!(c3.title.contains("budget decision required"));
     assert!(c3.body.contains("3x the run's initial cap of 3"));
     assert_agent_refused(&mut snap, &c3.id, Some(10));
     resolve_b(&mut snap, &c3.id, ok, None, Some(15), Owner)?;
@@ -459,5 +459,55 @@ fn unified_actor_authority_parked_actions_and_in_run_coordinator_ops() -> R {
             assert!(adv(&mut s.clone(), cc).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn assigned_peer_may_decide_all_current_cards_but_cannot_override_an_operator_stop() -> R {
+    use swarm_core::gates::DecisionKind;
+    use swarm_core::scheduler::check_decision_resolution_authority;
+    let mut snap = with_budget(3, None, &["t1"])?;
+    adv(&mut snap, turn_ev("build-t1", None, 3)?)?;
+    for kind in [
+        DecisionKind::PlanReview,
+        DecisionKind::EnvironmentFault,
+        DecisionKind::BudgetPause,
+        DecisionKind::CouncilEscalation,
+        DecisionKind::GateOverride,
+    ] {
+        snap.decisions.first_mut().ok_or("card")?.kind = kind;
+        snap.pause_reason = Some(PauseReason::for_card(kind));
+        let mut card = snap.pending_card().ok_or("no card")?.clone();
+        for status in [DecisionStatus::Approved, DecisionStatus::Rejected] {
+            let check = |s: &RunSnapshot, c| {
+                check_decision_resolution_authority(s, c, status, None, None, Actor::ProjectAgent)
+            };
+            check(&snap, &card)?;
+            let mut stopped = snap.clone();
+            stopped.pause_reason = Some(PauseReason::OwnerRequested);
+            assert!(check(&stopped, &card).is_err());
+            let mut stale = card.clone();
+            stale.id = DecisionCardId::parse("dc-99")?;
+            assert!(check(&snap, &stale).is_err());
+        }
+        let mut rejected = snap.clone();
+        card.status = DecisionStatus::Rejected;
+        adv(
+            &mut rejected,
+            SchedulerEvent::DecisionResolved {
+                card_id: card.id,
+                status: card.status,
+                choice: None,
+                note: Some("obsolete work".into()),
+                new_max_cost_usd: None,
+                new_max_turns_per_worker: None,
+                reassignment: None,
+                drop_judge: None,
+                actor: Actor::ProjectAgent,
+            },
+        )?;
+        assert_eq!(rejected.state, RunState::Cancelled);
+    }
+    assert_eq!(Actor::ProjectAgent.external(), Agent);
     Ok(())
 }

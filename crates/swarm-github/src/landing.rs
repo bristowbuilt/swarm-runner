@@ -243,6 +243,58 @@ impl PrLandingService {
         }
     }
 
+    /// Publish an agent-selected feature branch for review, including an unfinished
+    /// draft. This records no delivery receipt, gate waiver, application or merge.
+    pub async fn open_feature_pr(
+        &self,
+        repo: &swarm_store::HubRepoEntry,
+        request: &CreatePrRequest,
+        expected: &swarm_core::ids::CommitSha,
+    ) -> Result<PullRequestInfo, GithubError> {
+        let _guard = self.lock.lock().await;
+        let root = Path::new(&repo.path);
+        let branch = &request.head_branch;
+        if !repo.github_enabled
+            || request.base_branch != repo.default_base_branch
+            || branch == &request.base_branch
+            || matches!(branch.as_str(), "main" | "master" | "HEAD")
+            || request.title.trim().is_empty()
+        {
+            return Err(GithubError::InvalidState(
+                "expected a feature branch and a PR title".into(),
+            ));
+        }
+        check_branch(root, branch).await?;
+        check_branch(root, &request.base_branch).await?;
+        let full = format!("refs/heads/{branch}");
+        let tip = swarm_git::tree::rev_parse(root, &full).await?;
+        if &tip != expected {
+            return Err(GithubError::InvalidState(
+                "feature branch moved, inspect its new head".into(),
+            ));
+        }
+        self.client.check_auth(root).await?;
+        let existing = self.client.find_open_pr(root, branch).await?;
+        if existing
+            .as_ref()
+            .is_some_and(|pr| pr.base_ref != request.base_branch || pr.head_ref != *branch)
+        {
+            return Err(GithubError::InvalidState(
+                "existing PR targets another base or head".into(),
+            ));
+        }
+        push(&Git::at(root), &format!("{tip}:{full}"), false).await?;
+        if let Some(mut pr) = existing {
+            self.client
+                .update_pr_body(root, pr.number, &request.title, &request.body)
+                .await?;
+            pr.title.clone_from(&request.title);
+            pr.head_sha = tip.to_string();
+            return Ok(pr);
+        }
+        self.client.create_pr(root, request).await
+    }
+
     /// Pushes `run.run_branch` to `origin` and opens its PR (or refreshes the open one's title
     /// and body). Safe to repeat or call concurrently with auto-land: it never opens a second PR.
     /// Every PR goes through here, so here is where a run with open blockers is refused.

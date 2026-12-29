@@ -392,7 +392,7 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
     })
     .await?;
     let card3 = snap3.snapshot.pending_card().ok_or("no card3")?.clone();
-    assert!(card3.title.contains("owner approval required"));
+    assert!(card3.title.contains("budget decision required"));
     for approved in [true, false] {
         let err = resolve_turns_mcp(&mcp2, &run_id, &card3.id, approved, 5)
             .await

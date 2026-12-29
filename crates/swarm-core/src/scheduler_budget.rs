@@ -123,7 +123,7 @@ pub(crate) fn cost_cap_card_copy(snapshot: &RunSnapshot) -> (String, String) {
             ),
             format!(
                 "Both the run cost ceiling (${spent:.2} / ${limit:.2}) and per-worker turn limit \
-                 ({peak}/{turn_limit}) were reached. Raising max_cost_usd is owner-only; \
+                 ({peak}/{turn_limit}) were reached. A project agent or owner can decide; \
                  approving requires both new_max_cost_usd above ${spent:.2} and \
                  new_max_turns_per_worker above {floor} (or reject to cancel).{note}"
             ),
@@ -132,7 +132,7 @@ pub(crate) fn cost_cap_card_copy(snapshot: &RunSnapshot) -> (String, String) {
         (
             format!("Run spend reached budget cap (${spent:.2} / ${limit:.2})"),
             format!(
-                "Raise --max-cost-usd above ${spent:.2} to continue (owner-only), or reject to \
+                "Raise --max-cost-usd above ${spent:.2} to continue, or reject to \
                  cancel run.{note}"
             ),
         )
@@ -140,8 +140,7 @@ pub(crate) fn cost_cap_card_copy(snapshot: &RunSnapshot) -> (String, String) {
 }
 
 /// Title and body for a pure per-worker turn-cap `BudgetPause` card, clearly indicating when
-/// the agent's 3x turn-cap ceiling has been reached (or no initial cap is recorded) and owner
-/// approval is required.
+/// the unscoped 3x ceiling has been reached and an assigned peer or owner decides.
 pub(crate) fn turn_cap_card_copy(
     snapshot: &RunSnapshot,
     member: Option<&MemberName>,
@@ -154,21 +153,21 @@ pub(crate) fn turn_cap_card_copy(
         .zip(snapshot.agent_max_turns_per_worker_ceiling())
     else {
         return (
-            format!("{who} reached turn limit ({turns}/{limit}) — owner approval required"),
+            format!("{who} reached turn limit ({turns}/{limit}) — budget decision required"),
             format!(
                 "{who} reached the per-worker turn limit ({turns}/{limit}). This run has no \
-                 recorded initial turn cap, so only the owner may raise max_turns_per_worker \
-                 above {turns} in the Hub UI or local CLI (or reject to cancel)."
+                 recorded initial turn cap, so a project agent or owner may raise max_turns_per_worker \
+                 above {turns} on this card (or reject to cancel)."
             ),
         );
     };
     if is_agent_turn_cap_ceiling_reached(snapshot) {
         (
-            format!("{who} reached turn limit ({turns}/{limit}) — owner approval required"),
+            format!("{who} reached turn limit ({turns}/{limit}) — budget decision required"),
             format!(
                 "{who} reached the agent turn-cap ceiling ({ceiling} turns; \
-                 {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}). Only the \
-                 owner may raise max_turns_per_worker above {turns} in the Hub UI or local CLI \
+                 {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}). A project \
+                 agent or owner may raise max_turns_per_worker above {turns} on this card \
                  (or reject to cancel)."
             ),
         )
@@ -178,7 +177,7 @@ pub(crate) fn turn_cap_card_copy(
             format!(
                 "Raise max_turns_per_worker above {turns} to continue (an agent may approve up to \
                  {ceiling}, {AGENT_MAX_TURN_CAP_MULTIPLIER}x the initial cap of {initial}; higher \
-                 or rejecting requires the owner)."
+                 or rejecting requires the project agent or owner)."
             ),
         )
     }

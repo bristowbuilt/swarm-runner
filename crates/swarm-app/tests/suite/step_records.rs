@@ -172,7 +172,7 @@ async fn a_failed_check_keeps_its_output_for_everyone_who_acts_on_it() -> Res<()
     assert!(
         judge
             .prompt
-            .contains("`full_check` FAILED, waived by owner decision")
+            .contains("`full_check` FAILED, waived by recorded decision")
     );
     service.shutdown().await;
     drop(service);
