@@ -2,6 +2,11 @@
 /desktop/target
 /desktop/gen/
 /.swarm/runs/
+/.swarm/advisor.db
+/.swarm/advisor.db-shm
+/.swarm/advisor.db-wal
+/.swarm/advisor.db-journal
+/.claude/worktrees/
 /mutants.out*
 *.sqlite
 *.sqlite-shm
