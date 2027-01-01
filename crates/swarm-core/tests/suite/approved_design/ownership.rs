@@ -306,3 +306,100 @@ fn the_scheduler_keeps_its_state_when_ownership_would_break() -> R {
     assert_eq!(snap, running);
     Ok(())
 }
+
+/// Each step under its own owner; `second` and `consumer` are the edges of `rows` and `empty`.
+fn fan_in(design: &ApprovedDesign, second: &[&str], consumer: &[&str]) -> R<Vec<Ticket>> {
+    Ok(vec![
+        work(design, "tests", &["tests/a.rs"], &["A-R1"], &[])?,
+        work(design, "rows", &["src/a.rs"], RULES, second)?,
+        empty(design, "empty", consumer)?,
+    ])
+}
+
+#[test]
+fn a_consumer_follows_every_producer_while_producers_stay_parallel() -> R {
+    let operations = json!({"tests": [], "rows": [], "empty": ["tests", "rows"]});
+    let (d, legacy) = (mapped(design(), operations)?, bind(source(), design())?);
+    for edges in [&["tests"][..], &["rows"], &[]] {
+        let tickets = fan_in(&d, &[], edges)?;
+        legacy.check_plan(&tickets)?;
+        assert!(d.check_plan(&tickets).is_err(), "accepted only {edges:?}");
+    }
+    // Ordering independent producers is allowed, and then one edge reaches both.
+    d.check_plan(&fan_in(&d, &["tests"], &["rows"])?)?;
+
+    let tickets = fan_in(&d, &[], &["tests", "rows"])?;
+    d.check_plan(&tickets)?;
+    let mut snap = planning(&d)?;
+    adv(&mut snap, SchedulerEvent::PlanSubmitted { tickets })?;
+    let states: Vec<_> = snap.tickets.iter().map(|t| t.state).collect();
+    let started = TicketState::SpecAuthoring;
+    assert_eq!(states, [started, started, TicketState::WaitingDeps]);
+    Ok(())
+}
+
+#[test]
+fn an_appended_consumer_keeps_its_exact_upstream_requirements() -> R {
+    // `rows` is no producer of `empty`, so its A-R2 must not appear.
+    let operations = json!({"tests": [], "rows": [], "empty": ["tests"]});
+    let d = mapped(design(), operations)?;
+    let mut snap = planning(&d)?;
+    let tickets = fan_in(&d, &[], &["tests"])?;
+    adv(&mut snap, SchedulerEvent::PlanSubmitted { tickets })?;
+    for ticket in &mut snap.tickets {
+        ticket.state = TicketState::Merged;
+    }
+    let tickets = vec![empty(&d, "empty-fix", &["tests", "empty"])?];
+    adv(&mut snap, SchedulerEvent::TicketsAppended { tickets })?;
+
+    let fix = snap.tickets.last().ok_or("no repair ticket")?;
+    assert_eq!(fix.depends_on, []);
+    let upstream: Vec<&str> = d.upstream_requirements(fix).into_iter().collect();
+    assert_eq!(upstream, ["A-R1"]);
+    assert_eq!(
+        d.upstream_requirements(&snap.tickets[0]),
+        std::collections::BTreeSet::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn live_repairs_of_one_operation_are_ordered_even_on_disjoint_files() -> R {
+    let (d, legacy) = (owned()?, bind(source(), grouped())?);
+    let repairs = |proof_deps: &[&str]| -> R<Vec<Ticket>> {
+        Ok(vec![
+            work(&d, "code-fix", &["src/a.rs"], RULES, &["rows"])?,
+            work(&d, "proof-fix", &["tests/a.rs"], &["A-R1"], proof_deps)?,
+        ])
+    };
+    let merged = |design: &ApprovedDesign| -> R<_> {
+        let mut snap = planning(design)?;
+        let tickets = pair(design, &[], &["rows"])?;
+        adv(&mut snap, SchedulerEvent::PlanSubmitted { tickets })?;
+        for ticket in &mut snap.tickets {
+            ticket.state = TicketState::Merged;
+        }
+        Ok(snap)
+    };
+    // Both follow the merged holder, but nothing orders them against each other.
+    let tickets = repairs(&["rows"])?;
+    let unordered = SchedulerEvent::TicketsAppended { tickets };
+    adv(&mut merged(&legacy)?, unordered.clone())?;
+    let mut snap = merged(&d)?;
+    let before = snap.clone();
+    assert!(adv(&mut snap, unordered).is_err());
+    assert_eq!(snap, before);
+
+    let tickets = repairs(&["rows", "code-fix"])?;
+    adv(&mut snap, SchedulerEvent::TicketsAppended { tickets })?;
+    let last = snap.tickets.last().ok_or("no repair ticket")?;
+    assert_eq!(last.depends_on, [tid("code-fix")?]);
+    Ok(())
+}
+
+#[test]
+fn an_explicit_null_map_is_not_an_absent_one() -> R {
+    owned()?; // The same record loads with its map, so only the null can be at fault.
+    assert!(mapped(grouped(), Value::Null).is_err(), "accepted null");
+    Ok(())
+}
