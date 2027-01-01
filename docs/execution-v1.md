@@ -214,11 +214,13 @@ a new approval for an existing batch.
 One ticket must cover every building path and requirement for each mapped operation,
 including steps with the same owner. One ticket can hold several operations. Order other
 work on the same operation, including repairs, even when it touches different files.
-Every ticket touching a consumer must also hold its producer or depend on a whole
-producer ticket directly or transitively. A merged producer satisfies that order.
-An appended consumer still receives its producer's obligations after the scheduler
-removes dependencies on merged tickets. The owner and reviewers must still recognize
-two differently named operations that change the same behavior.
+Each outstanding consumer must include or depend on every outstanding ticket for
+its direct and transitive producers. A merged producer satisfies the original assignment.
+Any live repairs to it must precede the consumer, even after an intermediate step merges.
+The scheduler removes edges to merged tickets on append. The handoff still carries
+all producer obligations, including shared requirements, and any remaining requirements
+of a partially assigned operation. Reviewers still check whether differently named
+operations change the same behavior.
 
 The approved record applies throughout the run.
 

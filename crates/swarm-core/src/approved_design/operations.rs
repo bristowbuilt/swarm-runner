@@ -88,20 +88,34 @@ impl ApprovedDesign {
             .collect()
     }
 
-    /// Edges to already merged tickets can be stripped on append. Recover the contract
-    /// from the bound graph even when the scheduler no longer needs an execution edge.
+    fn ticket_owners(&self, ticket: &Ticket) -> BTreeSet<&str> {
+        self.ticket_steps(ticket)
+            .into_iter()
+            .map(|s| s.owner.as_str())
+            .collect()
+    }
+
+    /// Append strips edges to merged tickets. Keep all producer obligations, including
+    /// shared IDs, and give a partial repair the rest of its own operation's contract.
     #[must_use]
     pub fn upstream_requirements<'a>(&'a self, ticket: &Ticket) -> BTreeSet<&'a str> {
         let Some(graph) = &self.operation_dependencies else {
             return BTreeSet::new();
         };
-        let assigned = self.ticket_steps(ticket);
-        let owners = upstream(graph, assigned.iter().map(|s| s.owner.as_str()));
-        self.building_steps()
-            .filter(|s| owners.contains(s.owner.as_str()))
-            .flat_map(|s| s.requires.iter().map(String::as_str))
-            .filter(|id| !ticket.covers_requirements.iter().any(|own| own == id))
-            .collect()
+        let assigned = self.ticket_owners(ticket);
+        let producers = upstream(graph, assigned.iter().copied());
+        let mut requirements = BTreeSet::new();
+        for step in self.building_steps() {
+            let producer = producers.contains(step.owner.as_str());
+            if producer || assigned.contains(step.owner.as_str()) {
+                for id in &step.requires {
+                    if producer || !ticket.covers_requirements.contains(id) {
+                        requirements.insert(id.as_str());
+                    }
+                }
+            }
+        }
+        requirements
     }
 
     pub(super) fn check_operations(
@@ -113,83 +127,60 @@ impl ApprovedDesign {
         let Some(graph) = &self.operation_dependencies else {
             return;
         };
-        let mut holders = BTreeMap::new();
+        // Merged work still fulfils an assignment. Only outstanding work needs ordering.
         for owner in graph.keys() {
             let steps: Vec<_> = self
                 .building_steps()
                 .filter(|s| s.owner == *owner)
                 .collect();
-            let whole: Vec<_> = live
-                .iter()
-                .copied()
-                .filter(|t| {
-                    steps.iter().all(|s| {
-                        s.paths.iter().all(|p| t.owned_paths.contains(p))
-                            && s.requires
-                                .iter()
-                                .all(|id| t.covers_requirements.contains(id))
-                    })
+            if !live.iter().any(|t| {
+                steps.iter().all(|s| {
+                    s.paths.iter().all(|p| t.owned_paths.contains(p))
+                        && s.requires
+                            .iter()
+                            .all(|id| t.covers_requirements.contains(id))
                 })
-                .collect();
-            if whole.is_empty() {
+            }) {
                 errors.push(format!(
                     "one ticket must hold all paths and requirements for '{owner}'"
                 ));
             }
-            holders.insert(owner.as_str(), whole);
         }
 
         let mut participants: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         let mut predecessors = BTreeMap::new();
-        for t in live {
+        for t in live.iter().filter(|t| t.state != TicketState::Merged) {
             let prior: BTreeSet<_> = upstream_tickets(tickets, &t.id)
                 .into_iter()
                 .map(|p| &p.id)
                 .collect();
-            let owners: BTreeSet<_> = self
-                .ticket_steps(t)
-                .into_iter()
-                .map(|s| s.owner.as_str())
-                .collect();
-            for owner in owners {
-                participants.entry(owner).or_default().push(*t);
-                let Some(needs) = graph.get(owner) else {
-                    errors.push(format!("unknown operation '{owner}'"));
-                    continue;
-                };
-                for required in needs {
-                    if !holders
-                        .get(required.as_str())
-                        .into_iter()
-                        .flatten()
-                        .any(|p| {
-                            p.id == t.id || p.state == TicketState::Merged || prior.contains(&p.id)
-                        })
-                    {
+            predecessors.insert(&t.id, prior);
+            for owner in self.ticket_owners(t) {
+                participants.entry(owner).or_default().push(&t.id);
+            }
+        }
+
+        for (&owner, group) in &participants {
+            // A merged intermediary can still have an upstream repair in progress.
+            let required = upstream(graph, std::iter::once(owner));
+            for (i, &id) in group.iter().enumerate() {
+                let prior = &predecessors[id];
+                for &other in &group[..i] {
+                    if !prior.contains(other) && !predecessors[other].contains(id) {
                         errors.push(format!(
-                            "ticket '{}' for '{owner}' must follow the owner of '{required}'",
-                            t.id
+                            "tickets '{id}' and '{other}' work on '{owner}' in parallel"
                         ));
                     }
                 }
-            }
-            predecessors.insert(&t.id, prior);
-        }
-
-        // Distinct paths can still change the same operation. Even partial repairs must
-        // be ordered with respect to one another, including after the main owner lands.
-        for (owner, group) in participants {
-            for (i, a) in group.iter().enumerate() {
-                for b in &group[..i] {
-                    if a.state != TicketState::Merged
-                        && b.state != TicketState::Merged
-                        && !predecessors[&a.id].contains(&b.id)
-                        && !predecessors[&b.id].contains(&a.id)
-                    {
-                        errors.push(format!(
-                            "tickets '{}' and '{}' work on '{owner}' in parallel",
-                            a.id, b.id
-                        ));
+                for &producer in &required {
+                    if let Some(work) = participants.get(producer) {
+                        for &other in work {
+                            if id != other && !prior.contains(other) {
+                                errors.push(format!(
+                                    "ticket '{id}' for '{owner}' must follow '{other}' for '{producer}'"
+                                ));
+                            }
+                        }
                     }
                 }
             }

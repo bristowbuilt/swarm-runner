@@ -374,8 +374,8 @@ fn stage_note(
             let ownership = if design.operation_dependencies.is_some() {
                 "One ticket must hold every building path and requirement of each owner. \
                  Order every other ticket touching that operation, including repairs. \
-                 Each consumer must share a ticket with its required owners or depend on \
-                 their whole tickets, directly or transitively, unless they have already merged."
+                 Each consumer must include or follow all outstanding producer work, \
+                 including repairs and transitive dependencies."
             } else {
                 "For each building step, one ticket or several together cover every pair of \
                  its `requires` and `paths`."
