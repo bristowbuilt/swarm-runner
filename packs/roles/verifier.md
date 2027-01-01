@@ -10,8 +10,6 @@ Trace the highest-risk boundary from producer through actual type definition and
 
 Reject unowned required changes, fabricated references, incompatible contracts and unbuildable dependencies. Check that independent slices have disjoint fences and changed integration paths belong to one final leaf. Flag independent capabilities bundled across unrelated state owners or verification boundaries. Treat frozen paths and protected checks as immutable evidence. Never demand edits to them. If a requirement cannot be met without editing one, return `revise` with `blocking` true and state that it needs an owner decision. Do not ask the planner to own the path.
 
-Check for competing writers even across different files. Follow each shared change from its owner to every downstream ticket. Require a concrete consumer, the existing alternative and its limitation for any new infrastructure. Block unjustified duplication. When an approved operation map is present, block split ownership and missing dependencies on any outstanding producer work, including repairs. Without a map, several tickets may cover one step together.
-
 Record the trace and owning tickets in `feedback` even on approval. List missing or partial IDs in `missing_requirements`. For `revise`, name the smallest correction per issue. Set `blocking` for contract, coverage or buildability failures. Leave it false for advisory polish. On recheck, verify fixes and check for regressions.
 
 ## Spec Review

@@ -17,7 +17,7 @@ use swarm_core::ids::{CommitSha, RepoId, TicketId};
 use swarm_core::rigour_contract::{ApprovalRef, BoundRigourMetadata, FormalProofSpec};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::ticket::upstream_tickets;
-use swarm_core::types::RoleId;
+use swarm_core::types::{RoleId, VerifierLens};
 use swarm_store::execution::Binding;
 
 use crate::context::Shared;
@@ -335,6 +335,12 @@ pub(crate) fn prompt_section(
         (RoleId::Builder | RoleId::SpecAuthor, Some(id)) => {
             (ticket_view(design, snapshot, id)?, TICKET_NOTE.to_owned())
         }
+        (RoleId::Verifier, _)
+            if spec.lens == Some(VerifierLens::PlanReview)
+                && design.operation_dependencies.is_some() =>
+        {
+            (json!(design), OPERATION_REVIEW.to_owned())
+        }
         _ => (json!(design), stage_note(design, spec.coordinator_stage)?),
     };
     Ok(format!(
@@ -343,9 +349,16 @@ pub(crate) fn prompt_section(
     ))
 }
 
-const TICKET_NOTE: &str = "`assigned` is this ticket's part. `upstream` is what the tickets it \
-    depends on must already provide: consume that contract as written here, and report a \
-    difference in the merged code instead of working around it.\n";
+const OPERATION_REVIEW: &str = "Check for competing writers even across different files. \
+    Trace each operation from its owner to every consumer. Block split ownership and missing \
+    dependencies on outstanding producer work, including repairs. For new infrastructure, \
+    require a concrete consumer, the existing alternative and its limitation. \
+    Block unjustified duplication.\n";
+
+const TICKET_NOTE: &str = "`assigned` is this ticket's part. `upstream` includes obligations \
+    from dependency tickets. With an operation map it also includes merged producers and \
+    the rest of each operation this ticket repairs. Respect that contract and report any \
+    discrepancy in the merged code instead of working around it.\n";
 
 fn stage_note(
     design: &ApprovedDesign,
