@@ -256,3 +256,98 @@ async fn a_moved_base_starts_no_run_and_keeps_the_open_work() -> Res<()> {
     e.svc.shutdown().await;
     Ok(())
 }
+
+/// `all` plus `apr-2`: the same batch approved again as `rev-2` on `e.base`, replacing `apr-1`.
+fn with_renewal(e: &Env, mut all: Value) -> Res<Value> {
+    let mut renewed = e.with_design(&e.entry())?;
+    let mut approval = renewed["approvals"]["apr-1"].take();
+    approval["approval_ref"] = json!("apr-2");
+    approval["supersedes_approval_ref"] = json!("apr-1");
+    approval["design_revision"] = json!("rev-2");
+    approval["delivery_scope"]["design_revision"] = json!("rev-2");
+    all["approvals"]["apr-2"] = approval;
+    all["approved_designs"]["apr-2"] = renewed["approved_designs"]["apr-1"].take();
+    Ok(all)
+}
+
+/// Asks for the renewed batch through `issue`, on `e.base`.
+fn renewal(e: &Env, issue: &str, n: u32) -> Value {
+    let mut request = attempt(e, n);
+    request["issue_uuid"] = json!(issue);
+    request["approval_ref"] = json!("apr-2");
+    for key in ["brief_revision", "design_revision"] {
+        request[key] = json!("rev-2");
+    }
+    request
+}
+
+/// A replacement refused before dispatch keeps its key but not the batch. Once the owner approves
+/// the batch again on the new base, that approval recovers the work and the old key never can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewed_approval_recovers_work_after_a_moved_base_denial() -> Res<()> {
+    use super::env::ISSUE_A;
+
+    // The first case is the control: the same renewal with no denied replacement before it.
+    for (issue, denied) in [(ISSUE_A, false), (ISSUE_A, true), (ISSUE_B, true)] {
+        let case = format!("through {issue}, denied first: {denied}");
+        let (mut e, prior) = cancelled_with_open_work().await?;
+        let (old_base, old_request) = (e.base.clone(), attempt(&e, 2));
+        let old_inventory = e.with_design(&e.entry())?;
+        let turns = e.driver.requests().len();
+        git(
+            &e.repo,
+            &["commit", "-q", "--allow-empty", "-m", "moved on"],
+        )?;
+        let new_base = git(&e.repo, &["rev-parse", "HEAD"])?;
+        if denied {
+            let started = readmit(&e, &prior, old_request.clone()).await?;
+            assert_eq!(started, None, "launched from a stale base {case}");
+        }
+        e.restart().await?;
+        if denied {
+            let started = readmit(&e, &prior, old_request.clone()).await?;
+            assert_eq!(started, None, "a restart released the old key {case}");
+        }
+        assert_eq!(runs(&e).await?, 1, "{case}");
+        assert_eq!(e.driver.requests().len(), turns, "{case}");
+        let kept = e.svc.engine().snapshot(&prior.run_id).await?;
+        assert_eq!(debts(&kept), debts(&prior), "{case}");
+
+        // The old grant stays active, so only the batch's history can refuse the old key.
+        e.base.clone_from(&new_base);
+        e.save_inventory(&with_renewal(&e, old_inventory)?)?;
+        let id = readmit(&e, &prior, renewal(&e, issue, 1)).await?;
+        let id = id.ok_or_else(|| format!("the renewal was refused {case}"))?;
+        let again = readmit(&e, &prior, renewal(&e, issue, 1)).await?;
+        assert_eq!(again.as_ref(), Some(&id), "a duplicate moved {case}");
+        let binding = e.binding(&id).await?;
+        assert_eq!(
+            binding.policy["predecessor_run_id"],
+            json!(prior.run_id),
+            "{case}"
+        );
+        let design = binding.approved_design()?.ok_or("unbound")?;
+        assert_eq!(design.approval_ref.as_str(), "apr-2", "{case}");
+        // Both issues and every requirement, on the new base.
+        assert_eq!(serde_json::to_value(design.source())?, e.source(), "{case}");
+
+        // The old key starts nothing while the renewed run lives, nor after it ends, even with
+        // the checkout back on the base it was approved for.
+        let started = readmit(&e, &prior, old_request.clone()).await?;
+        assert_eq!(started, None, "the old key launched beside {id} {case}");
+        let last = cancel(&e, &id).await?;
+        git(&e.repo, &["reset", "-q", "--hard", &old_base])?;
+        let started = readmit(&e, &last, old_request).await?;
+        assert_eq!(started, None, "the old key launched after {id} {case}");
+
+        // Nor does it hold up the renewed line, which still owes everything.
+        git(&e.repo, &["reset", "-q", "--hard", &new_base])?;
+        let next = readmit(&e, &last, renewal(&e, issue, 2)).await?;
+        let next = next.ok_or_else(|| format!("the old key blocked the next attempt {case}"))?;
+        let bound = e.binding(&next).await?.policy["predecessor_run_id"].clone();
+        assert_eq!(bound, json!(last.run_id), "{case}");
+        assert_eq!(runs(&e).await?, 3, "{case}");
+        e.svc.shutdown().await;
+    }
+    Ok(())
+}
