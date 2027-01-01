@@ -351,3 +351,99 @@ async fn a_renewed_approval_recovers_work_after_a_moved_base_denial() -> Res<()>
     }
     Ok(())
 }
+
+/// Moves the checkout on by one commit and returns the new head.
+fn move_head(e: &Env) -> Res<String> {
+    git(
+        &e.repo,
+        &["commit", "-q", "--allow-empty", "-m", "moved on"],
+    )?;
+    git(&e.repo, &["rev-parse", "HEAD"])
+}
+
+/// `all` plus `apr-3`: the same batch approved as `rev-3` on `e.base`, replacing `replaces`.
+fn with_second_renewal(e: &Env, mut all: Value, replaces: &str) -> Res<Value> {
+    let mut renewed = with_renewal(e, e.with_design(&e.entry())?)?;
+    let mut approval = renewed["approvals"]["apr-2"].take();
+    approval["approval_ref"] = json!("apr-3");
+    approval["supersedes_approval_ref"] = json!(replaces);
+    approval["design_revision"] = json!("rev-3");
+    approval["delivery_scope"]["design_revision"] = json!("rev-3");
+    all["approvals"]["apr-3"] = approval;
+    all["approved_designs"]["apr-3"] = renewed["approved_designs"]["apr-2"].take();
+    Ok(all)
+}
+
+/// `request` starts no run, and the Hub records a denial rather than only refusing it.
+async fn assert_denied(e: &Env, prior: &RunSnapshot, request: &Value) -> Res<()> {
+    use swarm_engine::execution::AdmitRunRequest;
+
+    assert_eq!(readmit(e, prior, request.clone()).await?, None);
+    let key = serde_json::from_value::<AdmitRunRequest>(request.clone())?.claim_key()?;
+    let hub = e.svc.engine().hub();
+    let record = hub.execution_read(move |r| r.by_key(&key)).await?;
+    let record = record.ok_or("the denial kept no claim")?;
+    assert_eq!(record.state.outcomes["admission:denied"], json!(true));
+    Ok(())
+}
+
+/// The base can move again before a renewal starts. Only an approval that replaces the latest
+/// denied one recovers the work, and it still recovers it from the run that did the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twice_denied_batch_is_recovered_only_by_the_latest_approval() -> Res<()> {
+    use super::env::ISSUE_A;
+
+    let (mut e, prior) = cancelled_with_open_work().await?;
+    let turns = e.driver.requests().len();
+    let first = (e.base.clone(), attempt(&e, 2));
+    let inventory = e.with_design(&e.entry())?;
+    e.base = move_head(&e)?;
+    assert_denied(&e, &prior, &first.1).await?;
+
+    let inventory = with_renewal(&e, inventory)?;
+    e.save_inventory(&inventory)?;
+    let second = (e.base.clone(), renewal(&e, ISSUE_A, 1));
+    e.base = move_head(&e)?;
+    assert_denied(&e, &prior, &second.1).await?;
+    e.restart().await?;
+    for (base, request) in [&first, &second] {
+        let started = readmit(&e, &prior, request.clone()).await?;
+        assert_eq!(started, None, "a restart released the key for {base}");
+    }
+
+    let mut third = renewal(&e, ISSUE_B, 1);
+    third["approval_ref"] = json!("apr-3");
+    for key in ["brief_revision", "design_revision"] {
+        third[key] = json!("rev-3");
+    }
+    // The control: one request, and a grant that differs only in the approval it replaces.
+    e.save_inventory(&with_second_renewal(&e, inventory.clone(), "apr-1")?)?;
+    let skipped = readmit(&e, &prior, third.clone()).await?;
+    assert_eq!(skipped, None, "apr-3 skipped the denied apr-2");
+    assert_eq!(e.driver.requests().len(), turns);
+
+    e.save_inventory(&with_second_renewal(&e, inventory, "apr-2")?)?;
+    let id = readmit(&e, &prior, third.clone()).await?;
+    let id = id.ok_or("the second renewal was refused")?;
+    let again = readmit(&e, &prior, third.clone()).await?;
+    assert_eq!(again.as_ref(), Some(&id), "a duplicate moved");
+    let binding = e.binding(&id).await?;
+    assert_eq!(binding.policy["predecessor_run_id"], json!(prior.run_id));
+    let design = binding.approved_design()?.ok_or("unbound")?;
+    assert_eq!(design.approval_ref.as_str(), "apr-3");
+    assert_eq!(serde_json::to_value(design.source())?, e.source());
+
+    // Each old grant is still active, so on its own base only the history can refuse its key.
+    let last = cancel(&e, &id).await?;
+    e.restart().await?;
+    for (base, request) in [first, second] {
+        git(&e.repo, &["reset", "-q", "--hard", &base])?;
+        let started = readmit(&e, &last, request).await?;
+        assert_eq!(started, None, "the old key for {base} launched after {id}");
+    }
+    git(&e.repo, &["reset", "-q", "--hard", &e.base])?;
+    assert_eq!(e.admit(third).await?, id, "a replay left its own run");
+    assert_eq!(runs(&e).await?, 2);
+    e.svc.shutdown().await;
+    Ok(())
+}
