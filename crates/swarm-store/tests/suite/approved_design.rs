@@ -241,3 +241,133 @@ async fn a_run_database_fixes_the_design_at_its_first_save() -> TestResult {
     );
     Ok(())
 }
+
+use crate::admission::assert_rejected_without_claim;
+use swarm_store::HubStore;
+
+const ISSUE_B: &str = "22222222-2222-4222-8222-222222222222";
+const ISSUE_C: &str = "33333333-3333-4333-8333-333333333333";
+const ISSUE_D: &str = "44444444-4444-4444-8444-444444444444";
+
+/// A claim on `issues` under its own approval, admitted through `primary`.
+fn scoped(
+    id: &str,
+    primary: &str,
+    issues: &[&str],
+    approval: &str,
+    supersedes: Option<&str>,
+) -> Res<Binding> {
+    let mut binding = claim(id, approval, approval, supersedes)?;
+    let mut scope = json!({});
+    for issue in issues {
+        // Requirement IDs are unique across a delivery scope.
+        scope[*issue] = json!([format!("R{}", &issue[..1])]);
+    }
+    binding.identity["issue_uuid"] = json!(primary);
+    binding.policy["issue_requirements"] = scope.clone();
+    binding.policy["rigour_binding"]["delivery_scope"]["issues"] = scope;
+    let bound = binding.rigour_binding()?.and_then(|m| m.delivery_scope);
+    assert!(bound.is_some_and(|s| s.valid(Rigour::Formal)), "{id}");
+    Ok(binding)
+}
+
+/// Keeps the issue list a caller can send, without the scope the owner approved.
+fn untrusted(mut binding: Binding) -> Binding {
+    binding.policy["rigour_binding"]["delivery_scope"] = Value::Null;
+    binding
+}
+
+/// Claims `binding` and records its run as finished.
+async fn finish(hub: &HubStore, binding: Binding) -> TestResult {
+    let id = binding.run_id.clone();
+    hub.claim_admission(binding).await?;
+    let template = format!("template-{}", id.as_str());
+    let meta = plain_meta(Rigour::Formal);
+    seed_terminal(hub, &template, &template, Some(&meta), Rigour::Formal).await?;
+    let mut run = hub.get_run(&RunId::parse(&template)?).await?.ok_or("run")?;
+    run.id = id;
+    hub.create_run(&run).await?;
+    Ok(())
+}
+
+/// Admits `binding` as a new claim and returns the predecessor the database now holds for it.
+async fn admitted(hub: &HubStore, binding: Binding) -> Res<Value> {
+    let key = binding.claim_key.clone();
+    let (stored, fresh) = hub.claim_admission(binding).await?;
+    assert!(fresh, "{key}");
+    let saved = hub.execution_read(move |r| r.by_key(&key)).await?;
+    assert_eq!(saved.ok_or("claim not saved")?.binding, stored);
+    Ok(stored.policy["predecessor_run_id"].clone())
+}
+
+#[tokio::test]
+async fn any_issue_of_an_approved_scope_recovers_its_run_or_starts_nothing() -> TestResult {
+    for (primary, scope) in [
+        (ISSUE, [ISSUE, ISSUE_B]),
+        (ISSUE_B, [ISSUE_B, ISSUE_C]),
+        (ISSUE_C, [ISSUE_B, ISSUE_C]),
+    ] {
+        let (_dir, hub) = open_hub().await?;
+        let first = scoped("run-1", ISSUE, &[ISSUE, ISSUE_B], "apr-1", None)?;
+        finish(&hub, first).await?;
+        let unrelated = scoped("run-d", ISSUE_D, &[ISSUE_D], "apr-d", None)?;
+        assert_eq!(admitted(&hub, unrelated).await?, Value::Null);
+
+        let silent = scoped("silent", primary, &scope, "apr-2", None)?;
+        assert_rejected_without_claim(&hub, silent).await?;
+        let next = scoped("run-2", primary, &scope, "apr-2", Some("apr-1"))?;
+        match admitted(&hub, next.clone()).await {
+            Ok(predecessor) => assert_eq!(predecessor, "run-1", "{primary} started clean"),
+            // Only the original primary issue must recover. Another may be refused instead.
+            Err(error) if primary == ISSUE => return Err(error),
+            Err(_) => assert_rejected_without_claim(&hub, next).await?,
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_requested_issue_list_gains_no_authority_over_another_run() -> TestResult {
+    let (_dir, hub) = open_hub().await?;
+    let first = scoped("run-1", ISSUE, &[ISSUE, ISSUE_B], "apr-1", None)?;
+    finish(&hub, untrusted(first)).await?;
+
+    // The finished run only listed B, so it does not own B.
+    let owner = scoped("run-b", ISSUE_B, &[ISSUE_B, ISSUE_C], "apr-2", None)?;
+    assert_eq!(admitted(&hub, owner).await?, Value::Null);
+    // Listing A does not let D take over A's run, whether inferred or named.
+    let listed = scoped("named", ISSUE_D, &[ISSUE, ISSUE_D], "apr-3", Some("apr-1"))?;
+    let mut named = untrusted(listed);
+    named.policy["predecessor_run_id"] = json!("run-1");
+    assert_rejected_without_claim(&hub, named).await?;
+    let listed = scoped("run-d", ISSUE_D, &[ISSUE, ISSUE_D], "apr-4", None)?;
+    assert_eq!(admitted(&hub, untrusted(listed)).await?, Value::Null);
+
+    let recovered = scoped("run-2", ISSUE, &[ISSUE], "apr-5", Some("apr-1"))?;
+    assert_eq!(admitted(&hub, recovered).await?, "run-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_scope_cannot_replace_two_separate_runs_by_picking_either() -> TestResult {
+    let (_dir, hub) = open_hub().await?;
+    finish(&hub, scoped("run-a", ISSUE, &[ISSUE], "apr-a", None)?).await?;
+    finish(&hub, scoped("run-b", ISSUE_B, &[ISSUE_B], "apr-b", None)?).await?;
+
+    for (primary, old, run) in [(ISSUE, "apr-a", "run-a"), (ISSUE_B, "apr-b", "run-b")] {
+        let both = [ISSUE, ISSUE_B];
+        let inferred = scoped("merged", primary, &both, "apr-c", Some(old))?;
+        let mut named = inferred.clone();
+        named.policy["predecessor_run_id"] = json!(run);
+        assert_rejected_without_claim(&hub, inferred).await?;
+        assert_rejected_without_claim(&hub, named).await?;
+    }
+
+    // Each run is still recoverable alone, so only the merge was refused.
+    let mut named = scoped("next-a", ISSUE, &[ISSUE], "apr-a2", Some("apr-a"))?;
+    named.policy["predecessor_run_id"] = json!("run-a");
+    assert_eq!(admitted(&hub, named).await?, "run-a");
+    let inferred = scoped("next-b", ISSUE_B, &[ISSUE_B], "apr-b2", Some("apr-b"))?;
+    assert_eq!(admitted(&hub, inferred).await?, "run-b");
+    Ok(())
+}
