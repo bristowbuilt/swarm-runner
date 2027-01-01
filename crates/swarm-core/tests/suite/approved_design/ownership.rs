@@ -403,3 +403,179 @@ fn an_explicit_null_map_is_not_an_absent_one() -> R {
     assert!(mapped(grouped(), Value::Null).is_err(), "accepted null");
     Ok(())
 }
+
+/// A running snapshot of this plan with every ticket merged.
+fn settled(design: &ApprovedDesign, tickets: Vec<Ticket>) -> R<swarm_core::scheduler::RunSnapshot> {
+    let mut snap = planning(design)?;
+    adv(&mut snap, SchedulerEvent::PlanSubmitted { tickets })?;
+    for ticket in &mut snap.tickets {
+        ticket.state = TicketState::Merged;
+    }
+    Ok(snap)
+}
+
+fn append(ticket: &Ticket) -> SchedulerEvent {
+    let tickets = vec![ticket.clone()];
+    SchedulerEvent::TicketsAppended { tickets }
+}
+
+/// Appends one repair after its upstream merged, then reads what the scheduler stored.
+fn upstream_after_append(d: &ApprovedDesign, plan: Vec<Ticket>, fix: &Ticket) -> R<Vec<String>> {
+    let mut snap = settled(d, plan)?;
+    adv(&mut snap, append(fix))?;
+    let stored = snap.tickets.last().ok_or("no repair ticket")?;
+    assert_eq!(stored.id, fix.id);
+    assert_eq!(stored.depends_on, [], "edges to merged tickets remain");
+    let upstream = d.upstream_requirements(stored);
+    Ok(upstream.into_iter().map(str::to_owned).collect())
+}
+
+#[test]
+fn a_repair_keeps_upstream_requirements_it_also_covers() -> R {
+    // `tests` and `rows` both build A-R1, so either one's repair shares it with its producer.
+    let d = mapped(
+        design(),
+        json!({"tests": [], "rows": ["tests"], "empty": ["rows"]}),
+    )?;
+    let plan = fan_in(&d, &["tests"], &["rows"])?;
+    let fix = work(&d, "fix", &["src/a.rs"], RULES, &["tests", "rows"])?;
+    // A-R2 is only its own, so it is not upstream.
+    assert_eq!(upstream_after_append(&d, plan, &fix)?, ["A-R1"]);
+
+    let d = mapped(
+        design(),
+        json!({"rows": [], "tests": ["rows"], "empty": ["tests"]}),
+    )?;
+    let mut plan = fan_in(&d, &[], &["tests"])?;
+    plan[0].depends_on = vec![tid("rows")?];
+    for fix in [
+        work(&d, "fix", &["tests/a.rs"], &["A-R1"], &["rows", "tests"])?,
+        // `empty` reaches A-R2 only through `tests`.
+        empty(&d, "fix", &["tests", "empty"])?,
+    ] {
+        let upstream = upstream_after_append(&d, plan.clone(), &fix)?;
+        assert_eq!(upstream, ["A-R1", "A-R2"], "{:?}", fix.owned_paths);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_partial_repair_receives_the_rest_of_its_operation() -> R {
+    let d = owned()?;
+    let first = mapped(grouped(), json!({"empty": [], "rows": ["empty"]}))?;
+    let after_rows = pair(&d, &[], &["rows"])?;
+    let after_empty = pair(&first, &["empty"], &[])?;
+    let proof = work(&d, "fix", &["tests/a.rs"], &["A-R1"], &["rows"])?;
+    let code = work(&d, "fix", &["src/a.rs"], &["A-R2"], &["rows"])?;
+    let whole = rows(&d, "fix", &["rows"])?;
+    for (name, design, plan, fix, want) in [
+        ("proof", &d, &after_rows, &proof, "A-R2"),
+        ("code", &d, &after_rows, &code, "A-R1"),
+        ("whole", &d, &after_rows, &whole, ""),
+        // B-R1 was unrelated above; here its operation is the producer.
+        ("producer", &first, &after_empty, &proof, "A-R2 B-R1"),
+    ] {
+        let upstream = upstream_after_append(design, plan.clone(), fix)?;
+        assert_eq!(upstream.join(" "), want, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_consumer_never_runs_beside_a_live_repair_of_its_producer() -> R {
+    let d = owned()?;
+    // Neither control orders `empty` after `rows`, so only that edge can refuse a plan.
+    let legacy = bind(source(), grouped())?;
+    let apart = mapped(grouped(), json!({"rows": [], "empty": []}))?;
+    let fix = |deps: &[&str]| work(&d, "fix", &["src/a.rs"], &["A-R1"], deps);
+    let proof = |deps: &[&str]| work(&d, "proof", &["tests/a.rs"], &["A-R1"], deps);
+    let both = |deps: &[&str]| {
+        let paths = ["src/a.rs", "src/b.rs"];
+        work(&d, "both", &paths, &["A-R1", "B-R1"], deps)
+    };
+    let live = |deps: &[&str]| empty(&d, "empty", deps);
+    let again = |deps: &[&str]| empty(&d, "empty-fix", deps);
+    let whole = |deps: &[&str]| rows(&d, "whole", deps);
+    let ended = |mut ticket: Ticket, state| {
+        ticket.state = state;
+        ticket
+    };
+    let holder = rows(&d, "rows", &[])?;
+    let done = ended(holder.clone(), TicketState::Merged);
+    let used = ended(live(&[])?, TicketState::Merged);
+    let (held, merged, past) = (|| holder.clone(), || done.clone(), || used.clone());
+
+    for (name, tickets) in [
+        (
+            "live holder",
+            vec![held(), fix(&["rows"])?, live(&["rows"])?],
+        ),
+        ("whole", vec![held(), whole(&["rows"])?, live(&["rows"])?]),
+        ("merged holder", vec![merged(), fix(&[])?, live(&[])?]),
+        ("merged, whole", vec![merged(), whole(&[])?, live(&[])?]),
+        (
+            "consumer repair",
+            vec![merged(), past(), fix(&[])?, again(&[])?],
+        ),
+        (
+            "follows only the first of two repairs",
+            vec![merged(), fix(&[])?, proof(&["fix"])?, live(&["fix"])?],
+        ),
+    ] {
+        for control in [&legacy, &apart] {
+            control
+                .check_plan(&tickets)
+                .map_err(|e| format!("{name} control: {e}"))?;
+        }
+        assert!(d.check_plan(&tickets).is_err(), "accepted {name}");
+    }
+
+    let merged_fix = ended(fix(&[])?, TicketState::Merged);
+    let dropped_fix = ended(fix(&[])?, TicketState::Cancelled);
+    for (name, tickets) in [
+        ("direct", vec![merged(), fix(&[])?, live(&["fix"])?]),
+        (
+            "repair",
+            vec![merged(), past(), fix(&[])?, again(&["fix"])?],
+        ),
+        (
+            "transitive",
+            vec![merged(), fix(&[])?, proof(&["fix"])?, live(&["proof"])?],
+        ),
+        ("together, merged holder", vec![merged(), both(&[])?]),
+        ("together, live holder", vec![held(), both(&["rows"])?]),
+        ("merged consumer", vec![merged(), past(), fix(&[])?]),
+        ("merged repair", vec![merged(), merged_fix, live(&[])?]),
+        ("cancelled repair", vec![merged(), dropped_fix, live(&[])?]),
+    ] {
+        d.check_plan(&tickets).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_scheduler_refuses_an_appended_repair_beside_its_producer_or_consumer() -> R {
+    let (d, legacy) = (owned()?, bind(source(), grouped())?);
+    let producer = work(&d, "code-fix", &["src/a.rs"], RULES, &["rows"])?;
+    let consumer = empty(&d, "empty-fix", &["rows", "empty"])?;
+    let plan = pair(&d, &[], &["rows"])?;
+    for (first, second) in [(&producer, &consumer), (&consumer, &producer)] {
+        let mut old = settled(&legacy, plan.clone())?;
+        adv(&mut old, append(first))?;
+        adv(&mut old, append(second))?;
+
+        let mut snap = settled(&d, plan.clone())?;
+        adv(&mut snap, append(first))?;
+        let before = snap.clone();
+        assert!(adv(&mut snap, append(second)).is_err(), "{:?}", second.id);
+        assert_eq!(snap, before);
+    }
+
+    let mut snap = settled(&d, plan)?;
+    adv(&mut snap, append(&producer))?;
+    let ordered = empty(&d, "empty-fix", &["rows", "empty", "code-fix"])?;
+    adv(&mut snap, append(&ordered))?;
+    let last = snap.tickets.last().ok_or("no repair ticket")?;
+    assert_eq!(last.depends_on, [tid("code-fix")?]);
+    Ok(())
+}

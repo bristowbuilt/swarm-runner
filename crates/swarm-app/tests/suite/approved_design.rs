@@ -4,6 +4,7 @@
 
 mod env;
 mod handoffs;
+mod replacement;
 
 use std::path::Path;
 
