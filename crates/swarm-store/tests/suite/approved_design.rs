@@ -630,3 +630,102 @@ async fn a_renewal_naming_the_wrong_predecessor_changes_nothing() -> TestResult 
     }
     Ok(())
 }
+
+/// Reserves and releases the claim's scope, leaving neither a run nor a recorded denial.
+async fn abandon(hub: &HubStore, stored: &Binding) -> TestResult {
+    let target = stored.clone();
+    hub.execution_write(move |w| {
+        let resource = format!("scope:{}", target.run_id.as_str());
+        let lease = w.reserve(&target, &resource, 0, i64::MAX)?;
+        w.release(&lease)
+    })
+    .await?;
+    Ok(())
+}
+
+async fn assert_cannot_dispatch(hub: &HubStore, request: Binding, stage: &str) {
+    let key = request.claim_key.clone();
+    let again = hub.claim_admission(request).await;
+    assert!(!matches!(again, Ok((_, true))), "{stage}: {key} dispatched");
+}
+
+/// Admits `next` after `run-1`, then checks that its exact replay starts nothing.
+async fn assert_continues_run_1(hub: &HubStore, next: Binding) -> Res<Binding> {
+    let (stored, fresh) = hub.claim_admission(next.clone()).await?;
+    assert!(fresh, "{}", next.claim_key);
+    assert_eq!(stored.run_id, next.run_id);
+    assert_eq!(stored.policy["predecessor_run_id"], "run-1");
+    let replay = hub.claim_admission(next).await?;
+    assert_eq!(replay, (stored.clone(), false));
+    Ok(stored)
+}
+
+#[tokio::test]
+async fn an_abandoned_renewal_does_not_reopen_the_approval_it_replaced() -> TestResult {
+    for (primary, retry) in [(ISSUE, ISSUE_B), (ISSUE_B, ISSUE), (ISSUE, ISSUE)] {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        deny(&hub, &old).await?;
+        let renewed = assert_continues_run_1(&hub, renewal(primary)?).await?;
+        abandon(&hub, &renewed).await?;
+
+        assert_old_attempt_is_closed(&hub, "renewal abandoned").await?;
+        for issue in BATCH {
+            for base in ["a", "b"] {
+                let fork = scoped("fork", issue, &BATCH, "apr-1", None)?;
+                assert_rejected_without_claim(&hub, on_base(fork, base)).await?;
+            }
+        }
+
+        // The approved renewal is still usable under a new key, through either issue.
+        let again = |id: &str, issue: &str| {
+            scoped(id, issue, &BATCH, "apr-2", Some("apr-1")).map(|next| on_base(next, "b"))
+        };
+        assert_continues_run_1(&hub, again("run-4", retry)?).await?;
+        assert_old_attempt_is_closed(&hub, "renewal retried").await?;
+        assert_cannot_dispatch(&hub, renewal(primary)?, "renewal retried").await;
+        for issue in BATCH {
+            assert_rejected_without_claim(&hub, again("run-5", issue)?).await?;
+        }
+        assert_eq!(old_record(&hub).await?.binding, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_abandoned_second_renewal_reopens_no_earlier_approval() -> TestResult {
+    for (primary, retry) in [(ISSUE, ISSUE_B), (ISSUE_B, ISSUE)] {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        deny(&hub, &old).await?;
+        let second = assert_continues_run_1(&hub, renewal(retry)?).await?;
+        deny(&hub, &second).await?;
+        let latest = |id: &str, issue: &str| {
+            scoped(id, issue, &BATCH, "apr-3", Some("apr-2")).map(|next| on_base(next, "c"))
+        };
+        let third = assert_continues_run_1(&hub, latest("run-4", primary)?).await?;
+        abandon(&hub, &third).await?;
+
+        assert_old_attempt_is_closed(&hub, "second renewal abandoned").await?;
+        assert_cannot_dispatch(&hub, renewal(retry)?, "second renewal abandoned").await;
+        for issue in BATCH {
+            for (approval, supersedes, base) in [
+                ("apr-1", None, "a"),
+                ("apr-2", Some("apr-1"), "b"),
+                // The finished run used apr-1, but naming it skips the denied apr-2.
+                ("apr-3", Some("apr-1"), "c"),
+                ("apr-3", None, "c"),
+            ] {
+                let bad = scoped("bad", issue, &BATCH, approval, supersedes)?;
+                let refused = assert_rejected_without_claim(&hub, on_base(bad, base)).await;
+                refused.map_err(|e| format!("{issue} {approval} {supersedes:?}: {e}"))?;
+            }
+        }
+
+        assert_continues_run_1(&hub, latest("run-5", retry)?).await?;
+        assert_old_attempt_is_closed(&hub, "second renewal retried").await?;
+        for spent in [renewal(retry)?, latest("run-4", primary)?] {
+            assert_cannot_dispatch(&hub, spent, "second renewal retried").await;
+        }
+        assert_rejected_without_claim(&hub, latest("run-6", primary)?).await?;
+    }
+    Ok(())
+}
