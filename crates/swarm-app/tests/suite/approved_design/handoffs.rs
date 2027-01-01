@@ -169,7 +169,7 @@ async fn the_trusted_dependency_map_is_checked_bound_and_handed_off() -> Res<()>
     assert_eq!(find(&e.binding(&id).await?.policy, FIELD), Some(&graph()));
     let mut planning = e.prompts("coordinator");
     planning.retain(|p| !p.contains("tool `submit_spec_brief`"));
-    assert!(!planning.is_empty());
+    assert_ne!(planning, [] as [String; 0]);
     for prompt in planning {
         assert_eq!(find(&record(&prompt)?, FIELD), Some(&graph()));
     }
