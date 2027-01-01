@@ -27,13 +27,15 @@ without assuming fairness or guaranteeing eventual progress.
   also cover policy tightening during recovery.
 * **ApprovedRequirements (Q02)** admits two issues with R1 and R2 on one
   and R3 on the other. The original 51 states cover a design without an
-  operation map. With a map, the model considers 192 allocations of three
-  paths across two tickets and their possible orders. One ticket must hold
-  both producer paths. Any consumer must share a ticket with the producer
-  or follow it. Tickets sharing a path must be ordered. The 32 accepted
-  layouts can reach completion. Only the approved revision, issue sets
-  and operation map can survive review, planning, handoff, resume and fix.
-  Rust tests also exercise transitive dependencies and merged tickets.
+  operation map. Two maps each exercise 192 layouts of three paths across
+  two outstanding tickets. Both require one ticket to hold the two producer
+  paths and order any shared work. The independent map accepts 46 layouts.
+  With a dependency, each consumer must include or follow every contributor
+  to its producer, even one repairing only part of it. This accepts 20 layouts.
+  All accepted layouts can reach completion. The model checks that the revision,
+  requirements and operation map survive planning, handoff, resume and fixes.
+  It does not model later appends, merged or cancelled tickets, or longer chains.
+  Rust tests cover those cases and the requirement text sent after an append.
 * **DeliveryReceipt (Q05)** builds a receipt from one of 17 inputs (clean
   or one of 16 defects). Full checks, spec tests and the formal project
   check must all pass. Failed or skipped checks and unapproved reviews
@@ -103,7 +105,7 @@ ApprovedRequirements ApprovalImmutable RewriteApproval
 ApprovedRequirements OverlayImmutable ReplaceApprovedGraph TrustPlanGraph ReplaceResumeGraph
 ApprovedRequirements BuildingOwnerWhole SplitBuildingOwner
 ApprovedRequirements HoldersOrdered UnorderedHolder
-ApprovedRequirements UpstreamPresent MissingUpstream
+ApprovedRequirements UpstreamPresent MissingUpstream OneWholeProducer
 ApprovedRequirements PlanComplete DropRequirement InventRequirement SwapIssues
 ApprovedRequirements HandoffFaithful TruncateResume SubstituteFixRev
 DeliveryReceipt DeliverySound BaselineCheck DegradedCouncil ReducedCouncil UnresolvedBlocker PendingDecision AcceptFailedCheck
@@ -144,16 +146,16 @@ worker handoffs for these operation constraints.
 
 | Discovered pair | Generated | Distinct | Reachable success |
 | --- | ---: | ---: | --- |
-| ApprovedRequirements.tla + ApprovedRequirements.cfg | 2425 | 1620 | Fixed with approval, brief, plan and handoff equal to admission |
+| ApprovedRequirements.tla + ApprovedRequirements.cfg | 4885 | 3261 | Fixed with approval, brief, plan and handoff equal to admission |
 | DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | landed at h1/t1, h2/t2 and h2/t1 |
 | RigourFloor.tla + RigourFloor.cfg | 1182 | 772 | Launched, Replayed, Retried, Recovered, Replaced, Restored and Held in the state dump |
 
-All seven success probes above failed as intended. All **36 fault runs**
+All seven success probes above failed as intended. All **37 fault runs**
 exited nonzero with the invariant named in the `FAULTS` table and a trace
 from TLC. RecoverWeaker first violated NoDowngrade.
-RewriteApproval failed at PreparingBrief, the three plan faults at Accepted and
+RewriteApproval failed at PreparingBrief, the requirement assignment faults at Accepted and
 the handoff faults at Resumed and Fixed respectively. All 16 receipt faults
-failed at authorized, before landing. All 43 counterexamples included
+failed at authorized, before landing. All 44 counterexamples included
 `State 2:`. There were zero unexpected passes and zero deadlocks.
 
 ### Repeatable documentation checks
@@ -205,9 +207,9 @@ the repository limits and fixture checks.
 ...     script = doc.split("```sh\n", 1)[1].split("```", 1)[0]
 ...     output = subprocess.check_output(["sh"], input=script, text=True)
 ...     assert output.count("No error has been found") == 4
-...     for generated, count in ((2425, 1620), (210, 159), (1182, 772)):
+...     for generated, count in ((4885, 3261), (210, 159), (1182, 772)):
 ...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
-...     assert output.count("State 2:") == 43
+...     assert output.count("State 2:") == 44
 >>> test_tlc_evidence()
 >>> def test_repository_checks():
 ...     import json

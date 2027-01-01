@@ -7,6 +7,7 @@ ASSUME assertPositiveConfig
     \/ Fault \in {"RewriteApproval", "DropRequirement", "InventRequirement",
                   "SwapIssues", "TruncateResume", "SubstituteFixRev",
                   "SplitBuildingOwner", "UnorderedHolder", "MissingUpstream",
+                  "OneWholeProducer",
                   "ReplaceApprovedGraph", "TrustPlanGraph", "ReplaceResumeGraph"}
 
 \* One ticket per issue. Swapping the sets preserves their union.
@@ -16,10 +17,14 @@ Truncate(d) == [d EXCEPT !.requirements.a = @ \ {"R2"}]
 ChangeRev(d) == [d EXCEPT !.design_rev = "v2"]
 Absent == [i \in {} |-> i]
 
-\* Optional overlay. One ticket must build p1 and p2. Work on p3 needs that
-\* ticket upstream unless it is the same ticket.
+\* Optional overlay. One ticket must build p1 and p2. Every ticket touching
+\* either path, even for a partial repair, must be upstream of work on p3
+\* unless it is the same ticket.
 Graph == [build |-> [paths |-> {"p1", "p2"}, after |-> {}],
           use |-> [paths |-> {"p3"}, after |-> {"build"}]]
+\* No consumer edge. With Graph, the consumer rule already orders every shared
+\* path, so only this map tests that requirement on its own.
+Independent == [Graph EXCEPT !.use.after = {}]
 LooseGraph == [build |-> [paths |-> {"p1"}, after |-> {}],
                use |-> [paths |-> {"p3"}, after |-> {}]]
 Base(d) == [design_rev |-> d.design_rev, requirements |-> d.requirements]
@@ -32,6 +37,7 @@ Regraph(d) == IF GraphOf(d) = Absent THEN {} ELSE {Base(d), WithGraph(d, LooseGr
 
 \* Every assignment of three paths to zero, one or both tickets, with every
 \* acyclic dependency between the two. deps[t] names the tickets upstream of t.
+\* Both tickets are outstanding. With two, direct and transitive order agree.
 Tickets == {"a", "b"}
 Layouts == [holds : [Tickets -> SUBSET {"p1", "p2", "p3"}],
             deps : {[a |-> {}, b |-> {}], [a |-> {}, b |-> {"a"}], [a |-> {"b"}, b |-> {}]}]
@@ -49,7 +55,7 @@ vars == <<candidate, phase, approval, admitted, brief, plan, handoff, overlay, t
 Init ==
     /\ candidate = Absent
     /\ phase = "Approved"
-    /\ overlay \in {Absent, Graph}
+    /\ overlay \in {Absent, Graph, Independent}
     /\ tickets = Absent
     /\ approval = IF overlay = Absent THEN Approved ELSE WithGraph(Approved, overlay)
     /\ admitted = Absent
@@ -102,6 +108,7 @@ ReviewBrief ==
 TicketsAllowed(g) ==
     LET held(t) == tickets.holds[t]
         owners(op) == {t \in Tickets : g[op].paths \subseteq held(t)}
+        participants(op) == {t \in Tickets : g[op].paths \cap held(t) # {}}
         after(t, u) == u \in tickets.deps[t]
     IN g = Absent \/
        /\ \A op \in DOMAIN g :
@@ -110,10 +117,11 @@ TicketsAllowed(g) ==
               ELSE owners(op) # {}
        /\ Fault = "UnorderedHolder" \/ \A t, u \in Tickets :
               t = u \/ held(t) \cap held(u) = {} \/ after(t, u) \/ after(u, t)
-       /\ Fault = "MissingUpstream" \/ \A op \in DOMAIN g, t \in Tickets :
-              held(t) \cap g[op].paths # {} => \A up \in g[op].after :
-                  \* A missing owner is reported by the first conjunct.
-                  owners(up) = {} \/ \E o \in owners(up) : t = o \/ after(t, o)
+       /\ Fault = "MissingUpstream" \/ \A op \in DOMAIN g :
+              \A t \in participants(op), up \in g[op].after :
+                  IF Fault = "OneWholeProducer"
+                  THEN \E o \in owners(up) : t = o \/ after(t, o)
+                  ELSE \A p \in participants(up) : t = p \/ after(t, p)
 
 \* Check missing and extra requirements independently. A union-only
 \* comparison loses issue ownership even when every requirement survives.
@@ -201,13 +209,14 @@ HoldersOrdered ==
     Planned => \A p \in {"p1", "p2", "p3"} : \A t, u \in Holders(p) :
         t # u => t \in tickets.deps[u] \/ u \in tickets.deps[t]
 UpstreamPresent ==
-    Planned => \A t \in Holders("p3") :
-        (tickets.deps[t] \cup {t}) \cap Holders("p1") \cap Holders("p2") # {}
+    Planned /\ overlay = Graph => \A t \in Holders("p3") :
+        (Holders("p1") \cup Holders("p2")) \subseteq (tickets.deps[t] \cup {t})
 
 \* Check separately as an invariant to obtain a successful execution trace.
 NoCompletion == ~(phase = "Fixed" /\ approval = admitted /\ brief = admitted
                   /\ plan = admitted /\ handoff = admitted)
-NoSameTicketCompletion == NoCompletion \/ tickets # SameTicket
-NoOrderedCompletion == NoCompletion \/ tickets # Ordered
-NoSecondHolderCompletion == NoCompletion \/ tickets # OrderedSecondHolder
+NoGraphCompletion == NoCompletion \/ overlay # Graph
+NoSameTicketCompletion == NoGraphCompletion \/ tickets # SameTicket
+NoOrderedCompletion == NoGraphCompletion \/ tickets # Ordered
+NoSecondHolderCompletion == NoGraphCompletion \/ tickets # OrderedSecondHolder
 ====
