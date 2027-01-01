@@ -241,7 +241,12 @@ The approved record applies throughout the run.
   Blind judges get the obligations without IDs, issues or owners.
 * **Restart and replacement.** A stored run that differs from its claim does not resume. A
   replacement keeps the same design or uses a new approval whose `supersedes_approval_ref` names
-  the old one.
+  the old one. Within a workspace, admission checks the entire approved issue set,
+  even when another issue initiates the retry. A request without an approved scope
+  contributes only its primary issue. A caller's issue list cannot extend that scope.
+  Recovery needs one current predecessor. Two separate histories cannot be combined
+  by naming one of them. The existing checkpoint supplies unresolved findings, repair
+  attempts and spent fix rounds.
 
 Editing, removing or adding the entry of an approval in use holds its run. Restore the entry to
 continue, or start a new attempt under a new approval.

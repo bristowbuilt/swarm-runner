@@ -24,14 +24,25 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
         };
     };
     let successor = candidate.rigour_binding_or_legacy()?;
-    let sql = "WITH claims AS (
+    // Only the owner-bound scope can connect different primary issues. An unbound
+    // request's issue_requirements list grants no authority over other runs.
+    let issues = match &successor.delivery_scope {
+        Some(scope) => json!(scope.issues.keys().collect::<Vec<_>>()),
+        None => json!([issue]),
+    }
+    .to_string();
+    // Trace supersession across the workspace, including a later approval with
+    // a narrower scope. A single checkpoint cannot inherit two independent runs.
+    let sql = "WITH issues(id) AS (SELECT value FROM json_each(?2)),
+         claims AS (
          SELECT e.run_id, e.claim_key, e.binding_json, e.policy_json,
-                r.repo_id, r.state, r.rigour, r.rowid AS run_order,
+                r.repo_id, r.state, r.rigour,
+                json_extract(e.binding_json,'$.issue_uuid') AS primary_issue,
                 json_extract(e.binding_json,'$.repo_id') AS bound_repo,
                 json_extract(e.policy_json,'$.predecessor_run_id') AS predecessor
          FROM execution_claims e LEFT JOIN runs r ON r.id=e.run_id
          WHERE json_extract(e.binding_json,'$.workspace_id')=?1
-           AND json_extract(e.binding_json,'$.issue_uuid')=?2 AND e.run_id<>?3
+           AND e.run_id<>?3
            AND (r.id IS NOT NULL OR CASE
                 WHEN json_extract(e.state_json,'$.outcomes.admission:denied') IS 1
                 THEN json_extract(e.policy_json,'$.predecessor_run_id') IS NOT NULL
@@ -39,21 +50,29 @@ fn bind_previous(writer: &ExecutionWriter<'_>, candidate: &mut Binding) -> Resul
                                 WHERE resource='scope:'||e.run_id AND run_id IS NULL
                                   AND fence > COALESCE(json_extract(e.state_json,
                                       '$.outcomes.admission:prior_fence'),0))
-                END))
-         SELECT c.*,
-                EXISTS(SELECT 1 FROM execution_reservations WHERE run_id=c.run_id
-                       AND resource NOT GLOB 'execution-request:*') AS active,
-                EXISTS(SELECT 1 FROM claims WHERE predecessor=c.run_id) AS superseded
-         FROM claims c ORDER BY run_order IS NULL DESC, run_order DESC LIMIT 1";
+                END)),
+         matching AS (
+             SELECT c.*,
+                    NOT EXISTS(SELECT 1 FROM claims WHERE predecessor=c.run_id) AS current_run
+             FROM claims c
+             WHERE c.primary_issue IN issues OR EXISTS (
+                 SELECT 1 FROM json_each(c.policy_json,'$.rigour_binding.delivery_scope.issues')
+                 WHERE key IN issues
+             )
+         )
+         SELECT m.*, SUM(current_run) OVER () = 1 AS unambiguous,
+                EXISTS(SELECT 1 FROM execution_reservations WHERE run_id=m.run_id
+                       AND resource NOT GLOB 'execution-request:*') AS active
+         FROM matching m ORDER BY current_run DESC LIMIT 1";
     let previous = query_opt(
         writer.conn(),
         sql,
-        [workspace, issue, candidate.run_id.as_str()],
+        [workspace, &issues, candidate.run_id.as_str()],
         |row| {
             let cols = Cols::new(row, "runs");
             let repo = c["repo_id"].as_str().ok_or_else(conflict)?;
             if cols.bool("active")?
-                || cols.bool("superseded")?
+                || !cols.bool("unambiguous")?
                 || cols.text("repo_id").map_err(|_err| conflict())? != repo
                 || cols.text("bound_repo").map_err(|_err| conflict())? != repo
                 || !cols.en::<RunState>("state")?.is_terminal()
