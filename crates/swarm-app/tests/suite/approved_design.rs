@@ -3,6 +3,8 @@
 //! - Q02-R2: `handoffs_and_council_fixes_preserve_approved_assignments`
 
 mod env;
+mod handoffs;
+mod replacement;
 
 use std::path::Path;
 

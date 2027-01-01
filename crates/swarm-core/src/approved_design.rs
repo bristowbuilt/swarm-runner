@@ -4,6 +4,10 @@
 //! [`ApprovedDesign`]; briefs, plans, evidence and changed files are compared to that record
 //! and never to a coordinator's or worker's description of it.
 
+mod operations;
+
+pub use operations::{OperationDependencies, read_dependencies};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -25,7 +29,7 @@ use crate::types::Rigour;
 /// Only accepted `design.schema`.
 pub const APPROVED_DESIGN_SCHEMA: &str = "astra-design/v1";
 
-/// Largest raw JSON entry (source plus design) accepted. Larger input is refused, not clipped.
+/// Largest raw JSON entry (including any operation dependencies) accepted. Larger input is refused, not clipped.
 pub const MAX_APPROVED_DESIGN_BYTES: usize = 65_536;
 
 fn invalid(reason: impl fmt::Display) -> CoreError {
@@ -370,6 +374,13 @@ pub struct ApprovedDesign {
     pub approval_ref: ApprovalRef,
     pub design_revision: String,
     pub design: AstraDesign,
+    /// Owner-approved constraints outside the v1 proposal. Omitted for legacy designs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_dependencies"
+    )]
+    pub operation_dependencies: Option<OperationDependencies>,
 }
 
 impl ApprovedDesign {
@@ -380,11 +391,23 @@ impl ApprovedDesign {
         source: &ApprovedSource,
         design: AstraDesign,
     ) -> Result<Self, CoreError> {
+        Self::with_dependencies(approval_ref, design_revision, source, design, None)
+    }
+
+    /// Bind any required operation order from the owner's catalog alongside the reviewed design.
+    pub fn with_dependencies(
+        approval_ref: ApprovalRef,
+        design_revision: String,
+        source: &ApprovedSource,
+        design: AstraDesign,
+        operation_dependencies: Option<OperationDependencies>,
+    ) -> Result<Self, CoreError> {
         design.validate(source)?;
         let bound = Self {
             approval_ref,
             design_revision,
             design,
+            operation_dependencies,
         };
         bound.validate()?;
         Ok(bound)
@@ -396,6 +419,7 @@ impl ApprovedDesign {
             return Err(invalid("invalid design revision"));
         }
         self.design.validate(&self.design.source)?;
+        self.validate_operations()?;
         // The brief limit is the smaller one. Reaching it later would strand a launched run.
         validate_spec_brief(&self.brief())
     }
@@ -551,6 +575,7 @@ impl ApprovedDesign {
             }
         }
         errors.extend(dropped);
+        self.check_operations(tickets, &live, &mut errors);
         if errors.is_empty() {
             return Ok(());
         }

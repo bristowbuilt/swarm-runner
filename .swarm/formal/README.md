@@ -25,12 +25,17 @@ without assuming fairness or guaranteeing eventual progress.
   a marked legacy row from a damaged modern row. Only the marked row can
   restore its commitment. Both cases preserve the pause. The Rust tests
   also cover policy tightening during recovery.
-* **ApprovedRequirements (Q02)** admits one v1 design with one ticket per
-  issue, a → {R1, R2} and b → {R3}. Approval review considers v1 and v2.
-  Brief, plan, builder, resume and fix reviews each consider five candidates
-  even without faults. Only the unchanged input passes. Dropping R2, adding
-  R4, swapping issue sets or changing revision leads to Rejected without
-  changing committed outputs. Rejected and Fixed stutter.
+* **ApprovedRequirements (Q02)** admits two issues with R1 and R2 on one
+  and R3 on the other. The original 51 states cover a design without an
+  operation map. Two maps each exercise 192 layouts of three paths across
+  two outstanding tickets. Both require one ticket to hold the two producer
+  paths and order any shared work. The independent map accepts 46 layouts.
+  With a dependency, each consumer must include or follow every contributor
+  to its producer, even one repairing only part of it. This accepts 20 layouts.
+  All accepted layouts can reach completion. The model checks that the revision,
+  requirements and operation map survive planning, handoff, resume and fixes.
+  It does not model later appends, merged or cancelled tickets, or longer chains.
+  Rust tests cover those cases and the requirement text sent after an append.
 * **DeliveryReceipt (Q05)** builds a receipt from one of 17 inputs (clean
   or one of 16 defects). Full checks, spec tests and the formal project
   check must all pass. Failed or skipped checks and unapproved reviews
@@ -45,7 +50,7 @@ without assuming fairness or guaranteeing eventual progress.
 
 Run this block from the repository root with `tlc` on PATH and a system
 temporary directory outside the checkout. The first loop mirrors native
-discovery. The dump and four negated invariants probe success with
+discovery. The dump and seven negated invariants probe success with
 `Fault = "None"`. The final table lists the observed violated invariant
 followed by every fault that triggered it. Each run changes only the
 temporary copy. A failed invocation must show the named violation and
@@ -83,7 +88,9 @@ trace() {
   grep '^State 2:' "$tmp/log"
   grep 'phase = ' "$tmp/log" | tail -1
 }
-trace ApprovedRequirements NoCompletion None
+for probe in NoCompletion NoSameTicketCompletion NoOrderedCompletion NoSecondHolderCompletion; do
+  trace ApprovedRequirements "$probe" None
+done
 for probe in NoInitialLanding NoChangedTreeLanding NoSameTreeLanding; do
   trace DeliveryReceipt "$probe" None
 done
@@ -95,6 +102,10 @@ RigourFloor SafeRestart AssumeLegacy WakePaused
 RigourFloor BindingStable ReplayChanged
 RigourFloor NoDowngrade RetryLower RecoverWeaker ReplaceStandard
 ApprovedRequirements ApprovalImmutable RewriteApproval
+ApprovedRequirements OverlayImmutable ReplaceApprovedGraph TrustPlanGraph ReplaceResumeGraph
+ApprovedRequirements BuildingOwnerWhole SplitBuildingOwner
+ApprovedRequirements HoldersOrdered UnorderedHolder
+ApprovedRequirements UpstreamPresent MissingUpstream OneWholeProducer
 ApprovedRequirements PlanComplete DropRequirement InventRequirement SwapIssues
 ApprovedRequirements HandoffFaithful TruncateResume SubstituteFixRev
 DeliveryReceipt DeliverySound BaselineCheck DegradedCouncil ReducedCouncil UnresolvedBlocker PendingDecision AcceptFailedCheck
@@ -127,24 +138,24 @@ Q03 belongs to TRI-336, Q02 to TRI-335 and Q05 to TRI-339.
 
 ## Verification evidence
 
-Local run on 2026-12-26 with TLC2 Version 2.19 of 08 August 2024
-(rev: 5a47802), auto workers, default deadlock checking. All three
-discovered pairs exited successfully with zero invariant violations,
-zero deadlocks and empty queues. Elapsed values use the whole-second
-TLC `Finished in` output.
+The positive runs must complete without invariant violations or deadlocks,
+and with empty queues. State counts below include both mapped and unmapped
+approvals. The tests under `approved_design/ownership.rs` in swarm-core and
+`approved_design/handoffs.rs` in swarm-app check the Rust plan, admission and
+worker handoffs for these operation constraints.
 
-| Discovered pair | Generated | Distinct | Elapsed | Reachable success |
-| --- | ---: | ---: | ---: | --- |
-| ApprovedRequirements.tla + ApprovedRequirements.cfg | 73 | 51 | 00s | Fixed with approval, brief, plan and handoff equal to admission |
-| DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | 00s | landed at h1/t1, h2/t2 and h2/t1 |
-| RigourFloor.tla + RigourFloor.cfg | 1182 | 772 | 00s | Launched, Replayed, Retried, Recovered, Replaced, Restored and Held in the state dump |
+| Discovered pair | Generated | Distinct | Reachable success |
+| --- | ---: | ---: | --- |
+| ApprovedRequirements.tla + ApprovedRequirements.cfg | 4885 | 3261 | Fixed with approval, brief, plan and handoff equal to admission |
+| DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | landed at h1/t1, h2/t2 and h2/t1 |
+| RigourFloor.tla + RigourFloor.cfg | 1182 | 772 | Launched, Replayed, Retried, Recovered, Replaced, Restored and Held in the state dump |
 
-All four success probes above failed as intended. All **30 fault runs**
+All seven success probes above failed as intended. All **37 fault runs**
 exited nonzero with the invariant named in the `FAULTS` table and a trace
 from TLC. RecoverWeaker first violated NoDowngrade.
-RewriteApproval failed at PreparingBrief, the three plan faults at Accepted and
+RewriteApproval failed at PreparingBrief, the requirement assignment faults at Accepted and
 the handoff faults at Resumed and Fixed respectively. All 16 receipt faults
-failed at authorized, before landing. All 34 counterexamples included
+failed at authorized, before landing. All 44 counterexamples included
 `State 2:`. There were zero unexpected passes and zero deadlocks.
 
 ### Repeatable documentation checks
@@ -196,9 +207,9 @@ the repository limits and fixture checks.
 ...     script = doc.split("```sh\n", 1)[1].split("```", 1)[0]
 ...     output = subprocess.check_output(["sh"], input=script, text=True)
 ...     assert output.count("No error has been found") == 4
-...     for generated, count in ((73, 51), (210, 159), (1182, 772)):
+...     for generated, count in ((4885, 3261), (210, 159), (1182, 772)):
 ...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
-...     assert output.count("State 2:") == 34
+...     assert output.count("State 2:") == 44
 >>> test_tlc_evidence()
 >>> def test_repository_checks():
 ...     import json

@@ -76,6 +76,28 @@ pub struct Ticket {
     pub revision_count: u32,
 }
 
+/// The tickets that supply a direct or transitive dependency, each visited once.
+#[must_use]
+pub fn upstream_tickets<'a>(tickets: &'a [Ticket], ticket_id: &TicketId) -> Vec<&'a Ticket> {
+    let by_id: BTreeMap<&TicketId, &Ticket> = tickets.iter().map(|t| (&t.id, t)).collect();
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<&TicketId> = by_id
+        .get(ticket_id)
+        .map(|t| t.depends_on.iter().collect())
+        .unwrap_or_default();
+    let mut upstream = Vec::new();
+    while let Some(dep_id) = stack.pop() {
+        if !visited.insert(dep_id) {
+            continue;
+        }
+        if let Some(dep) = by_id.get(dep_id) {
+            upstream.push(*dep);
+            stack.extend(dep.depends_on.iter());
+        }
+    }
+    upstream
+}
+
 /// Validated acyclic ticket DAG enforcing disjoint `owned_paths` across parallel tickets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketDag {

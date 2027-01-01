@@ -1,5 +1,7 @@
 //! Approved design records, and the scheduler holding briefs and plans to them.
 
+mod ownership;
+
 use serde_json::{Value, json};
 use swarm_core::approved_design::{ApprovedDesign, ApprovedSource, AstraDesign};
 use swarm_core::controls::Actor;
