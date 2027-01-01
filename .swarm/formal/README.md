@@ -2,7 +2,7 @@
 
 At `Rigour::Formal`, `ProjectCheckRegistry::with_builtins` selects the built-in
 `formal` check. A base-commit `.swarm/formal/check` would override native TLC.
-Keep this directory to this README and the three positive pairs below.
+Keep this directory to this README and the four positive pairs below.
 `FormalCheck::run_tlc` uses `find_specs` to sort sibling pairs by path and
 prefers `tlc`, falling back to Java with `tla2tools.jar`. Results are cached
 per commit because the code tree excludes these models.
@@ -25,6 +25,21 @@ without assuming fairness or guaranteeing eventual progress.
   a marked legacy row from a damaged modern row. Only the marked row can
   restore its commitment. Both cases preserve the pause. The Rust tests
   also cover policy tightening during recovery.
+* **ApprovalRenewal (Q03)** starts with one terminal run and a replacement
+  that may still launch. Two further approvals can follow on changed bases.
+  Each must name the approval of its immediate predecessor, keep the same
+  requirements and preserve or raise the mode. A denial must precede the
+  handover and all leases must be released. The store retires the old key
+  and binds the new key to the original run in one transaction. One renewal
+  that was never denied can also reserve and release without a handover.
+  A fresh key then names the last denied approval and retires the abandoned
+  key. Four witnesses cover exact retry, renewal, a second renewal and this
+  recovery. The model assumes the store can tell an abandoned claim from an
+  uncertain launch. It excludes a claim denied before it was abandoned and
+  a second abandonment. It abstracts the scope to two values and the
+  outstanding work to a finding and a repair. Separate Rust tests exercise store rollback, racing requests
+  and actual restart with two issues. The model assumes atomic writes and
+  cannot establish eventual capacity or model a corrupt store.
 * **ApprovedRequirements (Q02)** admits two issues with R1 and R2 on one
   and R3 on the other. The original 51 states cover a design without an
   operation map. Two maps each exercise 192 layouts of three paths across
@@ -50,7 +65,7 @@ without assuming fairness or guaranteeing eventual progress.
 
 Run this block from the repository root with `tlc` on PATH and a system
 temporary directory outside the checkout. The first loop mirrors native
-discovery. The dump and seven negated invariants probe success with
+discovery. The dump and eleven negated invariants probe success with
 `Fault = "None"`. The final table lists the observed violated invariant
 followed by every fault that triggered it. Each run changes only the
 temporary copy. A failed invocation must show the named violation and
@@ -63,7 +78,7 @@ set -eu
 cd .swarm/formal
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for name in ApprovedRequirements DeliveryReceipt RigourFloor; do
+for name in ApprovalRenewal ApprovedRequirements DeliveryReceipt RigourFloor; do
   tlc -workers auto -metadir "$tmp/$name" -config "$name.cfg" "$name.tla"
 done
 tlc -workers auto -metadir "$tmp/dump" -dump "$tmp/states" -config RigourFloor.cfg RigourFloor.tla
@@ -75,8 +90,13 @@ trace() {
   invariant=$2
   fault=$3
   cfg="$tmp/$fault.cfg"
-  sed "s/\"None\"/\"$fault\"/" "$name.cfg" > "$cfg"
-  if [ "$fault" = None ]; then
+  if [ "$name" = ApprovalRenewal ]; then
+    # Target one invariant when several could detect the fault.
+    sed -e '/^INVARIANT /d' -e "s/None/$fault/" "$name.cfg" > "$cfg"
+  else
+    sed "s/\"None\"/\"$fault\"/" "$name.cfg" > "$cfg"
+  fi
+  if [ "$fault" = None ] || [ "$name" = ApprovalRenewal ]; then
     printf '\nINVARIANT %s\n' "$invariant" >> "$cfg"
   fi
   if tlc -workers auto -metadir "$tmp/$name-$invariant-$fault" -config "$cfg" "$name.tla" > "$tmp/log" 2>&1; then
@@ -88,6 +108,9 @@ trace() {
   grep '^State 2:' "$tmp/log"
   grep 'phase = ' "$tmp/log" | tail -1
 }
+for probe in NoExactRetry NoRenewal NoSecondRenewal NoAbandonRecovery; do
+  trace ApprovalRenewal "$probe" None
+done
 for probe in NoCompletion NoSameTicketCompletion NoOrderedCompletion NoSecondHolderCompletion; do
   trace ApprovedRequirements "$probe" None
 done
@@ -97,6 +120,13 @@ done
 while read -r name invariant faults; do
   for fault in $faults; do trace "$name" "$invariant" "$fault"; done
 done <<'FAULTS'
+ApprovalRenewal NoStranding HoldDenied HoldAbandoned
+ApprovalRenewal RenewalSound WrongApproval SameBase ScopeDrift WeakerMode
+ApprovalRenewal FencedInert RenewLeased RenewBusy RenewUncertain RenewLive SkipFence ReviveFenced
+ApprovalRenewal OneLiveKey KeepAbandoned
+ApprovalRenewal OneLaunch SplitRetry SkipFence RenewUncertain RenewLive ReviveFenced AbandonSent
+ApprovalRenewal HistoryKept ForgetDenied RebindRetry
+ApprovalRenewal WorkRecovered InheritDenied DropRepair
 RigourFloor FloorRespected AdmitStandard OmitDesign
 RigourFloor SafeRestart AssumeLegacy WakePaused
 RigourFloor BindingStable ReplayChanged
@@ -146,16 +176,17 @@ worker handoffs for these operation constraints.
 
 | Discovered pair | Generated | Distinct | Reachable success |
 | --- | ---: | ---: | --- |
+| ApprovalRenewal.tla + ApprovalRenewal.cfg | 44142 | 22464 | Exact retry, two approval changes and an abandoned renewal recover the original work |
 | ApprovedRequirements.tla + ApprovedRequirements.cfg | 4885 | 3261 | Fixed with approval, brief, plan and handoff equal to admission |
 | DeliveryReceipt.tla + DeliveryReceipt.cfg | 210 | 159 | landed at h1/t1, h2/t2 and h2/t1 |
 | RigourFloor.tla + RigourFloor.cfg | 1182 | 772 | Launched, Replayed, Retried, Recovered, Replaced, Restored and Held in the state dump |
 
-All seven success probes above failed as intended. All **37 fault runs**
+All eleven success probes above failed as intended. All **60 fault runs**
 exited nonzero with the invariant named in the `FAULTS` table and a trace
 from TLC. RecoverWeaker first violated NoDowngrade.
 RewriteApproval failed at PreparingBrief, the requirement assignment faults at Accepted and
 the handoff faults at Resumed and Fixed respectively. All 16 receipt faults
-failed at authorized, before landing. All 44 counterexamples included
+failed at authorized, before landing. All 71 counterexamples included
 `State 2:`. There were zero unexpected passes and zero deadlocks.
 
 ### Repeatable documentation checks
@@ -169,7 +200,7 @@ the repository limits and fixture checks.
 >>> import re, subprocess
 >>> root = Path(".swarm/formal")
 >>> doc = (root / "README.md").read_text()
->>> models = {"ApprovedRequirements", "DeliveryReceipt", "RigourFloor"}
+>>> models = {"ApprovalRenewal", "ApprovedRequirements", "DeliveryReceipt", "RigourFloor"}
 >>> def test_formal_layout():
 ...     expected = {name + ext for name in models for ext in (".cfg", ".tla")}
 ...     assert {p.name for p in root.iterdir()} == expected | {"README.md"}
@@ -206,10 +237,10 @@ the repository limits and fixture checks.
 >>> def test_tlc_evidence():
 ...     script = doc.split("```sh\n", 1)[1].split("```", 1)[0]
 ...     output = subprocess.check_output(["sh"], input=script, text=True)
-...     assert output.count("No error has been found") == 4
-...     for generated, count in ((4885, 3261), (210, 159), (1182, 772)):
+...     assert output.count("No error has been found") == 5
+...     for generated, count in ((44142, 22464), (4885, 3261), (210, 159), (1182, 772)):
 ...         assert f"{generated} states generated, {count} distinct states found, 0 states left on queue" in output
-...     assert output.count("State 2:") == 44
+...     assert output.count("State 2:") == 71
 >>> test_tlc_evidence()
 >>> def test_repository_checks():
 ...     import json

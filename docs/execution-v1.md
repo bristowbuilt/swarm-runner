@@ -82,6 +82,25 @@ correlation ID after the condition clears. This rechecks authority and
 resources on the same claim. It cannot create a second run. A changed request
 or missing authority is a refusal, never a signal to retry automatically.
 
+If a denied replacement's base is obsolete, the owner can approve a new
+attempt on another base. Use a distinct request key. The new approval must
+name the denied approval in `supersedes_approval_ref`, preserve the approved
+issue and requirement set, and maintain or raise both rigour levels. This path
+requires a confirmed denial before dispatch, no run for that claim and no
+remaining lease. An uncertain launch stays held.
+
+The Hub retires the denied key and records its successor in one transaction.
+If the new claim is rejected, the original retry remains available. Each
+further renewal names the most recent denied approval. The Hub checks each
+link and recovers the one actual run's checkpoint, including findings, repair
+history and spent fix rounds. The successor still has to pass the usual base,
+resource and launch checks. A lost reply uses the original request key.
+
+If a renewal releases its reservation without a run or a recorded denial,
+replaying that key cannot launch. The earlier keys remain retired. A fresh
+attempt must still supersede the most recent confirmed denial and retain the
+original run's checkpoint. A missing reservation alone proves no release.
+
 Match the recovery principals to the dispatcher and two responders in
 `secrets.json`. Either responder may send a verified private reply to the
 other. Use `private_only` in recovery to restrict listed actions to private

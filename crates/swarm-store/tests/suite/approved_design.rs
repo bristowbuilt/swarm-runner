@@ -371,3 +371,361 @@ async fn one_scope_cannot_replace_two_separate_runs_by_picking_either() -> TestR
     assert_eq!(admitted(&hub, inferred).await?, "run-b");
     Ok(())
 }
+
+use swarm_core::scheduler::RunState;
+use swarm_store::execution::{ExecutionRecord, Reservation};
+use tempfile::TempDir;
+
+const BATCH: [&str; 2] = [ISSUE, ISSUE_B];
+
+/// Moves a claim and its approved scope to another base commit.
+fn on_base(mut binding: Binding, digit: &str) -> Binding {
+    let base = json!(digit.repeat(40));
+    binding.policy["rigour_binding"]["delivery_scope"]["base_sha"] = base.clone();
+    binding.identity["base_sha"] = base;
+    binding
+}
+
+/// The replacement of `run-1` under the original approval and base.
+fn old_attempt() -> Res<Binding> {
+    scoped("run-2", ISSUE, &BATCH, "apr-1", None)
+}
+
+/// The same work under a new approval that names the old one, on a new base.
+fn renewal(primary: &str) -> Res<Binding> {
+    let next = scoped("run-3", primary, &BATCH, "apr-2", Some("apr-1"))?;
+    Ok(on_base(next, "b"))
+}
+
+/// `run-1` has finished. `run-2` is claimed to replace it but has no run or recorded outcome.
+async fn claimed_replacement() -> Res<(TempDir, HubStore, Binding)> {
+    let (dir, hub) = open_hub().await?;
+    finish(&hub, scoped("run-1", ISSUE, &BATCH, "apr-1", None)?).await?;
+    let (stored, fresh) = hub.claim_admission(old_attempt()?).await?;
+    assert!(fresh);
+    assert_eq!(stored.policy["predecessor_run_id"], "run-1");
+    Ok((dir, hub, stored))
+}
+
+/// Records a confirmed denial while the attempt's lease is still held.
+async fn deny_holding_lease(hub: &HubStore, stored: &Binding) -> Res<Reservation> {
+    let target = stored.clone();
+    let lease = hub
+        .execution_write(move |w| {
+            let resource = format!("scope:{}", target.run_id.as_str());
+            let lease = w.reserve(&target, &resource, 0, i64::MAX)?;
+            w.update(&target, |state| {
+                let outcomes = &mut state.outcomes;
+                outcomes.insert("admission:denied".into(), json!(true));
+                Ok(())
+            })?;
+            Ok(lease)
+        })
+        .await?;
+    Ok(lease)
+}
+
+async fn deny(hub: &HubStore, stored: &Binding) -> TestResult {
+    let lease = deny_holding_lease(hub, stored).await?;
+    hub.execution_write(move |w| w.release(&lease)).await?;
+    Ok(())
+}
+
+async fn old_record(hub: &HubStore) -> Res<ExecutionRecord> {
+    let found = hub.execution_read(|r| r.by_key("run-2")).await?;
+    found.ok_or_else(|| "the old claim is gone".into())
+}
+
+/// Neither the old key nor a new key under the old approval can start work.
+async fn assert_old_attempt_is_closed(hub: &HubStore, stage: &str) -> TestResult {
+    let again = hub.claim_admission(old_attempt()?).await;
+    let dispatched = matches!(again, Ok((_, true)));
+    assert!(!dispatched, "{stage}: the old attempt can dispatch again");
+    let fork = scoped("fork", ISSUE, &BATCH, "apr-1", None)?;
+    assert_rejected_without_claim(hub, fork).await
+}
+
+#[tokio::test]
+async fn a_denied_replacement_can_be_renewed_through_any_issue_of_its_scope() -> TestResult {
+    for primary in BATCH {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        deny(&hub, &old).await?;
+
+        let next = renewal(primary)?;
+        let (stored, fresh) = hub.claim_admission(next.clone()).await?;
+        assert!(fresh, "{primary}");
+        assert_eq!(stored.run_id, next.run_id);
+        // The finished run is the predecessor, not the attempt that never ran.
+        assert_eq!(stored.policy["predecessor_run_id"], "run-1", "{primary}");
+        assert_eq!(stored.rigour_binding()?, next.rigour_binding()?);
+        assert_eq!(hub.claim_admission(next).await?, (stored, false));
+        assert_eq!(old_record(&hub).await?.binding, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renewed_attempt_stays_closed_and_the_new_run_can_be_replaced() -> TestResult {
+    let (_dir, hub, old) = claimed_replacement().await?;
+    deny(&hub, &old).await?;
+    let (stored, fresh) = hub.claim_admission(renewal(ISSUE_B)?).await?;
+    assert!(fresh);
+    // A second renewal of the same old approval would be a fork.
+    let rival = scoped("rival", ISSUE, &BATCH, "apr-9", Some("apr-1"))?;
+    let rival = on_base(rival, "c");
+    assert_old_attempt_is_closed(&hub, "renewal claimed").await?;
+    assert_rejected_without_claim(&hub, rival.clone()).await?;
+
+    // Releasing the renewal reopens only the renewal's own key.
+    deny(&hub, &stored).await?;
+    assert_old_attempt_is_closed(&hub, "renewal released").await?;
+    let retried = hub.claim_admission(renewal(ISSUE_B)?).await?;
+    assert_eq!(retried, (stored, true));
+
+    finish(&hub, renewal(ISSUE_B)?).await?;
+    assert_old_attempt_is_closed(&hub, "renewal finished").await?;
+    assert_rejected_without_claim(&hub, rival).await?;
+    let next = scoped("run-4", ISSUE, &BATCH, "apr-3", Some("apr-2"))?;
+    assert_eq!(admitted(&hub, on_base(next, "c")).await?, "run-3");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unapproved_change_cannot_take_the_slot_kept_for_a_retry() -> TestResult {
+    let (_dir, hub, old) = claimed_replacement().await?;
+    deny(&hub, &old).await?;
+    let before = old_record(&hub).await?;
+
+    let on_b = |approval: &str, issues: &[&str], supersedes: Option<&str>| {
+        scoped("bad", ISSUE, issues, approval, supersedes).map(|next| on_base(next, "b"))
+    };
+    let mut requirement = on_b("apr-2", &BATCH, Some("apr-1"))?;
+    requirement.policy["issue_requirements"][ISSUE_B] = json!(["R9"]);
+    requirement.policy["rigour_binding"]["delivery_scope"]["issues"][ISSUE_B] = json!(["R9"]);
+    let mut downgraded = on_b("apr-2", &BATCH, Some("apr-1"))?;
+    let rigour = &mut downgraded.policy["rigour_binding"];
+    rigour["minimum_rigour"] = json!("standard");
+    rigour["actual_rigour"] = json!("standard");
+    rigour["formal_proof"] = Value::Null;
+
+    let cases = [
+        ("same base", on_base(renewal(ISSUE)?, "a")),
+        ("same approval", on_b("apr-1", &BATCH, None)?),
+        ("no supersession", on_b("apr-2", &BATCH, None)?),
+        ("wrong supersession", on_b("apr-2", &BATCH, Some("apr-x"))?),
+        ("dropped issue", on_b("apr-2", &[ISSUE], Some("apr-1"))?),
+        (
+            "added issue",
+            on_b("apr-2", &[ISSUE, ISSUE_B, ISSUE_C], Some("apr-1"))?,
+        ),
+        ("changed requirement", requirement),
+        ("downgraded", downgraded),
+    ];
+    for (name, mut bad) in cases {
+        bad.claim_key = name.into();
+        // Each request is well formed, so only the named difference can refuse it.
+        let bound = bad.rigour_binding()?.ok_or(name)?;
+        let rigour = bound.actual_rigour;
+        assert!(
+            bound.delivery_scope.is_some_and(|s| s.valid(rigour)),
+            "{name}"
+        );
+        let refused = assert_rejected_without_claim(&hub, bad).await;
+        refused.map_err(|error| format!("{name}: {error}"))?;
+        assert_eq!(old_record(&hub).await?, before, "{name}");
+    }
+    assert_eq!(hub.claim_admission(old_attempt()?).await?, (old, true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_confirmed_denial_without_a_lease_or_run_frees_the_slot() -> TestResult {
+    let (_dir, hub, old) = claimed_replacement().await?;
+    // Without a recorded denial, the old attempt may still have launched.
+    assert_rejected_without_claim(&hub, renewal(ISSUE)?).await?;
+    let lease = deny_holding_lease(&hub, &old).await?;
+    assert_rejected_without_claim(&hub, renewal(ISSUE)?).await?;
+    // The lease was the only obstacle left.
+    hub.execution_write(move |w| w.release(&lease)).await?;
+    assert_eq!(admitted(&hub, renewal(ISSUE)?).await?, "run-1");
+
+    let (_dir, hub, old) = claimed_replacement().await?;
+    deny(&hub, &old).await?;
+    let first = hub.get_run(&RunId::parse("run-1")?).await?;
+    let mut live = first.ok_or("run-1")?;
+    (live.id, live.state) = (old.run_id, RunState::Running);
+    live.finished_at_utc = None;
+    hub.create_run(&live).await?;
+    assert_rejected_without_claim(&hub, renewal(ISSUE)?).await
+}
+
+use swarm_store::StoreError;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_racing_retry_and_renewal_start_exactly_one_successor() -> TestResult {
+    for round in 0..16 {
+        let (dir, hub, old) = claimed_replacement().await?;
+        let other = HubStore::open(dir.path().join("nested").join("hub.db")).await?;
+        deny(&hub, &old).await?;
+
+        // The retry enters through one issue and the new grant through the other.
+        let retry = hub.claim_admission(old_attempt()?);
+        let renew = other.claim_admission(renewal(ISSUE_B)?);
+        let (retried, renewed) = if round % 2 == 0 {
+            tokio::join!(retry, renew)
+        } else {
+            let (renewed, retried) = tokio::join!(renew, retry);
+            (retried, renewed)
+        };
+        let (winner, request) = match (retried, renewed) {
+            (Ok((winner, true)), Err(StoreError::ConstraintViolation(_))) => {
+                assert_eq!(winner, old, "round {round}");
+                assert_rejected_without_claim(&hub, renewal(ISSUE_B)?).await?;
+                (winner, old_attempt()?)
+            }
+            // The old key may replay its claim or be refused, but it cannot dispatch.
+            (Ok((_, false)) | Err(StoreError::ConstraintViolation(_)), Ok((winner, true))) => {
+                (winner, renewal(ISSUE_B)?)
+            }
+            result => return Err(format!("round {round}: {result:?}").into()),
+        };
+        assert_eq!(winner.run_id, request.run_id, "round {round}");
+        assert_eq!(winner.policy["predecessor_run_id"], "run-1");
+        for store in [&hub, &other] {
+            let replay = store.claim_admission(request.clone()).await?;
+            assert_eq!(replay, (winner.clone(), false), "round {round}");
+            assert_old_attempt_is_closed(store, "race settled").await?;
+        }
+        assert_eq!(old_record(&hub).await?.binding, old, "round {round}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renewal_naming_the_wrong_predecessor_changes_nothing() -> TestResult {
+    let named = |run: &str| -> Res<Binding> {
+        let mut next = renewal(ISSUE_B)?;
+        next.policy["predecessor_run_id"] = json!(run);
+        Ok(next)
+    };
+    for retry in [true, false] {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        finish(&hub, scoped("run-d", ISSUE_D, &[ISSUE_D], "apr-d", None)?).await?;
+        deny(&hub, &old).await?;
+        let before = old_record(&hub).await?;
+        assert_eq!(before.state.outcomes["admission:denied"], json!(true));
+
+        // The denied attempt never ran, and run-d finished other work.
+        for wrong in ["run-2", "run-d"] {
+            let refused = assert_rejected_without_claim(&hub, named(wrong)?).await;
+            refused.map_err(|error| format!("{wrong}: {error}"))?;
+            assert_eq!(old_record(&hub).await?, before, "{wrong}");
+        }
+        // After the refusals, either the old retry or the corrected renewal still works.
+        if retry {
+            assert_eq!(hub.claim_admission(old_attempt()?).await?, (old, true));
+        } else {
+            assert_eq!(admitted(&hub, named("run-1")?).await?, "run-1");
+        }
+    }
+    Ok(())
+}
+
+/// Reserves and releases the claim's scope, leaving neither a run nor a recorded denial.
+async fn abandon(hub: &HubStore, stored: &Binding) -> TestResult {
+    let target = stored.clone();
+    hub.execution_write(move |w| {
+        let resource = format!("scope:{}", target.run_id.as_str());
+        let lease = w.reserve(&target, &resource, 0, i64::MAX)?;
+        w.release(&lease)
+    })
+    .await?;
+    Ok(())
+}
+
+async fn assert_cannot_dispatch(hub: &HubStore, request: Binding, stage: &str) {
+    let key = request.claim_key.clone();
+    let again = hub.claim_admission(request).await;
+    assert!(!matches!(again, Ok((_, true))), "{stage}: {key} dispatched");
+}
+
+/// Admits `next` after `run-1`, then checks that its exact replay starts nothing.
+async fn assert_continues_run_1(hub: &HubStore, next: Binding) -> Res<Binding> {
+    let (stored, fresh) = hub.claim_admission(next.clone()).await?;
+    assert!(fresh, "{}", next.claim_key);
+    assert_eq!(stored.run_id, next.run_id);
+    assert_eq!(stored.policy["predecessor_run_id"], "run-1");
+    let replay = hub.claim_admission(next).await?;
+    assert_eq!(replay, (stored.clone(), false));
+    Ok(stored)
+}
+
+#[tokio::test]
+async fn an_abandoned_renewal_does_not_reopen_the_approval_it_replaced() -> TestResult {
+    for (primary, retry) in [(ISSUE, ISSUE_B), (ISSUE_B, ISSUE), (ISSUE, ISSUE)] {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        deny(&hub, &old).await?;
+        let renewed = assert_continues_run_1(&hub, renewal(primary)?).await?;
+        abandon(&hub, &renewed).await?;
+
+        assert_old_attempt_is_closed(&hub, "renewal abandoned").await?;
+        for issue in BATCH {
+            for base in ["a", "b"] {
+                let fork = scoped("fork", issue, &BATCH, "apr-1", None)?;
+                assert_rejected_without_claim(&hub, on_base(fork, base)).await?;
+            }
+        }
+
+        // The approved renewal is still usable under a new key, through either issue.
+        let again = |id: &str, issue: &str| {
+            scoped(id, issue, &BATCH, "apr-2", Some("apr-1")).map(|next| on_base(next, "b"))
+        };
+        assert_continues_run_1(&hub, again("run-4", retry)?).await?;
+        assert_old_attempt_is_closed(&hub, "renewal retried").await?;
+        assert_cannot_dispatch(&hub, renewal(primary)?, "renewal retried").await;
+        for issue in BATCH {
+            assert_rejected_without_claim(&hub, again("run-5", issue)?).await?;
+        }
+        assert_eq!(old_record(&hub).await?.binding, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_abandoned_second_renewal_reopens_no_earlier_approval() -> TestResult {
+    for (primary, retry) in [(ISSUE, ISSUE_B), (ISSUE_B, ISSUE)] {
+        let (_dir, hub, old) = claimed_replacement().await?;
+        deny(&hub, &old).await?;
+        let second = assert_continues_run_1(&hub, renewal(retry)?).await?;
+        deny(&hub, &second).await?;
+        let latest = |id: &str, issue: &str| {
+            scoped(id, issue, &BATCH, "apr-3", Some("apr-2")).map(|next| on_base(next, "c"))
+        };
+        let third = assert_continues_run_1(&hub, latest("run-4", primary)?).await?;
+        abandon(&hub, &third).await?;
+
+        assert_old_attempt_is_closed(&hub, "second renewal abandoned").await?;
+        assert_cannot_dispatch(&hub, renewal(retry)?, "second renewal abandoned").await;
+        for issue in BATCH {
+            for (approval, supersedes, base) in [
+                ("apr-1", None, "a"),
+                ("apr-2", Some("apr-1"), "b"),
+                // The finished run used apr-1, but naming it skips the denied apr-2.
+                ("apr-3", Some("apr-1"), "c"),
+                ("apr-3", None, "c"),
+            ] {
+                let bad = scoped("bad", issue, &BATCH, approval, supersedes)?;
+                let refused = assert_rejected_without_claim(&hub, on_base(bad, base)).await;
+                refused.map_err(|e| format!("{issue} {approval} {supersedes:?}: {e}"))?;
+            }
+        }
+
+        assert_continues_run_1(&hub, latest("run-5", retry)?).await?;
+        assert_old_attempt_is_closed(&hub, "second renewal retried").await?;
+        for spent in [renewal(retry)?, latest("run-4", primary)?] {
+            assert_cannot_dispatch(&hub, spent, "second renewal retried").await;
+        }
+        assert_rejected_without_claim(&hub, latest("run-6", primary)?).await?;
+    }
+    Ok(())
+}
