@@ -6,7 +6,7 @@ ASSUME Fault \in {"None", "HoldDenied", "WrongApproval", "SameBase",
                   "ScopeDrift", "WeakerMode", "RenewLeased", "RenewBusy",
                   "RenewUncertain", "RenewLive", "SkipFence", "ReviveFenced",
                   "SplitRetry", "ForgetDenied", "RebindRetry", "InheritDenied",
-                  "DropRepair"}
+                  "DropRepair", "HoldAbandoned", "KeepAbandoned", "AbandonSent"}
 
 \* Run 1 is the approved, terminal predecessor. Claim 2 is its replacement.
 \* Claims 3 and 4 are newly approved attempts. Each number names one attempt
@@ -65,6 +65,16 @@ Release(k) ==
     /\ lease' = [lease EXCEPT ![k] = FALSE]
     /\ UNCHANGED <<head, open, claim, phase, sent, runs, carried, asked, retried>>
 
+\* A renewed, never denied claim reserves and releases without a handover.
+\* The bound is one abandonment while a fresh key remains.
+Abandon(k) ==
+    /\ phase[k] = "Busy" \/ (Fault = "AbandonSent" /\ phase[k] = "Uncertain")
+    /\ lease[k] /\ claim[k].replaces # 0 /\ ~retried[k]
+    /\ \E fresh \in Keys : phase[fresh] = "Absent"
+    /\ phase' = [phase EXCEPT ![k] = "Abandoned"]
+    /\ lease' = [lease EXCEPT ![k] = FALSE]
+    /\ UNCHANGED <<head, open, claim, sent, runs, carried, asked, retried>>
+
 \* After handover the launch is uncertain until Land. It is never a denial.
 \* SplitRetry lets a second caller act on the denial it read before the first.
 Dispatch(k) ==
@@ -108,12 +118,16 @@ MayRenew(old, new, req) ==
     /\ \/ phase[old] = "Denied" /\ (~lease[old] \/ Fault = "RenewLeased")
        \/ <<Fault, phase[old]>> \in {<<"RenewBusy", "Busy">>,
                 <<"RenewUncertain", "Uncertain">>, <<"RenewLive", "Accepted">>}
+       \* old stays the last denied claim when its renewal was abandoned.
+       \/ /\ Fault # "HoldAbandoned"
+          /\ \E k \in Keys : phase[k] = "Abandoned" /\ claim[k].replaces = old
     /\ req.supersedes = old \/ Fault = "WrongApproval"
     /\ req.base # claim[old].base \/ Fault = "SameBase"
     /\ req.scope = claim[old].scope \/ Fault = "ScopeDrift"
     /\ req.mode >= claim[old].mode \/ Fault = "WeakerMode"
 
-\* One step fences the old key and binds the new one to the real predecessor.
+\* One step fences the old key, and any abandoned renewal of it, and binds
+\* the new one to the real predecessor.
 Renew(old, new, req) ==
     /\ MayRenew(old, new, req)
     /\ LET bound == [base |-> req.base, scope |-> req.scope, mode |-> req.mode,
@@ -123,16 +137,18 @@ Renew(old, new, req) ==
        IN /\ claim' = [claim EXCEPT ![new] = bound,
                          ![old] = IF Fault = "ForgetDenied" THEN NoClaim ELSE @]
           /\ asked' = [asked EXCEPT ![new] = bound]
-    /\ phase' = [phase EXCEPT ![new] = "Busy",
-                   ![old] = CASE Fault = "SkipFence" -> @
-                              [] Fault = "ForgetDenied" -> "Absent"
-                              [] OTHER -> "Fenced"]
+    /\ phase' = [k \in Keys |->
+                 CASE k = new -> "Busy"
+                   [] k = old /\ Fault = "ForgetDenied" -> "Absent"
+                   [] k = old /\ Fault # "SkipFence" -> "Fenced"
+                   [] phase[k] = "Abandoned" /\ Fault # "KeepAbandoned" -> "Fenced"
+                   [] OTHER -> phase[k]]
     /\ UNCHANGED <<head, open, lease, sent, runs, carried, retried>>
 
 Next ==
     \/ MoveBase
-    \/ \E k \in Keys : Reserve(k) \/ Deny(k) \/ Release(k) \/ Dispatch(k)
-                       \/ Land(k) \/ Retry(k)
+    \/ \E k \in Keys : Reserve(k) \/ Deny(k) \/ Release(k) \/ Abandon(k)
+                       \/ Dispatch(k) \/ Land(k) \/ Retry(k)
     \/ \E old \in Keys, new \in Keys \ {2}, req \in Requests : Renew(old, new, req)
     \/ (\E k \in Keys : phase[k] = "Accepted") /\ UNCHANGED vars
 
@@ -143,10 +159,13 @@ Matches(old, next) ==
     /\ next.scope = asked[old].scope
     /\ next.mode >= asked[old].mode
 
-\* A confirmed, cleaned-up denial never blocks any valid explicit renewal.
+\* Neither a confirmed, cleaned-up denial nor an abandoned renewal of it
+\* blocks any valid explicit renewal.
 NoStranding ==
     \A old \in Keys, new \in Keys \ {2}, req \in Requests :
-        (/\ phase[old] = "Denied" /\ ~lease[old]
+        (/\ \/ phase[old] = "Denied"
+            \/ \E k \in Keys : phase[k] = "Abandoned" /\ asked[k].replaces = old
+         /\ ~lease[old]
          /\ sent[old] = 0 /\ runs[old] = 0
          /\ phase[new] = "Absent"
          /\ Matches(old, req)) => ENABLED Renew(old, new, req)
@@ -159,6 +178,11 @@ FencedInert ==
     \A k \in Keys : asked[k].replaces # 0 =>
         LET old == asked[k].replaces
         IN phase[old] = "Fenced" /\ ~lease[old] /\ sent[old] = 0 /\ runs[old] = 0
+
+\* At most one key is unfenced, so an abandoned key retires on recovery.
+OneLiveKey ==
+    \A j, k \in Keys :
+        j # k => {phase[j], phase[k]} \cap {"Absent", "Fenced"} # {}
 
 OneLaunch == runs[2] + runs[3] + runs[4] <= 1
 
@@ -179,4 +203,7 @@ NoRenewal ==
 NoSecondRenewal ==
     ~(phase[4] = "Accepted" /\ claim[4].replaces = 3 /\ claim[3].replaces = 2
       /\ carried[4] = Work)
+NoAbandonRecovery ==
+    ~(phase[4] = "Accepted" /\ phase[3] = "Fenced" /\ claim[3].replaces = 2
+      /\ claim[4] = claim[3] /\ carried[4] = Work)
 =========================================================================
