@@ -284,13 +284,18 @@ impl EngineManager {
         {
             return Err(invalid());
         }
-        let predecessor = self
+        let current = binding.clone();
+        let (predecessor, first) = self
             .shared
             .hub
-            .execution_read(move |reader| reader.by_run(&id))
-            .await?
-            .ok_or_else(invalid)?
-            .binding;
+            .execution_read(move |reader| {
+                Ok((
+                    reader.by_run(&id)?,
+                    reader.original_replacement(current, &id)?,
+                ))
+            })
+            .await?;
+        let predecessor = predecessor.ok_or_else(invalid)?.binding;
         let entry = self
             .shared
             .hub
@@ -308,12 +313,12 @@ impl EngineManager {
             &previous,
             predecessor.policy.get("rigour_binding").is_none(),
         )?;
-        binding
+        first
             .rigour_binding_or_legacy()?
             .check_successor(&previous, entry.rigour, snapshot.rigour)
             .map_err(|_err| invalid())?;
         approved_design::check_snapshot(&snapshot, Some(&predecessor))?;
-        binding.check_design_successor(&predecessor)?;
+        first.check_design_successor(&predecessor)?;
         // Older cancelled checkpoints may only carry the most recent confirmed
         // findings on the council. Preserve their distinct origin identities.
         let unresolved_defects = snapshot.delivery_status().blockers;

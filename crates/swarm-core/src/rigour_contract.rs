@@ -242,11 +242,20 @@ impl BoundRigourMetadata {
         predecessor_hub_rigour: Rigour,
         predecessor_snapshot_rigour: Rigour,
     ) -> Result<(), CoreError> {
-        predecessor.validate()?;
-        self.validate()?;
         if predecessor.actual_rigour != predecessor_hub_rigour
             || predecessor.actual_rigour != predecessor_snapshot_rigour
-            || self.minimum_rigour < predecessor.minimum_rigour
+        {
+            return Err(invalid("predecessor rigour mismatch or downgrade"));
+        }
+        self.check_approval_successor(predecessor)
+    }
+
+    /// Check authority even if a reservation was refused before a run existed.
+    /// Replacing an actual run also requires its persisted rigour checks above.
+    pub fn check_approval_successor(&self, predecessor: &Self) -> Result<(), CoreError> {
+        predecessor.validate()?;
+        self.validate()?;
+        if self.minimum_rigour < predecessor.minimum_rigour
             || self.actual_rigour < predecessor.actual_rigour
             || predecessor.delivery_scope.is_some() && self.delivery_scope.is_none()
         {
