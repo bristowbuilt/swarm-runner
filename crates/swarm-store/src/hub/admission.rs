@@ -31,26 +31,36 @@ fn latest(
 ) -> Result<Option<Previous>, StoreError> {
     // Trace supersession across the workspace, including a later approval with
     // a narrower scope. A single checkpoint cannot inherit two independent runs.
+    // A released, unlaunched renewal without a denial cannot run again.
+    // Keep its last denial as the approval to supersede. The old key stays
+    // fenced, including while a fresh renewal is being bound below.
+    let renewed_by = format!("$.outcomes.{RENEWED_BY}");
     let sql = "WITH issues(id) AS (SELECT value FROM json_each(?2)),
-         claims AS (
+         attempts AS (
          SELECT e.run_id, e.claim_key, e.binding_json, e.policy_json,
                 r.repo_id, r.state, r.rigour, r.id IS NULL AS unlaunched,
                 json_extract(e.state_json,'$.outcomes.admission:denied') IS 1 AS denied,
+                json_extract(e.state_json,?4) AS renewed_by,
+                EXISTS(SELECT 1 FROM execution_reservations
+                       WHERE resource='scope:'||e.run_id AND run_id IS NULL
+                         AND fence > COALESCE(json_extract(e.state_json,
+                             '$.outcomes.admission:prior_fence'),0)) AS released,
                 json_extract(e.binding_json,'$.issue_uuid') AS primary_issue,
                 json_extract(e.binding_json,'$.repo_id') AS bound_repo,
                 json_extract(e.policy_json,'$.predecessor_run_id') AS predecessor
          FROM execution_claims e LEFT JOIN runs r ON r.id=e.run_id
          WHERE json_extract(e.binding_json,'$.workspace_id')=?1
-           AND e.run_id<>?3
-           AND (r.id IS NOT NULL OR CASE
-                WHEN json_extract(e.state_json,'$.outcomes.admission:denied') IS 1
-                THEN json_extract(e.policy_json,'$.predecessor_run_id') IS NOT NULL
-                     AND json_type(e.state_json,'$.outcomes.admission:renewed_by') IS NULL
-                ELSE NOT EXISTS(SELECT 1 FROM execution_reservations
-                                WHERE resource='scope:'||e.run_id AND run_id IS NULL
-                                  AND fence > COALESCE(json_extract(e.state_json,
-                                      '$.outcomes.admission:prior_fence'),0))
-                END)),
+           AND e.run_id<>?3),
+         claims AS (
+             SELECT a.* FROM attempts a
+             WHERE NOT a.unlaunched
+                OR (NOT a.denied AND NOT a.released)
+                OR (a.denied AND a.predecessor IS NOT NULL AND (
+                    a.renewed_by IS NULL OR EXISTS (
+                        SELECT 1 FROM attempts n
+                        WHERE n.run_id=a.renewed_by AND n.unlaunched
+                          AND n.released AND NOT n.denied
+                    )))),
          matching AS (
              SELECT c.*,
                     NOT EXISTS(SELECT 1 FROM claims WHERE predecessor=c.run_id) AS current_run
@@ -67,7 +77,7 @@ fn latest(
     query_opt(
         writer.conn(),
         sql,
-        [workspace, issues, candidate.run_id.as_str()],
+        [workspace, issues, candidate.run_id.as_str(), &renewed_by],
         |row| {
             let cols = Cols::new(row, "runs");
             let repo = candidate.identity["repo_id"]

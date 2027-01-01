@@ -96,6 +96,11 @@ link and recovers the one actual run's checkpoint, including findings, repair
 history and spent fix rounds. The successor still has to pass the usual base,
 resource and launch checks. A lost reply uses the original request key.
 
+If a renewal releases its reservation without a run or a recorded denial,
+replaying that key cannot launch. The earlier keys remain retired. A fresh
+attempt must still supersede the most recent confirmed denial and retain the
+original run's checkpoint. A missing reservation alone proves no release.
+
 Match the recovery principals to the dispatcher and two responders in
 `secrets.json`. Either responder may send a verified private reply to the
 other. Use `private_only` in recovery to restrict listed actions to private
