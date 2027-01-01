@@ -289,7 +289,7 @@ fn the_scheduler_keeps_its_state_when_ownership_would_break() -> R {
     let tickets = vec![empty(&d, "empty-fix", &["rows", "empty"])?];
     adv(&mut snap, SchedulerEvent::TicketsAppended { tickets })?;
     let fix = snap.tickets.last().ok_or("no repair ticket")?;
-    assert!(fix.depends_on.is_empty());
+    assert_eq!(fix.depends_on, []);
     d.check_snapshot(&snap)?;
 
     // `empty` is independent here, so cancelling `rows` would leave a live run without its owner.

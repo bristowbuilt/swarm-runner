@@ -206,7 +206,7 @@ async fn a_plan_without_its_producer_never_reaches_a_builder() -> Res<()> {
     });
     let id = e.admit(e.request()).await?;
     let done = e.wait(&id, RunState::Completed).await?;
-    assert!(done.tickets[1].depends_on.is_empty());
+    assert_eq!(done.tickets[1].depends_on, []);
     assert_eq!(find(&e.binding(&id).await?.policy, FIELD), None);
     assert!(
         e.driver
