@@ -196,6 +196,30 @@ The Hub checks the following conditions.
 * For Formal, `formal.proof` names the approval's `formal_proof` files. Standard sets `formal`
   to `null`.
 
+To enforce ownership across steps, the owner can add `operation_dependencies` alongside
+`source` and `design` in a catalog entry. For example, a design with building owners
+`rows` and `screen` can require the screen to consume the row operation.
+
+```json
+{"operation_dependencies": {"rows": [], "screen": ["rows"]}}
+```
+
+Use each building owner's exact name once. Omit owners that only review. Entries with
+missing, extra, padded or repeated owners, unknown or repeated dependencies, cycles or
+a shared file between different building owners are refused. The map cannot be supplied
+in a request, a source, or a v1 proposal. Omit the field to retain the previous rules
+for an existing design. An empty map or an explicit null is invalid. Introduce it under
+a new approval for an existing batch.
+
+One ticket must cover every building path and requirement for each mapped operation,
+including steps with the same owner. One ticket can hold several operations. Order other
+work on the same operation, including repairs, even when it touches different files.
+Every ticket touching a consumer must also hold its producer or depend on a whole
+producer ticket directly or transitively. A merged producer satisfies that order.
+An appended consumer still receives its producer's obligations after the scheduler
+removes dependencies on merged tickets. The owner and reviewers must still recognize
+two differently named operations that change the same behavior.
+
 The approved record applies throughout the run.
 
 * **Brief.** Requirements, invariants and non-goals must equal the approved text. The run stores
@@ -210,8 +234,9 @@ The approved record applies throughout the run.
   A judge can cite a bracketed file only if the diff manifest names that exact path.
   Put line numbers in the summary. Wildcards and line suffixes are invalid.
 * **Prompts.** Every turn receives the approved record from the run's own store, after any
-  shortened text. Authors and builders get their ticket's part and what its dependencies must
-  provide. Blind judges get the obligations without IDs, issues or owners.
+  shortened text. Authors and builders get the design mode, revisions, approved steps on
+  their paths, exact obligations and the obligations of their upstream tickets.
+  Blind judges get the obligations without IDs, issues or owners.
 * **Restart and replacement.** A stored run that differs from its claim does not resume. A
   replacement keeps the same design or uses a new approval whose `supersedes_approval_ref` names
   the old one.

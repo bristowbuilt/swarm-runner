@@ -1,7 +1,7 @@
 //! Owner-provisioned approved designs: from `resources.json` to claims, runs and prompts.
 //!
-//! `approved_designs` maps an approval ref to `{"source": …, "design": …}`. The entry is trusted
-//! only together with the approval record of the same key; no request can supply either.
+//! `approved_designs` maps an approval ref to the source, proposal and optional operation dependencies.
+//! The entry is trusted only together with the approval record of the same key; no request can supply either.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,12 +9,14 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use swarm_core::approved_design::{
-    ApprovedDesign, ApprovedSource, AstraDesign, MAX_APPROVED_DESIGN_BYTES, unique_map,
+    ApprovedDesign, ApprovedSource, AstraDesign, MAX_APPROVED_DESIGN_BYTES, OperationDependencies,
+    read_dependencies, unique_map,
 };
 use swarm_core::controls::Actor;
 use swarm_core::ids::{CommitSha, RepoId, TicketId};
 use swarm_core::rigour_contract::{ApprovalRef, BoundRigourMetadata, FormalProofSpec};
 use swarm_core::scheduler::RunSnapshot;
+use swarm_core::ticket::upstream_tickets;
 use swarm_core::types::RoleId;
 use swarm_store::execution::Binding;
 
@@ -39,6 +41,8 @@ pub(crate) struct Designs(
 struct Entry {
     source: ApprovedSource,
     design: AstraDesign,
+    #[serde(default, deserialize_with = "read_dependencies")]
+    operation_dependencies: Option<OperationDependencies>,
 }
 
 fn conflict(reason: impl std::fmt::Display) -> EngineError {
@@ -63,11 +67,12 @@ impl Designs {
         }
         let entry: Entry = serde_json::from_str(raw.get())
             .map_err(|e| conflict(format_args!("'{}': {e}", key.as_str())))?;
-        Ok(Some(ApprovedDesign::new(
+        Ok(Some(ApprovedDesign::with_dependencies(
             key.clone(),
             revision.to_owned(),
             &entry.source,
             entry.design,
+            entry.operation_dependencies,
         )?))
     }
 }
@@ -366,12 +371,20 @@ fn stage_note(
                     )
                 })
                 .collect();
+            let ownership = if design.operation_dependencies.is_some() {
+                "One ticket must hold every building path and requirement of each owner. \
+                 Order every other ticket touching that operation, including repairs. \
+                 Each consumer must share a ticket with its required owners or depend on \
+                 their whole tickets, directly or transitively, unless they have already merged."
+            } else {
+                "For each building step, one ticket or several together cover every pair of \
+                 its `requires` and `paths`."
+            };
             Ok(format!(
                 "Every plan or appended ticket is checked against it:\n\
                  - `owned_paths` lists exact `scope` paths, never a glob or directory.\n\
-                 - For each step that is not review only, one ticket or several together cover \
-                 every pair of its `requires` and `paths`; a ticket owns no path approved only \
-                 for requirements it does not cover.\n\
+                 - {ownership}\n\
+                 - A ticket owns no path approved only for requirements it does not cover.\n\
                  - A ticket carries these exact lines for each requirement it covers, besides its \
                  own:\n```json\n{}\n```\n\
                  - Cancelling a ticket that alone covers a requirement is refused; retry or \
@@ -409,15 +422,9 @@ fn ticket_view(
 ) -> Result<Value, EngineError> {
     let find = |id: &TicketId| snapshot.tickets.iter().find(|t| &t.id == id);
     let ticket = find(id).ok_or_else(|| EngineError::NotFound(format!("ticket '{id}'")))?;
-    let (mut seen, mut stack) = (BTreeSet::new(), ticket.depends_on.clone());
-    let mut upstream = BTreeSet::new();
-    while let Some(next) = stack.pop() {
-        if let Some(dep) = find(&next)
-            && seen.insert(next)
-        {
-            upstream.extend(dep.covers_requirements.iter().map(String::as_str));
-            stack.extend(dep.depends_on.iter().cloned());
-        }
+    let mut upstream = design.upstream_requirements(ticket);
+    for dep in upstream_tickets(&snapshot.tickets, id) {
+        upstream.extend(dep.covers_requirements.iter().map(String::as_str));
     }
     let assigned = ticket
         .covers_requirements
@@ -427,6 +434,9 @@ fn ticket_view(
     let plan = &design.design;
     Ok(json!({
         "approval_ref": design.approval_ref, "design_revision": design.design_revision,
+        "batch": plan.source.batch, "base": plan.source.base, "mode": plan.mode,
+        "spec_revision": plan.source.spec_revision, "policy_revision": plan.source.policy_revision,
+        "steps": design.ticket_steps(ticket),
         "ticket_paths": ticket.owned_paths, "scope": plan.scope,
         "assigned": obligations(design, &assigned), "upstream": obligations(design, &upstream),
         "reuse": plan.reuse, "infrastructure": plan.infrastructure,

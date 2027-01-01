@@ -1,7 +1,6 @@
 //! Fast cross-family `plan_review` gate auditing `@coordinator`'s proposed Diamond DAG
 //! before tickets enter `WorkflowScheduler`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use swarm_core::config::PlanningConfig;
@@ -9,7 +8,7 @@ use swarm_core::ids::{MemberName, TicketId};
 use swarm_core::paths::paths_overlap;
 use swarm_core::scheduler::{RunState, SchedulerAction};
 use swarm_core::spec_brief::{RunSpecBrief, validate_plan_against_brief};
-use swarm_core::ticket::{Ticket, TicketDag};
+use swarm_core::ticket::{Ticket, TicketDag, upstream_tickets};
 use swarm_core::types::{RoleId, VerifierLens};
 
 use crate::context::RunCtx;
@@ -100,23 +99,10 @@ pub(crate) fn format_spec_brief_section(
 /// Collects every `owned_paths` entry across all direct and transitive upstream dependencies
 /// of `ticket_id`.
 fn upstream_owned_paths(tickets: &[Ticket], ticket_id: &TicketId) -> Vec<String> {
-    let by_id: BTreeMap<&TicketId, &Ticket> = tickets.iter().map(|t| (&t.id, t)).collect();
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<&TicketId> = by_id
-        .get(ticket_id)
-        .map(|t| t.depends_on.iter().collect())
-        .unwrap_or_default();
-    let mut owned = Vec::new();
-    while let Some(dep_id) = stack.pop() {
-        if !visited.insert(dep_id) {
-            continue;
-        }
-        if let Some(dep) = by_id.get(dep_id) {
-            owned.extend(dep.owned_paths.iter().cloned());
-            stack.extend(dep.depends_on.iter());
-        }
-    }
-    owned
+    upstream_tickets(tickets, ticket_id)
+        .into_iter()
+        .flat_map(|dep| dep.owned_paths.iter().cloned())
+        .collect()
 }
 
 /// Validates `dag` mechanically against `snapshot.spec_brief`, `[planning]` rules,
